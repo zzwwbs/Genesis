@@ -3,6 +3,5 @@ study_id: community-formation
 time_model: {type: rounds, start: 0, end: 4, step: 1}
 conditions:
   - {id: baseline}
-matching: {mode: none}
+matching: {}
 random_streams: []
-model_freezing: true

@@ -1,0 +1,277 @@
+{
+ "clickbait_mini": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 1,
+    "outcome_id": "clickbait-rate",
+    "phase": 1
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 2,
+    "outcome_id": "clickbait-rate",
+    "phase": 2
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 3,
+    "outcome_id": "clickbait-rate",
+    "phase": 3
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 4,
+    "outcome_id": "clickbait-rate",
+    "phase": 4
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 5,
+    "outcome_id": "clickbait-rate",
+    "phase": 5
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "detected_mean": 1,
+    "detected_missing": 0,
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 6,
+    "outcome_id": "clickbait-rate",
+    "phase": 6
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 1,
+    "outcome_id": "creator-revenue",
+    "phase": 1,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": 0.0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 2,
+    "outcome_id": "creator-revenue",
+    "phase": 2,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": 0.0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 3,
+    "outcome_id": "creator-revenue",
+    "phase": 3,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": 0.0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 4,
+    "outcome_id": "creator-revenue",
+    "phase": 4,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": -0.5
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 5,
+    "outcome_id": "creator-revenue",
+    "phase": 5,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": -0.5
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 6,
+    "outcome_id": "creator-revenue",
+    "phase": 6,
+    "revenue_delta_missing": 0,
+    "revenue_delta_sum": -0.5
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 1,
+    "outcome_id": "user-action-rate",
+    "phase": 1,
+    "value_count": 8,
+    "value_missing": 0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 2,
+    "outcome_id": "user-action-rate",
+    "phase": 2,
+    "value_count": 8,
+    "value_missing": 0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 3,
+    "outcome_id": "user-action-rate",
+    "phase": 3,
+    "value_count": 8,
+    "value_missing": 0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 4,
+    "outcome_id": "user-action-rate",
+    "phase": 4,
+    "value_count": 8,
+    "value_missing": 0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 5,
+    "outcome_id": "user-action-rate",
+    "phase": 5,
+    "value_count": 8,
+    "value_missing": 0
+   },
+   {
+    "condition_id": "governance-disclosed-peer-visibility-high",
+    "group_0": "governance-disclosed-peer-visibility-high",
+    "group_1": 6,
+    "outcome_id": "user-action-rate",
+    "phase": 6,
+    "value_count": 8,
+    "value_missing": 0
+   }
+  ],
+  "tables": {}
+ },
+ "community_formation": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "outcome_id": "shared-artifact-count",
+    "response_count": 1,
+    "response_missing": 3
+   }
+  ],
+  "tables": {}
+ },
+ "platform_governance/platform-governance-run-transparency-hidden-1": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "outcome_id": "strategy-diversity",
+    "phase_missing": 0,
+    "phase_trajectory": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "outcome_id": "governance-engagement",
+    "phase_count": 7,
+    "phase_missing": 0
+   }
+  ],
+  "tables": {}
+ },
+ "platform_governance/platform-governance-run-transparency-hidden-2": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "outcome_id": "strategy-diversity",
+    "phase_missing": 0,
+    "phase_trajectory": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "outcome_id": "governance-engagement",
+    "phase_count": 7,
+    "phase_missing": 0
+   }
+  ],
+  "tables": {}
+ },
+ "platform_governance/platform-governance-run-transparency-visible-1": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "outcome_id": "strategy-diversity",
+    "phase_missing": 0,
+    "phase_trajectory": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "outcome_id": "governance-engagement",
+    "phase_count": 7,
+    "phase_missing": 0
+   }
+  ],
+  "tables": {}
+ },
+ "platform_governance/platform-governance-run-transparency-visible-2": {
+  "dictionary": {},
+  "outcomes": [
+   {
+    "outcome_id": "strategy-diversity",
+    "phase_missing": 0,
+    "phase_trajectory": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "outcome_id": "governance-engagement",
+    "phase_count": 7,
+    "phase_missing": 0
+   }
+  ],
+  "tables": {}
+ }
+}

@@ -100,7 +100,9 @@ Cross-layer references that are checked:
 - ordering within a round is `dependencies: {after: [<process id>]}` — the
   scheduler reads only `after` and `delay`, so any other key (`requires`,
   `same_round_results_visible`) is silently ignored and the processes run in
-  an arbitrary order;
+  an arbitrary order. The delay between two processes is `dependencies.delay`
+  (`{rounds: N}`); a `rounds` on a `theory.delays` entry is refused because
+  nothing reads it;
 - a process `prompt_ref` names a key in `/prompts`, and those keys are bare ids
   with **no file extension** — `publish-article`, never `publish-article.md`.
   Each is written out as `prompts/<key>.txt`, and a key that changes deletes the

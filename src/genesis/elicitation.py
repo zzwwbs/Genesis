@@ -176,7 +176,7 @@ def sanitised_candidate(
 
     result = dict(candidate)
     for section, original in current.items():
-        if section == "schemas" or not isinstance(original, dict):
+        if section in {"schemas", "prompts"} or not isinstance(original, dict):
             continue
         if not isinstance(candidate.get(section), dict):
             continue
@@ -200,8 +200,9 @@ def apply_operations(
     """Apply add/replace/remove operations over dict/list projections (IEL-021).
 
     Paths are slash segments; ``-`` appends to a list; integer segments index a
-    list. Leaves are created on add/replace (upsert); removal requires the
-    target to exist.
+    list. On a list, ``add`` at an existing index inserts before it (JSON-Patch)
+    and ``replace`` overwrites; an index at the end appends. Mapping keys are
+    created or overwritten by either; removal requires the target to exist.
     """
     import copy as _copy
 
@@ -243,6 +244,8 @@ def apply_operations(
                 if is_last:
                     if op == "remove":
                         del node[position]
+                    elif op == "add":
+                        node.insert(position, operation.value)
                     else:
                         node[position] = operation.value
                     break
@@ -291,9 +294,15 @@ class PatchPreviewService:
         patch.validate_owned_paths(stage.owned_paths)
         current_canonical = self.service._canonical_specification(current_form)
         current_canonical["schemas"] = current_form.get("schemas", {})
+        # Seeded so a patch that touches one prompt keeps the others.
+        current_canonical["prompts"] = current_form.get("prompts", {})
         candidate: dict[str, Any] = apply_operations(current_canonical, patch.operations)
         self.service._validate_schema_files(candidate.get("schemas", {}))
         candidate = sanitised_candidate(current_canonical, candidate)
+        # A section the patch removed is written empty: the live overlay below
+        # would otherwise keep the old file while the diff shows it gone.
+        for name in current_canonical:
+            candidate.setdefault(name, {})
         yaml_files = {
             f"{name}.yaml": yaml.safe_dump(value, sort_keys=False)
             for name, value in candidate.items()
@@ -374,10 +383,29 @@ class PatchPreviewService:
             loaded = _Compiler(
                 tmp_path,
                 theory_templates=self.service._workflow_registry.theory_templates(),
+                stored=True,
             )._load()
             candidate_form = self.service._form_from_package(
                 loaded, tmp_path, current_form.get("id", "")
             )
+            # The form holds one extensions block, the union over sections, so a
+            # name the patch removed from a section would come straight back.
+            removed = {
+                name
+                for section, original in current_canonical.items()
+                if isinstance(original, dict)
+                for name in original.get("extensions") or {}
+                if name not in ((candidate.get(section) or {}).get("extensions") or {})
+            }
+            if removed:
+                kept = {
+                    name: body
+                    for name, body in (candidate_form.get("extensions") or {}).items()
+                    if name not in removed
+                }
+                candidate_form = {k: v for k, v in candidate_form.items() if k != "extensions"}
+                if kept:
+                    candidate_form["extensions"] = kept
         diffs = {}
         for name in sorted(set(current_canonical) | set(candidate)):
             before = yaml.safe_dump(current_canonical.get(name, {}), sort_keys=False).splitlines()
@@ -473,6 +501,23 @@ def write_candidate_prompts(prompt_dir: Path, prompts: Mapping[str, Any]) -> lis
     prompt_dir.mkdir(exist_ok=True)
     errors: list[dict[str, Any]] = []
     for prompt_id, content in prompts.items():
+        if len(str(prompt_id)) > 100 or not re.fullmatch(
+            r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", str(prompt_id)
+        ):
+            # The id becomes a file name; a path in it would write outside prompt_dir.
+            errors.append(
+                {
+                    "code": "PROMPT_ID",
+                    "severity": "error",
+                    "source_file": "prompts",
+                    "json_pointer": "/prompts",
+                    "message": (
+                        f"prompt id {str(prompt_id)[:80]!r} must be a stable lowercase "
+                        "identifier such as 'compose-message'"
+                    ),
+                }
+            )
+            continue
         if isinstance(content, str) and content.strip():
             (prompt_dir / f"{prompt_id}.txt").write_text(content)
             continue
@@ -1717,6 +1762,21 @@ class ElicitationSessionStore:
 
     def put_pending_preview(self, session_id: str, preview: dict[str, Any] | None) -> None:
         def _mutate(session: ElicitationSession) -> None:
+            session.pending_preview = preview
+
+        self.update(session_id, _mutate)
+
+    def put_pending_preview_if(
+        self, session_id: str, preview: dict[str, Any], expected: Mapping[str, Any]
+    ) -> None:
+        """Write the preview only if the session still matches `expected`, atomically."""
+
+        def _mutate(session: ElicitationSession) -> None:
+            if any(getattr(session, name) != value for name, value in expected.items()):
+                raise ValueError(
+                    "ELICITATION_STATE_CONFLICT: the session changed while the preview "
+                    "was being prepared; preview again"
+                )
             session.pending_preview = preview
 
         self.update(session_id, _mutate)

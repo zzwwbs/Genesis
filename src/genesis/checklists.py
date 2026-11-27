@@ -138,7 +138,7 @@ def evaluate_rules(spec_dir: str | Path) -> dict[str, str]:
 
     root = Path(spec_dir)
     statuses: dict[str, str] = {}
-    loader = StudyCompiler(root)
+    loader = StudyCompiler(root, stored=True)
     try:
         loaded = loader._load()
     except ValueError:

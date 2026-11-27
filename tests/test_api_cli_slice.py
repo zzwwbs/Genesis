@@ -5,7 +5,7 @@ from genesis.cli import build_parser
 
 
 def test_studies_are_idempotent_and_use_common_error_envelope() -> None:
-    client = TestClient(create_app())
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
     payload = {"id": "demo-study", "title": "Demo"}
     first = client.post("/studies", json=payload, headers={"Idempotency-Key": "create-1"})
     second = client.post("/studies", json=payload, headers={"Idempotency-Key": "create-1"})
@@ -17,7 +17,7 @@ def test_studies_are_idempotent_and_use_common_error_envelope() -> None:
 
 
 def test_run_controls_and_expected_version() -> None:
-    client = TestClient(create_app())
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
     created = client.post("/runs", json={"id": "run-1", "study_id": "demo-study"})
     assert created.status_code == 201
     paused = client.post("/runs/run-1/pause", headers={"If-Match": '"0"'})
@@ -28,7 +28,7 @@ def test_run_controls_and_expected_version() -> None:
 
 
 def test_api_groups_and_cli_surface_exist() -> None:
-    client = TestClient(create_app())
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
     for path in (
         "/providers",
         "/extensions",

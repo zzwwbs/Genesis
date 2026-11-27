@@ -217,11 +217,9 @@ def batch_dependencies(process: Mapping[str, Any], policy: Mapping[str, Any] | N
         if uses_events and emits_events:
             reasons.append("its context availability depends on events its own actors emit")
 
-    produced = {str(process.get("id"))} | {
-        str(output.get("artifact_type"))
-        for output in process.get("outputs") or ()
-        if isinstance(output, Mapping) and output.get("artifact_type")
-    }
+    from genesis.measurement import produced_refs  # measurement imports this module
+
+    produced = produced_refs(process)
     for reference in process.get("inputs") or ():
         if str(reference) in produced:
             reasons.append(f"its inputs include '{reference}', which its own actors produce")

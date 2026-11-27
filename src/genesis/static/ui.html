@@ -448,6 +448,7 @@
         <button onclick="replayWorkspace()">Replay workspace</button>
         <button onclick="artifactReplay()">Artifact-replay run</button>
       </div>
+      <pre id="compile-warnings"></pre>
       <pre id="run-output">No build or run loaded.</pre>
       <div class="panel">
         <h3>Read the build back</h3>
@@ -598,6 +599,7 @@
     function onStudyChanged() {
       // The identity changed, so anything keyed to the old one is stale.
       invalidateProtocolPlan();
+      build = null;
       document.getElementById('run').disabled = true;
       if (document.getElementById('tab-run').classList.contains('active')) refreshCompileAvailability();
     }
@@ -645,7 +647,19 @@
       try {
         const payload = modelPayload();
         try { modelProfile = await request('/llm/profiles', {method:'POST', body:JSON.stringify(payload)}); }
-        catch (e) { if (!e.message.startsWith('ALREADY_EXISTS')) throw e; const current = await request(`/llm/profiles/${encodeURIComponent(payload.id)}`); modelProfile = await request(`/llm/profiles/${encodeURIComponent(payload.id)}`, {method:'PUT', headers:{'If-Match':String(current.version)}, body:JSON.stringify(payload)}); }
+        catch (e) {
+          if (!e.message.startsWith('ALREADY_EXISTS')) throw e;
+          const url = `/llm/profiles/${encodeURIComponent(payload.id)}`;
+          // Overwrite only the version this page saw; a profile it never showed needs a yes first.
+          let version;
+          if (modelProfile && modelProfile.id === payload.id) version = modelProfile.version;
+          else {
+            const current = await request(url);
+            if (!confirm(`Profile '${payload.id}' already exists (version ${current.version}) and was not loaded on this page. Overwrite it?`)) { show('model-output', 'Nothing was saved: the existing profile was left as it is.'); return; }
+            version = current.version;
+          }
+          modelProfile = await request(url, {method:'PUT', headers:{'If-Match':String(version)}, body:JSON.stringify(payload)});
+        }
         show('model-output', modelProfile);
         loadElicitationProfiles();
       } catch (e) { show('model-output', e.message); }
@@ -813,6 +827,7 @@
         const session = await request('/elicitation/sessions', {method:'POST', body:JSON.stringify(body)});
         elicitationSessionId = session.session_id;
         document.getElementById('study-id').value = session.specification_id;
+        onStudyChanged();
         document.getElementById('elicitation-setup').style.display = 'none';
         renderElicitation(session);
       });
@@ -839,6 +854,7 @@
         document.getElementById('elicitation-chat').style.display = 'block';
         document.getElementById('elicitation-setup').style.display = 'none';
         document.getElementById('study-id').value = session.specification_id;
+        onStudyChanged();
         renderElicitation(session);
       });
     }
@@ -1099,7 +1115,7 @@
     async function previewElicitation() {
       if (!requireElicitationSession()) return;
       await performElicitationAction('Validating the complete candidate package…', async () => {
-        const session = await request(`/elicitation/sessions/${elicitationSessionId}/preview`, {timeoutMs: 180000});
+        const session = await request(`/elicitation/sessions/${elicitationSessionId}/preview`, {method:'POST', timeoutMs: 180000});
         renderElicitation(session);
         if (window.innerWidth <= 900) toggleReviewPanel(true);
       });
@@ -1449,7 +1465,20 @@
       } catch (e) { show('analysis-output', e.message); }
     }
     async function compileStudy() {
-      try { build = await request('/compile', {method:'POST', body:JSON.stringify({specification_id:id(), output:`builds/${id()}`})}); document.getElementById('run').disabled = false; show('run-output', build); } catch (e) { show('run-output', e.message); }
+      const shown = document.getElementById('compile-warnings');
+      shown.textContent = '';
+      // A quote belongs to the build it was priced for.
+      invalidateProtocolPlan();
+      build = null;
+      try {
+        build = await request('/compile', {method:'POST', body:JSON.stringify({specification_id:id(), output:`builds/${id()}`})});
+        const warnings = build.warnings || [];
+        if (warnings.length) {
+          shown.textContent = [`${warnings.length} compile warning${warnings.length === 1 ? '' : 's'}`,
+            ...warnings.map(w => `${w.code} at ${w.path}: ${w.message}`)].join('\n');
+        }
+        document.getElementById('run').disabled = false; show('run-output', build);
+      } catch (e) { show('run-output', e.message); }
     }
     // The build a reading is about: whatever was just compiled, else the one
     // named by the header. Targeting the header alone read back a different
@@ -1470,8 +1499,15 @@
         show('readback-output', `${record.text}\n\n--- read by ${record.model_profile} of build ${record.build_hash.slice(0, 12)} (request ${record.request_digest})`);
       } catch (e) { show('readback-output', e.message); }
     }
+    // A fresh run per click: a fixed id returned the first completed run forever.
+    let runCounter = 0;
     async function runStudy() {
-      try { const runId = `${id()}-run`; await request('/runs', {method:'POST', body:JSON.stringify({id:runId, study_id:id(), build:`builds/${id()}`})}).catch(e => { if (!e.message.startsWith('ALREADY_EXISTS')) throw e; }); const result = await request(`/runs/${runId}/execute`, {method:'POST'}); show('run-output', result); } catch (e) { show('run-output', e.message); }
+      try {
+        const runId = `${id()}-run-${Date.now()}-${++runCounter}`;
+        await request('/runs', {method:'POST', body:JSON.stringify({id:runId, study_id:id(), build:`builds/${id()}`})});
+        const result = await request(`/runs/${runId}/execute`, {method:'POST'});
+        show('run-output', result);
+      } catch (e) { show('run-output', e.message); }
     }
     // The settings the last plan was quoted for. Execute stays disabled until a
     // plan has been seen for exactly these settings, so the multiplication is
@@ -1738,6 +1774,7 @@
       if (!runId) return;
       try {
         const run = await request(`/runs/${encodeURIComponent(runId)}`);
+        shownRun = {id: run.id, version: run.version};
         setRunControls(run.status);
         const last = (run.executions || []).slice(-1)[0] || {};
         const paused = last.paused_by;
@@ -1753,11 +1790,20 @@
         });
       } catch (e) { show('control-output', e.message); }
     }
+    // The run and version the panel last showed; a write acts on that, not on a fresh read.
+    let shownRun = null;
+    async function shownVersion(runId) {
+      if (shownRun && shownRun.id === runId) return shownRun.version;
+      await showRunControl();
+      show('control-output', `The panel was not showing ${runId}; it has been refreshed. Check it and try again.`);
+      return null;
+    }
     async function pauseControlledRun() {
       const runId = controlledRun();
       try {
-        const run = await request(`/runs/${encodeURIComponent(runId)}`);
-        await request(`/runs/${encodeURIComponent(runId)}/pause`, {method:'POST', headers:{'If-Match': `"${run.version}"`}});
+        const version = await shownVersion(runId);
+        if (version === null) return;
+        await request(`/runs/${encodeURIComponent(runId)}/pause`, {method:'POST', headers:{'If-Match': `"${version}"`}});
         await showRunControl();
       } catch (e) { show('control-output', e.message); }
     }
@@ -1765,8 +1811,9 @@
       const runId = controlledRun();
       if (!confirm(`Cancel ${runId}? A cancelled run cannot be resumed.`)) return;
       try {
-        const run = await request(`/runs/${encodeURIComponent(runId)}`);
-        await request(`/runs/${encodeURIComponent(runId)}/cancel`, {method:'POST', headers:{'If-Match': `"${run.version}"`}});
+        const version = await shownVersion(runId);
+        if (version === null) return;
+        await request(`/runs/${encodeURIComponent(runId)}/cancel`, {method:'POST', headers:{'If-Match': `"${version}"`}});
         await showRunControl();
       } catch (e) { show('control-output', e.message); }
     }

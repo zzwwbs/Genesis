@@ -17,7 +17,7 @@ from genesis.app import create_app
 
 @pytest.fixture
 def client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(tmp_path))
+    return TestClient(create_app(tmp_path), base_url="http://127.0.0.1")
 
 
 @pytest.mark.parametrize(

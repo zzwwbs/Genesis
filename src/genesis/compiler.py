@@ -31,6 +31,7 @@ from .runtime import (
 )
 from .schema_validation import PackageSchemaCatalog, SchemaValidationError
 from .specification.models import (
+    ActorSelector,
     DomainSpec,
     ModelsSpec,
     OpennessSpec,
@@ -71,6 +72,104 @@ RETIRED_KEYS: dict[str, dict[str, str]] = {
     },
 }
 
+# Keys that were accepted and changed nothing. The model no longer has them, so a
+# package declaring one is refused with PROTOCOL_KEY_UNREAD instead of compiling.
+UNREAD_KEYS: dict[str, dict[str, str]] = {
+    "protocol": {
+        "phases": (
+            "nothing reads named phases: they gated nothing; to act in particular "
+            "rounds use a process trigger {type: condition, predicate: {path: "
+            "protocol.phase, ...}}; `genesis drop-unread` removes it"
+        ),
+        "model_freezing": (
+            "nothing reads it: models are pinned by the build and by the model "
+            "profile versions in models.yaml; remove it (`genesis drop-unread`)"
+        ),
+    },
+}
+# What the declaration was meant to do lives on the process.
+THEORY_DELAY_ROUNDS_MESSAGE = (
+    "nothing reads a theory delay's `rounds`; the delay the scheduler honours is "
+    "`dependencies.delay.rounds` on the process, so declare it there and remove it here "
+    "(`genesis drop-unread`)"
+)
+
+# What the service wrote for these keys before they were refused: model defaults the
+# researcher never declared. A stored specification carrying exactly these declares nothing.
+LEGACY_DEFAULTS: dict[str, Any] = {"phases": [], "model_freezing": True}
+
+
+def drop_legacy_defaults(name: str, document: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove the old service's default values of the unread keys; any other value stays."""
+    kept = dict(document)
+    if name == "protocol":
+        for key, default in LEGACY_DEFAULTS.items():
+            # `is` keeps 1 from standing in for True.
+            if key in kept and kept[key] == default and type(kept[key]) is type(default):
+                del kept[key]
+    delays = kept.get("delays")
+    if name == "theory" and isinstance(delays, list):
+        kept["delays"] = [
+            {k: v for k, v in d.items() if not (k == "rounds" and v == 0 and v is not False)}
+            if isinstance(d, Mapping)
+            else d
+            for d in delays
+        ]
+    return kept
+
+
+# The only keys of a protocol's `matching` the engine reads.
+MATCHING_KEYS = frozenset({"enabled", "shared_streams"})
+
+
+def drop_unread(
+    name: str, document: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """``document`` without the keys the compiler refuses, and what went (legacy defaults aside)."""
+    kept = drop_legacy_defaults(name, document)
+    removed: list[dict[str, Any]] = []
+    for key in UNREAD_KEYS.get(name, {}):
+        if key in kept:
+            removed.append({"path": f"/{name}/{key}", "value": kept.pop(key)})
+    delays = kept.get("delays")
+    if name == "theory" and isinstance(delays, list):
+        for index, delay in enumerate(delays):
+            if isinstance(delay, Mapping) and "rounds" in delay:
+                delays[index] = {k: v for k, v in delay.items() if k != "rounds"}
+                removed.append({"path": f"/theory/delays/{index}/rounds", "value": delay["rounds"]})
+    matching = kept.get("matching")
+    if name == "protocol" and isinstance(matching, Mapping):
+        kept["matching"] = {k: v for k, v in matching.items() if k in MATCHING_KEYS}
+        for key in sorted(matching.keys() - MATCHING_KEYS):
+            removed.append({"path": f"/protocol/matching/{key}", "value": matching[key]})
+    return kept, removed
+
+
+def carry_unread(name: str, on_disk: Mapping[str, Any], written: dict[str, Any]) -> dict[str, Any]:
+    """``written`` plus the unread keys ``on_disk`` declares, so a save keeps what load strips.
+
+    The legacy defaults stay dropped. A theory delay that declares ``rounds`` is carried
+    whole when the saved form no longer lists that process, so the refusal still names it.
+    """
+    on_disk = drop_legacy_defaults(name, on_disk)
+    for key in UNREAD_KEYS.get(name, {}):
+        if key in on_disk:
+            written[key] = on_disk[key]
+    old = on_disk.get("delays")
+    if name == "theory" and isinstance(old, list):
+        delays = written["delays"] = list(written.get("delays") or [])
+        for delay in old:
+            if not (isinstance(delay, Mapping) and "rounds" in delay):
+                continue
+            for index, kept in enumerate(delays):
+                if isinstance(kept, dict) and kept.get("process") == delay.get("process"):
+                    delays[index] = {**kept, "rounds": delay["rounds"]}
+                    break
+            else:
+                delays.append(dict(delay))
+    return written
+
+
 CANONICAL: dict[str, type[StrictModel]] = {
     "study": StudySpec,
     "openness": OpennessSpec,
@@ -109,6 +208,16 @@ class ValidationIssue(ValueError):
         super().__init__("\n".join(f"{item.code}: {item.message}" for item in issues))
 
 
+def _exact_file(path: Path) -> bool:
+    """Whether ``path`` is a file whose name matches in case, even on a case-folding disk."""
+    return path.is_file() and path.name in {entry.name for entry in path.parent.iterdir()}
+
+
+def _state_spellings(path: str) -> tuple[str, ...]:
+    """The two ways a state path is written: bare, or under the ``state`` root."""
+    return (path, path[6:] if path.startswith("state.") else f"state.{path}")
+
+
 def _resolve_context_policies(domain: DomainSpec) -> list[dict[str, Any]]:
     """Merge ``domain.availability`` temporal conditions into context policies.
 
@@ -134,7 +243,13 @@ def _resolve_context_policies(domain: DomainSpec) -> list[dict[str, Any]]:
             existing = merged.get("available_when")
             if not isinstance(existing, dict):
                 existing = {}
-            merged["available_when"] = {**availability_map, **existing}
+            allowed = {str(item) for item in merged.get("allow") or ()}
+            # `state.board` and `board` read the same state; key the rule as the policy allows it.
+            rules = {
+                next((s for s in _state_spellings(path) if s in allowed), path): when
+                for path, when in availability_map.items()
+            }
+            merged["available_when"] = {**rules, **existing}
         policies.append(merged)
     return policies
 
@@ -151,6 +266,29 @@ def _validate_availability_rules(domain: DomainSpec) -> list[dict[str, str]]:
 
     known = AVAILABILITY_KEYS | PREDICATE_KEYS
     errors: list[dict[str, str]] = []
+    allowed_anywhere = {
+        str(path)
+        for policy in domain.visibility
+        for path in (policy if isinstance(policy, dict) else policy.model_dump(mode="json")).get(
+            "allow"
+        )
+        or ()
+    }
+    for index, entry in enumerate(domain.availability):
+        entry_dict = entry if isinstance(entry, dict) else entry.model_dump(mode="json")
+        path = str(entry_dict.get("path"))
+        if not allowed_anywhere.intersection(_state_spellings(path)):
+            errors.append(
+                {
+                    "code": "AVAILABILITY_RULE_INERT",
+                    "severity": "error",
+                    "path": f"domain.availability.{index}",
+                    "message": (
+                        f"availability rule for '{path}' names a path no context policy "
+                        "allows, so it gates nothing"
+                    ),
+                }
+            )
     for policy in domain.visibility:
         definition = policy if isinstance(policy, dict) else policy.model_dump(mode="json")
         when = definition.get("available_when") or {}
@@ -264,20 +402,41 @@ def _validate_prompt_context(
     from .information_timing import MODEL_CALL_MODES
     from .providers import _PLACEHOLDER
 
-    grants = {
-        str(policy.get("id")): bool(policy.get("allow"))
+    allows = {
+        str(policy.get("id")): [str(item) for item in policy.get("allow") or ()]
         for policy in _resolve_context_policies(domain)
     }
+    grants = {policy_id: bool(allow) for policy_id, allow in allows.items()}
     errors: list[dict[str, str]] = []
     for process in openness.processes:
         if process.executor.mode not in MODEL_CALL_MODES or not process.prompt_ref:
             continue
-        if not grants.get(str(process.context_policy or "none"), False):
-            continue
         path = source / "prompts" / f"{process.prompt_ref}.txt"
         if not path.is_file():
             continue  # a missing template renders as the whole context
-        placeholders = {match.group(0) for match in _PLACEHOLDER.finditer(path.read_text())}
+        matches = list(_PLACEHOLDER.finditer(path.read_text()))
+        heads = {item.split(".")[0] for item in allows.get(str(process.context_policy), [])}
+        for match in matches:
+            # ContextEngine.build delivers every namespace, inputs included, only
+            # when the policy allows it, so none is exempt.
+            if match.group(1) and match.group(1).split(".")[0] not in heads:
+                errors.append(
+                    {
+                        "code": "PROMPT_CONTEXT_PATH_UNKNOWN",
+                        "severity": "error",
+                        "path": f"prompts/{path.name}",
+                        "message": (
+                            f"process '{process.id}' prompt '{process.prompt_ref}' uses "
+                            f"{match.group(0)}, but policy '{process.context_policy}' "
+                            f"allows no '{match.group(1).split('.')[0]}' path "
+                            f"(allowed: {', '.join(sorted(heads)) or 'nothing'}), so it "
+                            "would render as null"
+                        ),
+                    }
+                )
+        if not grants.get(str(process.context_policy or "none"), False):
+            continue
+        placeholders = {match.group(0) for match in matches}
         if any(item == "{context}" or item.startswith("{context.") for item in placeholders):
             continue
         errors.append(
@@ -533,6 +692,7 @@ def _advise_unwritten_states(domain: DomainSpec, openness: OpennessSpec) -> list
 
 
 TRIGGER_KEYS = frozenset({"phase", "repeat", "type", "predicate", "event"})
+TRIGGER_TYPES = frozenset({"phase", "condition", "event"})
 # The scheduler resolves ordering from these two and nothing else.
 DEPENDENCY_KEYS = frozenset({"after", "delay"})
 
@@ -604,6 +764,36 @@ def _validate_triggers(openness: OpennessSpec) -> list[dict[str, str]]:
                     ),
                 }
             )
+        kind = trigger.get("type")
+        for code, bad, message in (
+            (
+                "TRIGGER_TYPE_UNKNOWN",
+                kind is not None and kind not in TRIGGER_TYPES,
+                f"trigger type is {kind!r}; the scheduler gates only on "
+                f"{', '.join(sorted(TRIGGER_TYPES))}, so any other type runs every round",
+            ),
+            (
+                "TRIGGER_PREDICATE_IGNORED",
+                "predicate" in trigger and kind != "condition",
+                "trigger declares a predicate without type: condition; the scheduler reads "
+                "it only for a condition trigger, so the process would run every round",
+            ),
+            (
+                "TRIGGER_EVENT_IGNORED",
+                "event" in trigger and kind != "event",
+                "trigger names an event without type: event; the scheduler reads it only "
+                "for an event trigger, so the process would run every round",
+            ),
+            (
+                "TRIGGER_EVENT_MISSING",
+                kind == "event" and not trigger.get("event"),
+                "trigger type is event but names no event; the process would never run",
+            ),
+        ):
+            if bad:
+                errors.append(
+                    {"code": code, "severity": "error", "path": where, "message": message}
+                )
         unknown = sorted(set(trigger) - TRIGGER_KEYS)
         if unknown:
             errors.append(
@@ -617,6 +807,66 @@ def _validate_triggers(openness: OpennessSpec) -> list[dict[str, str]]:
                     ),
                 }
             )
+    return errors
+
+
+def _validate_datasets(
+    outcomes: Any, domain: DomainSpec, openness: OpennessSpec
+) -> list[dict[str, str]]:
+    """Refuse a dataset the materialiser would build empty or fail on after the run."""
+    from .outcome_plan import ARITHMETIC_OPS, COMPARISON_OPS
+
+    declared = {
+        "artifact_type": {str(item.id) for item in domain.artifacts},
+        "state": {str(item.id) for item in domain.states},
+        "process": {str(item.id) for item in openness.processes},
+    }
+    errors: list[dict[str, str]] = []
+
+    def refuse(code: str, dataset_id: str, part: str, message: str) -> None:
+        errors.append(
+            {
+                "code": code,
+                "severity": "error",
+                "path": f"outcomes.datasets.{dataset_id}.{part}",
+                "message": message,
+            }
+        )
+
+    for dataset in outcomes.datasets:
+        dataset_id = str(dataset.id)
+        for key, known in declared.items():
+            name = getattr(dataset.source, key)
+            if name is not None and str(name) not in known:
+                refuse(
+                    "DATASET_SOURCE_UNKNOWN",
+                    dataset_id,
+                    f"source.{key}",
+                    f"dataset '{dataset_id}' reads {key} '{name}', which is not declared, "
+                    "so it would be an empty table; declared: "
+                    f"{', '.join(sorted(known)) or 'none'}",
+                )
+        for step in dataset.fields:
+            tables = {"arithmetic": (ARITHMETIC_OPS, "add"), "comparison": (COMPARISON_OPS, "eq")}
+            table, default = tables.get(step.op, ({}, ""))
+            if table and (step.operator or default) not in table:
+                refuse(
+                    "DATASET_OPERATOR_UNKNOWN",
+                    dataset_id,
+                    f"fields.{step.name}",
+                    f"field '{step.name}' uses {step.op} operator '{step.operator}', which "
+                    f"the materialiser does not implement; it has {', '.join(sorted(table))}",
+                )
+            condition_op = str((step.condition or {}).get("op", "eq"))
+            matched = {"eq", "ne", "truthy", "falsy", *COMPARISON_OPS}
+            if step.op == "conditional" and condition_op not in matched:
+                refuse(
+                    "DATASET_OPERATOR_UNKNOWN",
+                    dataset_id,
+                    f"fields.{step.name}",
+                    f"field '{step.name}' conditions on operator '{condition_op}', which "
+                    f"the materialiser does not implement; it has {', '.join(sorted(matched))}",
+                )
     return errors
 
 
@@ -1146,6 +1396,68 @@ def _actor_role_problems(process: Any, names: Any) -> list[str]:
     return []
 
 
+def _advise_reads_many_writes_one(openness: OpennessSpec, root: Path) -> list[dict[str, Any]]:
+    """Warn when a process reads every instance of an artifact but answers with one record.
+
+    A fan-out process that reads an artifact written once per actor, yet writes a
+    single record naming one instance (`<artifact>_id`) with no list field, drops
+    its reaction to the others.
+    """
+
+    def fans_out(process: Any) -> bool:
+        return isinstance(process.actors, ActorSelector) and process.actors.fan_out
+
+    fans = {
+        process.id: fans_out(process) and getattr(process.actors, "per", None) is None
+        for process in openness.processes
+    }
+    writers = {
+        output.artifact_type: process
+        for process in openness.processes
+        if fans_out(process)
+        for output in process.outputs
+    }
+    catalog = _schema_catalog(root)
+    warnings: list[dict[str, Any]] = []
+    for process in openness.processes:
+        if not fans[process.id]:
+            continue
+        for artifact in process.inputs:
+            writer = writers.get(artifact)
+            if writer is None or writer.id == process.id:
+                continue
+            field = f"{artifact.replace('-', '_')}_id"
+            for output in process.outputs:
+                schema = catalog.get(output.schema_ref)
+                properties = schema.get("properties") if isinstance(schema, dict) else None
+                if not isinstance(schema, dict) or schema.get("type") != "object":
+                    continue
+                if not isinstance(properties, dict) or field not in properties:
+                    continue
+                # The engine writes this field per actor, so each actor answers for its own.
+                if field in (output.actor_fields or []):
+                    continue
+                if any(
+                    isinstance(p, dict) and p.get("type") == "array" for p in properties.values()
+                ):
+                    continue
+                warnings.append(
+                    {
+                        "code": "READS_MANY_WRITES_ONE",
+                        "severity": "warning",
+                        "path": f"openness.processes.{process.id}.outputs",
+                        "message": (
+                            f"'{process.id}' reads every '{artifact}' written by "
+                            f"'{writer.id}' but answers with one record naming one "
+                            f"instance ('{field}'); the rest get no reaction. Give it a turn "
+                            "per instance (actors.per) or a list output to answer every one"
+                        ),
+                    }
+                )
+                break
+    return warnings
+
+
 def _validate_engine_fields(openness: OpennessSpec, source: Path) -> list[dict[str, str]]:
     """Refuse an actor or phase field the engine could not write as declared."""
     catalog = _schema_catalog(source)
@@ -1446,7 +1758,17 @@ def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
     resolvable: set[str] = set()
     try:
         expanded = expand_protocol_conditions(protocol.model_dump(mode="json"))
-    except ValueError:
+    except ValueError as refused:
+        if str(refused).startswith("CONDITION_ID_COLLISION"):
+            return [
+                {
+                    "code": "CONDITION_ID_COLLISION",
+                    "severity": "error",
+                    "dependency_section": "protocol",
+                    "path": "/protocol/factors",
+                    "message": str(refused).removeprefix("CONDITION_ID_COLLISION: "),
+                }
+            ]
         # The protocol declares both factors and explicit conditions.
         # PROTOCOL_CONDITIONS_AMBIGUOUS reports that; guessing which spelling
         # such a package would resolve is not this check's business.
@@ -1805,13 +2127,44 @@ class StudyCompiler:
         source: str | Path,
         *,
         theory_templates: Mapping[str, Mapping[str, Any]] | None = None,
+        stored: bool = False,
     ):
         self.source = Path(source)
+        # A specification the service stored may carry the defaults it once wrote;
+        # its metadata.json says the service stored it, whichever way it is named.
+        self.stored = stored or (self.source / "metadata.json").is_file()
         self.theory_templates = {
             str(key): dict(value) for key, value in (theory_templates or {}).items()
         }
+        # Unread keys found by _load; compile reports them with the other issues.
+        self._unread: list[dict[str, str]] = []
+
+    def _strip_unread(self, name: str, document: dict[str, Any]) -> dict[str, Any]:
+        """Remove keys nothing reads, recording each so compile can refuse it."""
+        if self.stored:
+            document = drop_legacy_defaults(name, document)
+        for key, why in UNREAD_KEYS.get(name, {}).items():
+            if key in document:
+                del document[key]
+                self._unread.append(
+                    {"code": "PROTOCOL_KEY_UNREAD", "path": f"/{name}/{key}", "message": why}
+                )
+        delays = document.get("delays")
+        if name == "theory" and isinstance(delays, list):
+            for index, delay in enumerate(delays):
+                if isinstance(delay, Mapping) and "rounds" in delay:
+                    delays[index] = {k: v for k, v in delay.items() if k != "rounds"}
+                    self._unread.append(
+                        {
+                            "code": "THEORY_DELAY_ROUNDS_UNREAD",
+                            "path": f"/theory/delays/{index}/rounds",
+                            "message": THEORY_DELAY_ROUNDS_MESSAGE,
+                        }
+                    )
+        return document
 
     def _load(self) -> dict[str, Any]:
+        self._unread = []
         loaded: dict[str, Any] = {}
         errors: list[str] = []
         for name, model in CANONICAL.items():
@@ -1840,6 +2193,8 @@ class StudyCompiler:
                     # reported rather than being buried under "extra inputs are
                     # not permitted" for the same key.
                     document = {k: v for k, v in document.items() if k not in found}
+            if isinstance(document, Mapping):
+                document = self._strip_unread(name, dict(document))
             try:
                 loaded[name] = model.model_validate(document)
             except ValidationError as exc:
@@ -1904,6 +2259,43 @@ class StudyCompiler:
                     ),
                 }
             )
+        from .runtime import ACTIVATION_ORDER_STREAM
+
+        matching = protocol.matching
+        for key in sorted(set(matching) - MATCHING_KEYS):
+            errors.append(
+                {
+                    "code": "MATCHING_KEY_UNKNOWN",
+                    "path": f"/protocol/matching/{key}",
+                    "message": (
+                        f"matching declares '{key}', which the engine never reads; it reads "
+                        "only enabled and shared_streams (`genesis drop-unread` removes it)"
+                    ),
+                }
+            )
+        streams = {str(s.get("id")) for s in protocol.random_streams if isinstance(s, dict)} | {
+            "conventional",
+            ACTIVATION_ORDER_STREAM,
+        }
+        # The runtime matches on an executor's own random_stream id too.
+        for process in loaded["openness"].processes:
+            named = (getattr(process.executor, "parameters", None) or {}).get("random_stream")
+            if named:
+                streams.add(str(named))
+        shared = matching.get("shared_streams")
+        for stream in shared if isinstance(shared, list) else []:
+            if str(stream) not in streams:
+                errors.append(
+                    {
+                        "code": "MATCHING_STREAM_UNKNOWN",
+                        "path": "/protocol/matching/shared_streams",
+                        "message": (
+                            f"shared stream '{stream}' is neither a declared random stream "
+                            f"nor an engine stream ({', '.join(sorted(streams))}), so it "
+                            "matches nothing"
+                        ),
+                    }
+                )
         graph: dict[str, set[str]] = {p: set() for p in process_ids}
         for process in openness.processes:
             if process.id in seen:
@@ -2481,9 +2873,11 @@ class StudyCompiler:
         errors.extend(_validate_retention(openness))
         errors.extend(_validate_retry_policies(openness))
         errors.extend(_validate_outcomes(loaded["outcomes"], domain))
+        errors.extend(_validate_datasets(loaded["outcomes"], domain, openness))
         errors.extend(_validate_run_length(loaded["protocol"], warnings))
         errors.extend(_validate_engine_fields(openness, self.source))
         warnings.extend(_advise_rounds_without_repeat(openness))
+        warnings.extend(_advise_reads_many_writes_one(openness, self.source))
         errors.extend(_validate_dependencies(openness))
         warnings.extend(_advise_inert_deterministic_processes(openness))
         warnings.extend(_advise_unwritten_states(domain, openness))
@@ -2587,7 +2981,7 @@ class StudyCompiler:
         # into prompt_templates.json. Accepting other suffixes here let a package
         # compile while its template silently went missing (H1).
         path = self.source / "prompts" / f"{prompt_ref}.txt"
-        return path.is_file() and _exclusion_reason(Path("prompts") / path.name) is None
+        return _exact_file(path) and _exclusion_reason(Path("prompts") / path.name) is None
 
     def _prompt_variants(self, prompt_ref: str) -> list[str]:
         """Prompt files for ``prompt_ref`` that are not the compiled ``.txt`` form."""
@@ -2604,7 +2998,7 @@ class StudyCompiler:
         return [
             schema_dir / f"{schema_ref}{suffix}"
             for suffix in suffixes
-            if (schema_dir / f"{schema_ref}{suffix}").is_file()
+            if _exact_file(schema_dir / f"{schema_ref}{suffix}")
         ]
 
     def _schema_exists(self, schema_ref: str) -> bool:
@@ -2643,6 +3037,7 @@ class StudyCompiler:
             digest_before = None
         loaded = self._load()
         errors = self._validate(loaded)
+        errors.extend(self._unread)
         theory_errors, theory_warnings = self._validate_theory(loaded)
         errors.extend(theory_errors)
         # Compile-time theory execution plan (G2/THY-001): researcher-approved

@@ -247,7 +247,7 @@ def _apply_fields(row: dict[str, Any], fields: list[Mapping[str, Any]]) -> dict[
             right = step.get("value")
             if right is None and isinstance(step.get("with_field"), str):
                 right = _resolve_path(row, str(step["with_field"]))
-            handler = ARITHMETIC_OPS.get(str(step.get("operator", "add")))
+            handler = ARITHMETIC_OPS.get(str(step.get("operator") or "add"))
             if handler is None:
                 operator = step.get("operator")
                 raise ValueError(f"OUTCOME_PLAN: unknown arithmetic operator '{operator}'")
@@ -257,7 +257,7 @@ def _apply_fields(row: dict[str, Any], fields: list[Mapping[str, Any]]) -> dict[
             right = step.get("value")
             if right is None and isinstance(step.get("with_field"), str):
                 right = _resolve_path(row, str(step["with_field"]))
-            handler = COMPARISON_OPS.get(str(step.get("operator", "eq")))
+            handler = COMPARISON_OPS.get(str(step.get("operator") or "eq"))
             if handler is None:
                 operator = step.get("operator")
                 raise ValueError(f"OUTCOME_PLAN: unknown comparison operator '{operator}'")
@@ -266,9 +266,7 @@ def _apply_fields(row: dict[str, Any], fields: list[Mapping[str, Any]]) -> dict[
             row[name] = None if result is None else bool(result)
         elif op == "conditional":
             condition = step.get("condition") or {}
-            value = _resolve_path(row, str(condition.get("field") or ""))
-            expected = condition.get("value")
-            row[name] = step.get("value") if value == expected else step.get("else_value")
+            row[name] = step.get("value") if _matches(row, condition) else step.get("else_value")
     return row
 
 
@@ -307,17 +305,17 @@ def _is_engine_column(key: str) -> bool:
 def _named_state_row(record: Mapping[str, Any], field: str) -> dict[str, Any]:
     """One snapshot reduced to ``field``, with the round still attached.
 
-    A missing field is null rather than the rest of the snapshot. A missing
-    field named ``phase`` must not be written as null: the round is recorded
-    in that column afterwards, and the null hid it. A value that is present,
-    including a stored null, stays.
+    A missing field is null rather than the rest of the snapshot. A field named
+    ``phase`` in a snapshot with a round is carried as ``phase`` here and moved
+    to ``state_phase`` afterwards, when the round takes the ``phase`` column.
+    A value that is present, including a stored null, stays.
     """
     row: dict[str, Any] = {}
     if field in record:
         row[field] = record[field]
     if "_round" in record:
         row["_round"] = record["_round"]
-    if field not in row and not (field == "phase" and "_round" in record):
+    if field not in row:
         row[field] = None
     return row
 
@@ -630,26 +628,30 @@ def materialize_datasets(
                         round_rows[round_key] = row
                 for row in round_rows.values():
                     rows.append(row)
+
             # The state branch is the only source where the engine injects the
             # ``_round`` annotation; drop it from the materialized rows. The
             # service's ``state_version`` annotation is likewise internal —
             # strip it here rather than letting it leak, but ONLY for state
             # datasets (event/artifact rows may legitimately carry their own
             # fields).
-            # The round a snapshot closed is kept as ``phase`` when the state
-            # does not already carry one: stripped, a per-round table could not
-            # say which round each row was.
-            rows = [
-                {
-                    **({"phase": row["_round"]} if "_round" in row and "phase" not in row else {}),
-                    **{
-                        key: value
-                        for key, value in row.items()
-                        if key not in ("_round", "state_version")
-                    },
-                }
-                for row in rows
-            ]
+            # The round a snapshot closed is the ``phase`` column: stripped, a
+            # per-round table could not say which round each row was. A stored
+            # field of that name moves to ``state_phase``. A row without a round
+            # keeps its stored ``phase``.
+            def _round_row(row: Mapping[str, Any]) -> dict[str, Any]:
+                kept = {k: v for k, v in row.items() if k not in ("_round", "state_version")}
+                if "_round" not in row:
+                    return kept
+                if "phase" in kept:
+                    # A stored ``state_phase`` keeps its own column.
+                    moved = "state_phase"
+                    while moved in kept:
+                        moved = f"from_{moved}"
+                    kept[moved] = kept.pop("phase")
+                return {"phase": row["_round"], **kept}
+
+            rows = [_round_row(row) for row in rows]
         if kind == "artifacts":
             # Drop the payload copy before explode and derived fields. A scalar
             # payload was already written under the declared artifact id. A

@@ -196,7 +196,7 @@ class ApiScriptedProvider:
 @pytest.fixture
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", ApiScriptedProvider)
-    return TestClient(create_app(tmp_path / "workspace"))
+    return TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
 
 
 def _profile(client: TestClient) -> None:
@@ -257,7 +257,7 @@ def test_session_lifecycle_via_api(client: TestClient) -> None:
     # Draft + preview.
     draft = client.post(f"/elicitation/sessions/{session_id}/draft")
     assert draft.status_code == 200
-    preview = client.get(f"/elicitation/sessions/{session_id}/preview")
+    preview = client.post(f"/elicitation/sessions/{session_id}/preview")
     assert preview.status_code == 200
     assert "study.yaml" in preview.json()["pending_preview"]["yaml_files"]
     # Approve advances to the next stage.
@@ -366,7 +366,7 @@ def test_new_study_web_flow_initializes_the_draft(client: TestClient) -> None:
     assert message.json()["status"] == "awaiting_approval"
     draft = client.post(f"/elicitation/sessions/{session_id}/draft")
     assert draft.status_code == 200
-    preview = client.get(f"/elicitation/sessions/{session_id}/preview")
+    preview = client.post(f"/elicitation/sessions/{session_id}/preview")
     assert preview.status_code == 200
     assert "study.yaml" in preview.json()["pending_preview"]["yaml_files"]
     spec = client.get("/specifications/brand-new-study")
@@ -399,7 +399,7 @@ def test_reopen_route_and_expected_version_conflicts(client: TestClient) -> None
     )
     draft = client.post(f"/elicitation/sessions/{session_id}/draft")
     assert draft.status_code == 200
-    preview = client.get(f"/elicitation/sessions/{session_id}/preview")
+    preview = client.post(f"/elicitation/sessions/{session_id}/preview")
     assert preview.status_code == 200
     approve = client.post(
         f"/elicitation/sessions/{session_id}/approve",
@@ -538,7 +538,7 @@ def test_allowed_actions_follow_elicitation_state(client: TestClient) -> None:
         "cancel",
     ]
 
-    previewed = client.get(f"/elicitation/sessions/{session_id}/preview").json()
+    previewed = client.post(f"/elicitation/sessions/{session_id}/preview").json()
     assert previewed["allowed_actions"] == [
         "approve",
         "revise",
@@ -628,7 +628,7 @@ def test_failed_feedback_preserves_review_and_retry_records_answer_once(
     sid = session["session_id"]
     client.post(f"/elicitation/sessions/{sid}/messages", json={"answer": "Study governance."})
     client.post(f"/elicitation/sessions/{sid}/draft")
-    original = client.get(f"/elicitation/sessions/{sid}/preview").json()
+    original = client.post(f"/elicitation/sessions/{sid}/preview").json()
     generate = ApiScriptedProvider.generate
 
     def unavailable(self, request):
@@ -685,7 +685,7 @@ def test_complete_five_stage_api_flow_recovers_revises_and_compiles(
         nonlocal session
         session = mutate("messages", {"answer": answer, "response_mode": "free_form"})
         session = mutate("draft", {})
-        preview = client.get(f"/elicitation/sessions/{session_id}/preview")
+        preview = client.post(f"/elicitation/sessions/{session_id}/preview")
         assert preview.status_code == 200, preview.text
         session = preview.json()
         assert not session["pending_preview"]["validation"]["errors"]
@@ -705,7 +705,7 @@ def test_complete_five_stage_api_flow_recovers_revises_and_compiles(
     )
     assert session["turns"][-1]["response_mode"] == "edited"
     session = mutate("draft", {})
-    session = client.get(f"/elicitation/sessions/{session_id}/preview").json()
+    session = client.post(f"/elicitation/sessions/{session_id}/preview").json()
     session = mutate("approve", {"approved_by": "researcher"})
 
     for answer in (
@@ -758,10 +758,10 @@ def test_session_preview_and_idempotency_survive_restart(client: TestClient) -> 
     answered = client.post(route + "/messages", json=body, headers={"Idempotency-Key": "first"})
     assert answered.status_code == 200
     assert client.post(route + "/draft").status_code == 200
-    preview = client.get(route + "/preview").json()
+    preview = client.post(route + "/preview").json()
     workspace = client.app.state.service.workspace
     client.app.state.service.close()
-    restarted = TestClient(create_app(workspace))
+    restarted = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     try:
         restored = restarted.get(route)
         assert restored.status_code == 200
@@ -795,7 +795,7 @@ def test_prose_processes_are_repaired_before_preview(client: TestClient, monkeyp
     route = f"/elicitation/sessions/{sid}"
     client.post(route + "/messages", json={"answer": "Study governance."})
     client.post(route + "/draft")
-    client.get(route + "/preview")
+    client.post(route + "/preview")
     assert client.post(route + "/approve", json={"approved_by": "researcher"}).status_code == 200
     client.post(route + "/messages", json={"answer": "Creators generate articles."})
     original = ApiScriptedProvider.generate
@@ -816,7 +816,7 @@ def test_prose_processes_are_repaired_before_preview(client: TestClient, monkeyp
     assert [a["status"] for a in result.json()["last_assistant_attempts"]] == ["invalid", "valid"]
     assert "ProcessSpec" in prompts[0]
     assert "valid dictionary" in prompts[1]
-    assert client.get(route + "/preview").status_code == 200
+    assert client.post(route + "/preview").status_code == 200
 
 
 def test_layer_one_context_reference_defers_only_until_domain(
@@ -835,7 +835,7 @@ def test_layer_one_context_reference_defers_only_until_domain(
     route = f"/elicitation/sessions/{sid}"
     client.post(route + "/messages", json={"answer": "Study creator governance."})
     client.post(route + "/draft")
-    client.get(route + "/preview")
+    client.post(route + "/preview")
     assert client.post(route + "/approve", json={"approved_by": "researcher"}).status_code == 200
     monkeypatch.setitem(
         STAGE_PATCHES,
@@ -856,7 +856,7 @@ def test_layer_one_context_reference_defers_only_until_domain(
     )
     client.post(route + "/messages", json={"answer": "Creators observe creator-context."})
     assert client.post(route + "/draft").status_code == 200
-    preview = client.get(route + "/preview").json()["pending_preview"]["validation"]
+    preview = client.post(route + "/preview").json()["pending_preview"]["validation"]
     assert not preview["errors"]
     assert any(w["code"] == "REF_CONTEXT_POLICY" for w in preview["warnings"])
     approved = client.post(route + "/approve", json={"approved_by": "researcher"})
@@ -873,3 +873,53 @@ def test_layer_one_context_reference_defers_only_until_domain(
 
     compiler = StudyCompiler(directory)
     assert any(e["code"] == "REF_CONTEXT_POLICY" for e in compiler._validate(compiler._load()))
+
+
+def _drafted_session(client: TestClient) -> str:
+    """A session with a pending patch: one answer posted, then drafted."""
+    _profile(client)
+    started = client.post(
+        "/elicitation/sessions",
+        json={
+            "specification_id": "api-study",
+            "workflow_id": "three-layer-study",
+            "model_profile_id": "assistant",
+            "researcher_id": "researcher",
+        },
+    )
+    assert started.status_code == 201, started.text
+    session_id = started.json()["session_id"]
+    turn = client.post(
+        f"/elicitation/sessions/{session_id}/messages",
+        json={"answer": "A foundation answer.", "response_mode": "free_form"},
+    )
+    assert turn.status_code == 200, turn.text
+    draft = client.post(f"/elicitation/sessions/{session_id}/draft")
+    assert draft.status_code == 200, draft.text
+    return session_id
+
+
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        pytest.param({"Origin": "http://127.0.0.1"}, None, id="own-origin-no-body"),
+        pytest.param({}, None, id="no-origin-no-body"),
+        pytest.param(
+            {"Origin": "http://127.0.0.1", "Content-Type": "application/json"},
+            b"",
+            id="own-origin-ui-request",
+        ),
+        pytest.param({"Content-Type": "application/json"}, b"{}", id="no-origin-empty-json"),
+    ],
+)
+def test_the_researcher_s_preview_is_a_post(
+    client: TestClient, headers: dict[str, str], body: bytes | None
+) -> None:
+    # Plan decision d2: the preview stores a pending preview and may call the
+    # intent check's model, so it is a POST and falls under the Origin check.
+    session_id = _drafted_session(client)
+    preview = client.post(
+        f"/elicitation/sessions/{session_id}/preview", content=body, headers=headers
+    )
+    assert preview.status_code == 200, preview.text
+    assert "study.yaml" in preview.json()["pending_preview"]["yaml_files"]

@@ -71,3 +71,9 @@ demos/demo-workspace/
 
 # Local review probes, not part of the project.
 .probe_verify/
+
+# open-orch runtime state: the runner's workspaces and each run's directory,
+# and the worktrees an Actor started by hand makes.
+.orch/workspaces/
+.orch/run/
+.worktrees/

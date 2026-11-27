@@ -26,7 +26,7 @@ def test_clickbait_mini_is_a_canonical_executable_package(tmp_path) -> None:
     }.issubset(modes)
     assert len(expand_protocol_conditions(protocol)) == 6
     assert protocol["time_model"] == {"type": "rounds", "start": 1, "end": 6, "step": 1}
-    assert protocol["phases"][1] == {"id": "treatment", "start": 4, "end": 6}
+    assert "phases" not in protocol
 
 
 def test_clickbait_mini_declares_information_boundaries_and_longitudinal_state(

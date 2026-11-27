@@ -102,7 +102,7 @@ def test_the_tables_and_the_experiment_export_are_driven_from_the_page() -> None
 
 
 def test_the_dataset_routes_serve_what_the_export_writes(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path))
+    client = TestClient(create_app(tmp_path), base_url="http://127.0.0.1")
     service = client.app.state.service
     draft = service.create_specification(STUDY)
     service.approve_specification("tables", draft["version"], "researcher")

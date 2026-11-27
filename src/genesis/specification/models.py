@@ -426,7 +426,6 @@ class TheoryDelay(StrictModel):
 
     id: StableId | None = None
     process: StableId
-    rounds: int = 0
     execution: TheoryExecutionBinding | None = None
 
 
@@ -600,31 +599,17 @@ class ProtocolFactor(StrictModel):
     branchable: bool = Field(default=False)
 
 
-class ProtocolPhase(StrictModel):
-    id: StableId
-    start: int | float
-    end: int | float
-
-    @model_validator(mode="after")
-    def ordered_bounds(self) -> ProtocolPhase:
-        if self.end < self.start:
-            raise ValueError("protocol phase end must not precede start")
-        return self
-
-
 class ProtocolSpec(CanonicalArtifact):
     time_model: TimeModel
     termination: list[dict[str, Any]] = Field(default_factory=list)
     conditions: list[dict[str, Any]] = Field(default_factory=list)
     factors: list[ProtocolFactor] = Field(default_factory=list)
-    phases: list[ProtocolPhase] = Field(default_factory=list)
     # No ``replications``: how many draws to take says how much of the study to
     # realise, not what the study is, so it belongs to the run. Keeping it here
     # made the build hash mean "one sample size" rather than "one study", and
     # made a count that a researcher simply states pass through LLM elicitation.
     matching: dict[str, Any] = Field(default_factory=dict)
     random_streams: list[dict[str, Any]] = Field(default_factory=list)
-    model_freezing: bool = True
     # No ``budgets``/``checkpoints``/``replay_retention``. A cap on events is a
     # spend guard the run sets; the other two were never read by anything, so
     # they promised a durability policy the runtime does not implement.
@@ -634,15 +619,6 @@ class ProtocolSpec(CanonicalArtifact):
         factor_ids = [factor.id for factor in self.factors]
         if len(factor_ids) != len(set(factor_ids)):
             raise ValueError("protocol factor ids must be unique")
-        phase_ids = [phase.id for phase in self.phases]
-        if len(phase_ids) != len(set(phase_ids)):
-            raise ValueError("protocol phase ids must be unique")
-        ordered = sorted(self.phases, key=lambda phase: (phase.start, phase.end, phase.id))
-        if any(
-            current.start <= previous.end
-            for previous, current in zip(ordered, ordered[1:], strict=False)
-        ):
-            raise ValueError("protocol phases must not overlap")
         return self
 
 

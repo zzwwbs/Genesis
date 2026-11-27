@@ -226,7 +226,7 @@ def test_losing_the_lease_mid_run_stops_without_claiming_the_run(tmp_path: Path)
 
 
 def test_resume_executes_the_run_from_the_api_and_refuses_an_ended_one(tmp_path: Path) -> None:
-    client = TestClient(create_app(service=_service(tmp_path)))
+    client = TestClient(create_app(service=_service(tmp_path)), base_url="http://127.0.0.1")
     service = client.app.state.service
     try:
         service.execute_run("run", executor_overrides={"tick": _raising_at(2, CREDIT)})

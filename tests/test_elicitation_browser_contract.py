@@ -10,7 +10,7 @@ from genesis.app import create_app
 
 
 def test_web_ui_ships_the_chat_workspace(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     response = client.get("/ui")
     assert response.status_code == 200
     html = response.text
@@ -45,7 +45,7 @@ def test_web_ui_ships_the_chat_workspace(tmp_path: Path) -> None:
 
 def test_chat_workspace_uses_separate_actions(tmp_path: Path) -> None:
     """Sending an answer must be a distinct action from approving a stage."""
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     html = client.get("/ui").text
     send_index = html.find("function sendElicitation()")
     approve_index = html.find("function approveElicitation()")
@@ -55,7 +55,7 @@ def test_chat_workspace_uses_separate_actions(tmp_path: Path) -> None:
 
 
 def test_suggestion_selection_provenance_is_submitted(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     html = client.get("/ui").text
     for marker in (
         "selectedSuggestionIndex",
@@ -71,7 +71,7 @@ def test_suggestion_selection_provenance_is_submitted(tmp_path: Path) -> None:
 
 def test_web_ui_is_tab_based_with_four_workspaces(tmp_path: Path) -> None:
     """The redesigned UI hosts four tabs: models, specification, run, outputs."""
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     html = client.get("/ui").text
     for marker in (
         "switchTab('models')",
@@ -93,7 +93,7 @@ def test_web_ui_is_tab_based_with_four_workspaces(tmp_path: Path) -> None:
 
 
 def test_elicitation_workspace_has_semantic_research_layout(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     html = client.get("/ui").text
     for marker in (
         'id="workspace-topbar"',
@@ -108,3 +108,15 @@ def test_elicitation_workspace_has_semantic_research_layout(tmp_path: Path) -> N
         'id="elicitation-diagnostics"',
     ):
         assert marker in html
+
+
+def test_the_ui_requests_the_preview_with_a_post(tmp_path: Path) -> None:
+    """Plan decision d2: the preview changes the session, so the UI POSTs it."""
+    import re
+
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
+    html = client.get("/ui").text
+    calls = re.findall(r"request\(`/elicitation/sessions/\$\{[^}]+\}/preview`,\s*\{([^}]*)\}", html)
+    assert calls, "previewElicitation no longer requests the preview route"
+    for options in calls:
+        assert re.search(r"method:\s*'POST'", options), f"the preview is not a POST: {options}"

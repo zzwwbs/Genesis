@@ -65,7 +65,7 @@ def _prepared_workspace(tmp_path: Path) -> Path:
 
 def test_process_map_accepts_slash_bearing_build_ref(tmp_path: Path) -> None:
     workspace = _prepared_workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     response = client.get("/builds/builds%2Fexchange-study/processes")
     assert response.status_code == 200
     processes = response.json().get("processes", [])
@@ -107,7 +107,7 @@ def test_run_bundle_roundtrip_import_for_exploration(tmp_path: Path) -> None:
             assert json.loads((again / "outcomes.json").read_text()) == service.evaluate_outcomes(
                 "xrun"
             )
-            client = TestClient(create_app(other))
+            client = TestClient(create_app(other), base_url="http://127.0.0.1")
             assert client.get("/runs/imported-xrun/events").status_code == 200
             assert client.get("/runs/imported-xrun/outcomes").status_code == 200
             # idempotency: a second import of the same bundle is rejected
@@ -124,7 +124,7 @@ def test_run_bundle_roundtrip_import_for_exploration(tmp_path: Path) -> None:
 
 def test_outcomes_endpoint_returns_plan_rows(tmp_path: Path) -> None:
     workspace = _prepared_workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     response = client.get("/runs/xrun/outcomes")
     assert response.status_code == 200
     rows = response.json()
@@ -171,7 +171,7 @@ def test_import_row_is_isolated_from_source_workspace(tmp_path: Path) -> None:
 def test_natural_trace_requires_a_starting_point_when_none_is_declared(tmp_path: Path) -> None:
     """A package declaring no trace must be told what to pass, not guessed at."""
     workspace = _prepared_workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     assert client.get("/runs/xrun/traces").json()["traces"] == []
     response = client.get("/runs/xrun/natural-trace")
     assert response.status_code == 422
@@ -189,7 +189,7 @@ def test_natural_trace_walks_from_any_actor_without_a_declaration(tmp_path: Path
         events = service.trace_run("xrun")
     finally:
         service.close()
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
 
     # An unknown actor is a structured error, not an empty illustration.
     response = client.get("/runs/xrun/natural-trace", params={"actor": "nobody"})

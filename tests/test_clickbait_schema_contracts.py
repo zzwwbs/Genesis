@@ -76,7 +76,7 @@ def test_actor_selector_requires_exactly_one_source_form() -> None:
         )
 
 
-def test_protocol_accepts_factorial_design_and_treatment_phases() -> None:
+def test_protocol_accepts_factorial_design() -> None:
     protocol = ProtocolSpec.model_validate(
         {
             "schema_version": "1.0",
@@ -86,10 +86,6 @@ def test_protocol_accepts_factorial_design_and_treatment_phases() -> None:
                 {"id": "governance", "levels": ["none", "opaque", "disclosed"]},
                 {"id": "peer-visibility", "levels": ["low", "high"]},
             ],
-            "phases": [
-                {"id": "baseline", "start": 1, "end": 3},
-                {"id": "treatment", "start": 4, "end": 6},
-            ],
             "matching": {
                 "enabled": True,
                 "shared_streams": ["initial-world", "conventional"],
@@ -98,10 +94,9 @@ def test_protocol_accepts_factorial_design_and_treatment_phases() -> None:
     )
 
     assert [factor.id for factor in protocol.factors] == ["governance", "peer-visibility"]
-    assert protocol.phases[1].start == 4
 
 
-def test_protocol_rejects_empty_factor_levels_and_overlapping_phases() -> None:
+def test_protocol_rejects_empty_factor_levels() -> None:
     base = {
         "schema_version": "1.0",
         "study_id": "clickbait-mini",
@@ -109,13 +104,3 @@ def test_protocol_rejects_empty_factor_levels_and_overlapping_phases() -> None:
     }
     with pytest.raises(ValidationError):
         ProtocolSpec.model_validate({**base, "factors": [{"id": "governance", "levels": []}]})
-    with pytest.raises(ValidationError, match="protocol phases must not overlap"):
-        ProtocolSpec.model_validate(
-            {
-                **base,
-                "phases": [
-                    {"id": "baseline", "start": 1, "end": 4},
-                    {"id": "treatment", "start": 4, "end": 6},
-                ],
-            }
-        )

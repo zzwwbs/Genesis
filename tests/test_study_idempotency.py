@@ -16,7 +16,7 @@ from genesis.persistence import PersistenceCoordinator
 
 
 def test_a_key_reused_with_a_different_body_is_a_conflict(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path))
+    client = TestClient(create_app(tmp_path), base_url="http://127.0.0.1")
     headers = {"Idempotency-Key": "k1"}
     first = client.post("/studies", json={"id": "study-a", "title": "A"}, headers=headers)
     again = client.post("/studies", json={"id": "study-a", "title": "A"}, headers=headers)

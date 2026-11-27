@@ -522,7 +522,7 @@ def test_api_execute_accepts_only_known_options(tmp_path: Path) -> None:
 
     service.execute_run = execute_run  # type: ignore[method-assign]
     try:
-        client = TestClient(create_app(service=service))
+        client = TestClient(create_app(service=service), base_url="http://127.0.0.1")
         assert client.post("/runs/r1/execute").status_code == 200
         assert client.post("/runs/r1/execute", json={"max_concurrency": 4}).status_code == 200
         refused = client.post("/runs/r1/execute", json={"parallel": True})

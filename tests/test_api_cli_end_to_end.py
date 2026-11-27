@@ -10,18 +10,18 @@ from genesis.cli import main
 
 def test_api_state_survives_application_restart(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
-    first = TestClient(create_app(workspace))
+    first = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     created = first.post("/studies", json={"id": "demo-study", "title": "Demo"})
     assert created.status_code == 201
 
-    second = TestClient(create_app(workspace))
+    second = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     fetched = second.get("/studies/demo-study")
     assert fetched.status_code == 200
     assert fetched.json()["title"] == "Demo"
 
 
 def test_api_rejects_malformed_expected_version(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     assert client.post("/runs", json={"id": "run-1"}).status_code == 201
     response = client.post("/runs/run-1/pause", headers={"If-Match": "not-an-integer"})
     assert response.status_code == 422

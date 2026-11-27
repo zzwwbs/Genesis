@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from genesis.persistence import ObjectStore, PersistenceCoordinator
+from genesis.persistence import ObjectRef, ObjectStore, PersistenceCoordinator
 
 
 def coordinator(tmp_path):
@@ -233,7 +233,15 @@ def test_exact_populated_v0_schema_upgrades_to_strict_v2_without_data_loss(tmp_p
     assert persistence.count("states") == 1
     assert persistence.count("artifacts") == 1
     assert persistence.count("checkpoints") == 1
-    assert persistence.restore_checkpoint("1") == {"phase": 1}
+    # Checkpoints are no longer written or read (spec 12.2 deferred), but a
+    # legacy row and the object it references survive the migration intact.
+    [(digest, expected)] = persistence.connection.execute(
+        "SELECT payload_ref, integrity_hash FROM checkpoints WHERE checkpoint_id = 1"
+    ).fetchall()
+    assert persistence.connection.execute(
+        "SELECT 1 FROM objects WHERE digest = ?", (digest,)
+    ).fetchone()
+    assert expected == hashlib.sha256(b'{"phase":1}').hexdigest()
     assert persistence.connection.execute(
         "SELECT event_id, run_id, kind FROM events"
     ).fetchone() == (event["event_id"], event["run_id"], event["kind"])
@@ -273,7 +281,15 @@ def test_populated_immediate_prior_seven_table_v0_upgrades_without_data_loss(tmp
     ).fetchone() == (artifacts[0]["artifact_id"], artifacts[0]["run_id"])
     assert persistence.get_study(study["id"]) == study
     assert persistence.get_run(run["id"]) == run
-    assert persistence.restore_checkpoint("1") == {"phase": 1}
+    # Checkpoints are no longer written or read (spec 12.2 deferred), but a
+    # legacy row and the object it references survive the migration intact.
+    [(digest, expected)] = persistence.connection.execute(
+        "SELECT payload_ref, integrity_hash FROM checkpoints WHERE checkpoint_id = 1"
+    ).fetchall()
+    assert persistence.connection.execute(
+        "SELECT 1 FROM objects WHERE digest = ?", (digest,)
+    ).fetchone()
+    assert expected == hashlib.sha256(b'{"phase":1}').hexdigest()
     assert persistence.connection.execute("PRAGMA foreign_key_check").fetchall() == []
     for table, column in (
         ("objects", "digest"),
@@ -524,18 +540,16 @@ def test_concurrent_commits_on_shared_coordinator_are_serialized(tmp_path):
 def test_database_object_metadata_conflict_is_detected_across_live_coordinators(tmp_path):
     first = coordinator(tmp_path)
     second = coordinator(tmp_path)
-    checkpoint = {"score": 1}
-    encoded = json.dumps(checkpoint, sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps({"score": 1}, sort_keys=True, separators=(",", ":")).encode()
     first.commit_process_result(
         {"event_id": "event-1", "run_id": "run-one", "kind": "completed"},
         {"run_id": "run-one", "state_version": 1, "payload": encoded},
         [],
     )
-
+    # The same bytes recorded by the other coordinator as a different media type.
+    conflicting = ObjectRef(hashlib.sha256(encoded).hexdigest(), "application/json", len(encoded))
     with pytest.raises(ValueError, match="metadata"):
-        second.create_checkpoint("run-one", checkpoint)
-
-    assert second.count("checkpoints") == 0
+        second._record_object(conflicting)
 
 
 def test_database_schema_uses_explicit_current_user_version(tmp_path):

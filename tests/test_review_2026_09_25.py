@@ -277,7 +277,7 @@ def test_a_bad_per_profile_limit_is_refused_before_any_cell_is_created(tmp_path:
     finally:
         service.close()
 
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
 
     def post(limit: Any) -> int:
         return client.post(

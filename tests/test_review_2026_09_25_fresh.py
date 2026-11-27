@@ -573,7 +573,7 @@ def test_a_missing_package_snapshot_is_a_404(tmp_path: Path) -> None:
     from genesis.app import create_app
 
     GenesisService(tmp_path / "ws").close()
-    client = TestClient(create_app(tmp_path / "ws"))
+    client = TestClient(create_app(tmp_path / "ws"), base_url="http://127.0.0.1")
     assert client.get("/specifications/nope/versions/1/snapshot").status_code == 404
 
 
@@ -1007,7 +1007,7 @@ def test_an_anonymous_package_post_always_succeeds(tmp_path: Path) -> None:
     from genesis.app import create_app
 
     workspace = tmp_path / "ws"
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     codes = [
         client.post("/packages", json={"title": f"p{index}"}).status_code for index in range(40)
     ]
@@ -1110,7 +1110,7 @@ def test_a_missing_build_is_not_found(tmp_path: Path) -> None:
     from genesis.app import create_app
 
     GenesisService(tmp_path / "ws").close()
-    client = TestClient(create_app(tmp_path / "ws"))
+    client = TestClient(create_app(tmp_path / "ws"), base_url="http://127.0.0.1")
     assert client.get("/builds/builds/does-not-exist/processes").status_code == 404
 
 
@@ -1419,7 +1419,7 @@ def test_an_unknown_export_mode_is_refused(tmp_path: Path) -> None:
             service.export_run("missing-run", "exports/x", mode="Reproducibility")
     finally:
         service.close()
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     response = client.post(
         "/exports", json={"run_id": "r", "output": "exports/x", "mode": "REPRODUCIBILITY"}
     )

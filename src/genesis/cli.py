@@ -18,11 +18,19 @@ def warn_non_local_binding(host: str) -> bool:
     """Return True and warn when the server is bound to a non-local interface."""
     if host in _LOCAL_HOSTS:
         return False
-    print(
-        f"WARNING: binding to non-local interface '{host}'. GENESIS is a local-first "
-        "research system; confirm this exposure is intended.",
-        file=sys.stderr,
-    )
+    if host in {"0.0.0.0", "::"}:
+        message = (
+            f"WARNING: binding to non-local interface '{host}' (every interface). "
+            "The server answers only requests addressed to localhost or 127.0.0.1; "
+            "another machine needs "
+            "--host <this machine's address>."
+        )
+    else:
+        message = (
+            f"WARNING: binding to non-local interface '{host}'. GENESIS is a local-first "
+            "research system; confirm this exposure is intended."
+        )
+    print(message, file=sys.stderr)
     return True
 
 
@@ -52,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         "backup": "Back up the local database",
         "gc": "Report unreferenced object files; remove them with --apply",
         "integrity-check": "Verify a compiled build",
+        "drop-unread": "Remove the declarations the compiler refuses from a stored specification",
     }.items():
         command = subparsers.add_parser(name, help=help_text)
         command.add_argument("path", nargs="?", default=".")
@@ -86,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
                 dest="overrides",
                 metavar="FACTOR=VALUE",
                 help="Branchable factor override (branch mode; repeatable)",
+            )
+        if name == "drop-unread":
+            command.add_argument("--specification", default=None, help="Specification id")
+            command.add_argument(
+                "--version", default=None, type=int, help="Current version (default: the latest)"
             )
         if name == "gc":
             command.add_argument(
@@ -207,7 +221,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         from genesis.app import create_app
 
         warn_non_local_binding(args.host)
-        uvicorn.run(create_app(args.workspace), host=args.host, port=args.port)
+        uvicorn.run(
+            create_app(args.workspace, bound_host=args.host), host=args.host, port=args.port
+        )
     elif args.command == "init":
         from genesis.service import GenesisService
 
@@ -296,6 +312,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         service = GenesisService(args.path)
         try:
             print(json.dumps(service.collect_garbage(apply=bool(args.apply))))
+        finally:
+            service.close()
+    elif args.command == "drop-unread":
+        if not args.specification:
+            raise SystemExit("drop-unread requires --specification")
+        from genesis.service import GenesisService
+
+        service = GenesisService(args.path)
+        try:
+            version = args.version or service.get_specification(args.specification)["version"]
+            result = service.drop_unread_declarations(args.specification, version)
+            print(json.dumps({key: result[key] for key in ("version", "status", "removed")}))
         finally:
             service.close()
     elif args.command == "backup":

@@ -18,6 +18,7 @@ import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
@@ -50,6 +51,11 @@ MAX_ERROR_BODY_BYTES = 64 * 1024
 
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_CAP_SECONDS = 60.0
+
+
+def key_is_printable_ascii(key: str) -> bool:
+    """Whether every character of ``key`` can sit in an Authorization header."""
+    return all(0x21 <= ord(char) <= 0x7E for char in key)
 
 
 def _retry_after_seconds(value: str | None, now: datetime | None = None) -> float | None:
@@ -704,6 +710,22 @@ def _provider_error_token(detail: str) -> str:
     return ""
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Following a redirect would send the Authorization header wherever it points."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        target = urllib.parse.urlparse(newurl)
+        raise ValueError(
+            f"PROVIDER_REDIRECT: the endpoint redirected (HTTP {code}) to "
+            f"{target.scheme}://{target.netloc}; update the profile's base_url instead"
+        )
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
 class OpenAICompatibleProvider:
     """Small adapter for providers implementing OpenAI Chat Completions."""
 
@@ -809,7 +831,7 @@ class OpenAICompatibleProvider:
 
         def _open() -> None:
             try:
-                with urllib.request.urlopen(http_request, timeout=self.timeout) as response:
+                with _OPENER.open(http_request, timeout=self.timeout) as response:
                     body = response.read(MAX_RESPONSE_BYTES + 1)
                     if len(body) > MAX_RESPONSE_BYTES:
                         # Read without a bound, a stalling or hostile endpoint
@@ -854,12 +876,22 @@ class OpenAICompatibleProvider:
             raise result
         return result
 
+    @classmethod
+    def credential_available(cls, api_key: str | None, api_key_env: str) -> bool:
+        """Whether a call could authenticate: a stored key, else the environment's."""
+        return bool(api_key or os.environ.get(api_key_env))
+
     def generate(self, request: ProviderRequest) -> ProviderResponse:
-        api_key = self.api_key or os.environ.get(self.api_key_env)
+        api_key = (self.api_key or os.environ.get(self.api_key_env) or "").strip()
         if not api_key:
             raise ValueError(
                 f"PROVIDER_CREDENTIAL: credential unavailable; set {self.api_key_env} "
                 "or store an api_key on the model profile"
+            )
+        if not key_is_printable_ascii(api_key):
+            raise ValueError(
+                f"PROVIDER_CREDENTIAL: the key from {self.api_key_env} or the model profile "
+                "is not printable ASCII; paste it again"
             )
         messages = [{"role": "user", "content": request.prompt}]
         if request.system is not None:

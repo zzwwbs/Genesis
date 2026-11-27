@@ -239,8 +239,23 @@ def _expected_version(value: str | None) -> int:
     return version
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+_WILDCARD_HOSTS = {"0.0.0.0", "::"}
+
+
+def _host_name(host_header: str) -> str:
+    """The Host header without its port, lowercased; an IPv6 literal keeps its brackets."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        return host[: host.find("]") + 1]
+    return host.partition(":")[0]
+
+
 def create_app(
-    workspace: str | Path | None = None, *, service: GenesisService | None = None
+    workspace: str | Path | None = None,
+    *,
+    service: GenesisService | None = None,
+    bound_host: str | None = None,
 ) -> FastAPI:
     if service is None:
         root = (
@@ -250,6 +265,29 @@ def create_app(
     app = FastAPI(title="GENESIS", version=__version__)
     app.state.service = service
     app.state.idempotency = {}
+    # A wildcard bind names no host a request could be addressed to, so only loopback
+    # names are accepted for it; reach it by another name by binding that address.
+    allowed_hosts = set(_LOOPBACK_HOSTS)
+    if bound_host and bound_host not in _WILDCARD_HOSTS:
+        allowed_hosts.add(
+            f"[{bound_host.strip('[]').lower()}]" if ":" in bound_host else bound_host.lower()
+        )
+
+    @app.middleware("http")
+    async def local_only_middleware(request: Request, call_next: Any) -> Any:
+        host = request.headers.get("host", "")
+        if _host_name(host) not in allowed_hosts:
+            return _error("FORBIDDEN_HOST", "request is not addressed to this machine", 421)
+        origin = request.headers.get("origin")
+        if (
+            origin is not None
+            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and origin != f"{request.url.scheme}://{host}"
+        ):
+            return _error(
+                "FORBIDDEN_ORIGIN", "write requests must come from this server's own page", 403
+            )
+        return await call_next(request)
 
     @app.middleware("http")
     async def correlation_middleware(request: Request, call_next: Any) -> Any:
@@ -994,7 +1032,7 @@ def create_app(
         except Exception as exc:
             return _service_error(exc)
 
-    @app.get("/elicitation/sessions/{session_id}/preview")
+    @app.post("/elicitation/sessions/{session_id}/preview")
     def elicitation_preview(session_id: str) -> Any:
         try:
             return service.preview_elicitation_stage(session_id)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -30,6 +31,65 @@ sys.path.insert(0, str(ROOT))
 
 WORKSPACE = ROOT / "genesis-workspace"
 DB = WORKSPACE / ".genesis" / "genesis.db"
+
+# The fields that carry an id (an event or artifact id embeds its run's id, and an
+# artifact instance id embeds it after the declared artifact id). Everything else,
+# dictionary keys and free text included, is data and is never rewritten.
+ID_FIELDS = frozenset(
+    {
+        "run_id",
+        "event_id",
+        "invocation_id",
+        "artifact_id",
+        "artifact_instance_id",
+        "producer_event",
+        "parent_events",
+        "lineage",
+        "input_refs",
+        "experiment_id",
+    }
+)
+
+
+def rekey_ids(value: object, old: str, new: str, key: str | None = None) -> object:
+    """``value`` with the whole-token run id ``old`` replaced inside id fields only."""
+    if isinstance(value, dict):
+        return {k: rekey_ids(v, old, new, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rekey_ids(v, old, new, key) for v in value]
+    if isinstance(value, str) and key in ID_FIELDS:
+        # Once: the run id is the first token of the ids that embed it (after the
+        # declared artifact id, for an instance), so a process or artifact spelled
+        # like the run, later in the same id, is not the run.
+        return re.sub(rf"(?<!\w){re.escape(old)}(?!\w)", lambda _m: new, value, count=1)
+    return value
+
+
+def id_text(*values: object) -> str:
+    """Every id-field string in ``values``, joined: where the old id may still show."""
+    found: list[str] = []
+
+    def walk(value: object, key: str | None) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, key)
+        elif isinstance(value, str) and key in ID_FIELDS:
+            found.append(value)
+
+    walk(list(values), None)
+    return "\n".join(found)
+
+
+def without_ids(value: object, key: str | None = None) -> object:
+    """``value`` with every id field dropped: what a rename must leave unchanged."""
+    if isinstance(value, dict):
+        return {k: without_ids(v, k) for k, v in value.items() if k not in ID_FIELDS}
+    if isinstance(value, list):
+        return [without_ids(v, key) for v in value]
+    return value
 
 
 def main() -> int:
@@ -77,17 +137,16 @@ def main() -> int:
     old, new = args.run, args.new_id
 
     def rekey(value: object) -> object:
-        if isinstance(value, dict):
-            return {rekey(k): rekey(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [rekey(v) for v in value]
-        if isinstance(value, str):
-            return value.replace(old, new)
-        return value
+        return rekey_ids(value, old, new)
 
+    before = [events, artifacts, manifest]
     events = rekey(events)
     artifacts = rekey(artifacts)
     manifest = rekey(manifest)
+    # Self-check: only id fields may have changed.
+    if without_ids(before) != without_ids([events, artifacts, manifest]):
+        print("rename changed data outside the id fields; nothing imported")
+        return 1
     manifest["run_id"] = new
     source_build = run_payload.get("build") or run_payload.get("build_path") or ""
     if source_build:
@@ -145,8 +204,14 @@ def main() -> int:
         # The manifest deliberately retains the original identity in
         # randomness_inputs/renamed_from, so only events and artifacts are
         # checked for leftover references to the old id.
-        leftovers = sum(str(e).count(old) for e in events) + sum(
-            str(e).count(old) for e in artifacts
+        # An id still carrying the old token and no new one was missed; a later
+        # token spelled like the old id is a process or artifact, not the run.
+        token = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)")
+        new_token = re.compile(rf"(?<!\w){re.escape(new)}(?!\w)")
+        leftovers = sum(
+            1
+            for line in id_text(events, artifacts).splitlines()
+            if token.search(line) and not new_token.search(line)
         )
         result["old_id_occurrences_remaining"] = leftovers
         result["randomness_identity"] = old

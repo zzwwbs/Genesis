@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -420,6 +421,7 @@ class PersistenceCoordinator:
                 artifact_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL,
                 payload_ref TEXT NOT NULL REFERENCES objects(digest)
             )""",
+            # Checkpoints are deferred (spec 12.2): the table is only migrated, never written.
             """CREATE TABLE IF NOT EXISTS checkpoints (
                 checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                 payload_ref TEXT NOT NULL REFERENCES objects(digest), integrity_hash TEXT NOT NULL
@@ -1275,6 +1277,30 @@ class PersistenceCoordinator:
             ).fetchall()
         ]
 
+    def _event_rows_since_base(self, run_id: str) -> list[tuple[int, str, str | None]]:
+        """(rowid, payload_ref, form) from the run's last event base to its tail.
+
+        The rows are walked newest first and the walk stops at the first row
+        that is not a patch, so neither SQLite nor Python visits the run's
+        earlier rows. A row with no recorded form predates the encoding and is
+        a base (STH-008), which is why the form is tested in Python rather than
+        as ``form != 'patch'`` in SQL. If the run has no base at all the whole
+        list is returned, so an incomplete history is stored whole as before.
+        """
+        rows: list[tuple[int, str, str | None]] = []
+        cursor = self.connection.execute(
+            "SELECT rowid, payload_ref, form FROM events WHERE run_id = ? ORDER BY rowid DESC",
+            (run_id,),
+        )
+        for rowid, ref, form in cursor:
+            rows.append((int(rowid), str(ref), form))
+            if form != FORM_PATCH:
+                rows.reverse()
+                return rows
+        if not rows:
+            return rows
+        return self._event_rows(run_id)
+
     def _encode_event_for_storage(self, run_id: str, payload: bytes) -> tuple[str, bytes]:
         """Store this event whole or as a patch against its predecessor.
 
@@ -1284,7 +1310,7 @@ class PersistenceCoordinator:
         regression: measured on real evidence, patching events unconditionally
         would have inflated artifacts 1.48 -> 1.76 MB, which this rule prevents.
         """
-        rows = self._event_rows(run_id)
+        rows = self._event_rows_since_base(run_id)
         if not rows:
             return FORM_BASE, payload
         # STH-012: only a payload that round-trips byte-for-byte may be patched,
@@ -1463,6 +1489,32 @@ class PersistenceCoordinator:
             ).fetchall()
         ]
 
+    def _state_rows_since_base(self, run_id: str) -> list[tuple[int, str, str | None]]:
+        """(version, payload_ref, form) from the run's last state base to its tail.
+
+        The versions are walked newest first and the walk stops at the first row
+        that is not a patch, so neither SQLite nor Python visits the run's
+        earlier rows. A row with no recorded form predates the encoding and is
+        a base (STH-008), which is why the form is tested in Python rather than
+        as ``form != 'patch'`` in SQL. If the run has no base at all the whole
+        list is returned, so a cold ``_reconstruct_state`` raises
+        ``STATE_BASE_MISSING`` exactly as it did before.
+        """
+        rows: list[tuple[int, str, str | None]] = []
+        cursor = self.connection.execute(
+            """SELECT state_version, payload_ref, form FROM states
+               WHERE run_id = ? ORDER BY state_version DESC""",
+            (run_id,),
+        )
+        for version, ref, form in cursor:
+            rows.append((int(version), str(ref), form))
+            if form != FORM_PATCH:
+                rows.reverse()
+                return rows
+        if not rows:
+            return rows
+        return self._state_rows(run_id)
+
     def _encode_state_for_storage(
         self, run_id: str, previous_version: int, payload: bytes
     ) -> tuple[str, bytes]:
@@ -1474,7 +1526,7 @@ class PersistenceCoordinator:
         """
         if previous_version <= 0:
             return FORM_BASE, payload
-        rows = self._state_rows(run_id)
+        rows = self._state_rows_since_base(run_id)
         if not rows or rows[-1][0] != previous_version:
             # No usable predecessor in this run: store whole rather than guess.
             return FORM_BASE, payload
@@ -1861,50 +1913,26 @@ class PersistenceCoordinator:
             raise ValueError("unknown table")
         return int(self.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
 
-    def create_checkpoint(self, run_id: str, payload: dict[str, Any]) -> str:
-        """Persist a checkpoint only after callers have reached an atomic boundary."""
-        with self._lock:
-            return self._create_checkpoint(run_id, payload)
+    @contextmanager
+    def _write_unit(self, name: str) -> Iterator[None]:
+        """One all-or-nothing write. A savepoint inside a caller's transaction.
 
-    def _create_checkpoint(self, run_id: str, payload: dict[str, Any]) -> str:
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        ref = self.object_store.put(encoded, "application/json")
-        digest = hashlib.sha256(encoded).hexdigest()
-        self.connection.execute("BEGIN IMMEDIATE")
+        Outside one it is BEGIN IMMEDIATE: a deferred transaction upgraded to a
+        write while another connection holds the lock fails at once with
+        ``database is locked`` instead of waiting out the busy timeout.
+        """
+        outer = self.connection.in_transaction
+        self.connection.execute(f"SAVEPOINT {name}" if outer else "BEGIN IMMEDIATE")
         try:
-            self._record_object(ref)
-            cursor = self.connection.execute(
-                "INSERT INTO checkpoints(run_id, payload_ref, integrity_hash) VALUES (?, ?, ?)",
-                (run_id, ref.digest, digest),
-            )
-            self.connection.execute("COMMIT")
-            return str(cursor.lastrowid)
-        except Exception:
-            self._rollback()
+            yield
+            # Inside the try: a failed COMMIT must roll back, or the connection
+            # stays in a transaction and every later unit is only a savepoint.
+            self.connection.execute(f"RELEASE SAVEPOINT {name}" if outer else "COMMIT")
+        except BaseException:
+            self.connection.execute(f"ROLLBACK TO SAVEPOINT {name}" if outer else "ROLLBACK")
+            if outer:
+                self.connection.execute(f"RELEASE SAVEPOINT {name}")
             raise
-
-    def restore_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
-        with self._lock:
-            return self._restore_checkpoint(checkpoint_id)
-
-    def _restore_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
-        row = self.connection.execute(
-            "SELECT payload_ref, integrity_hash FROM checkpoints WHERE checkpoint_id = ?",
-            (int(checkpoint_id),),
-        ).fetchone()
-        if not row:
-            raise NotFoundError(checkpoint_id)
-        digest, expected = row
-        ref_row = self.connection.execute(
-            "SELECT media_type, size FROM objects WHERE digest = ?", (digest,)
-        ).fetchone()
-        if not ref_row:
-            raise ValueError("checkpoint object missing")
-        ref = ObjectRef(digest, ref_row[0], ref_row[1])
-        encoded = self.object_store.get(ref)
-        if hashlib.sha256(encoded).hexdigest() != expected:
-            raise ValueError("checkpoint integrity failure")
-        return cast(dict[str, Any], json.loads(encoded))
 
     def record_package_version(
         self,
@@ -1923,17 +1951,10 @@ class PersistenceCoordinator:
         was already fixed for.
         """
         with self._lock:
-            self.connection.execute("SAVEPOINT record_package_version")
-            try:
-                result = self._record_package_version(
+            with self._write_unit("record_package_version"):
+                return self._record_package_version(
                     study_id, version, content_hash, parent_version, status, payload
                 )
-            except BaseException:
-                self.connection.execute("ROLLBACK TO SAVEPOINT record_package_version")
-                self.connection.execute("RELEASE SAVEPOINT record_package_version")
-                raise
-            self.connection.execute("RELEASE SAVEPOINT record_package_version")
-            return result
 
     def _record_package_version(
         self,
@@ -2125,14 +2146,8 @@ class PersistenceCoordinator:
             # committed before the build row, so a refused build left a study
             # behind that nothing had recorded. A savepoint, because a caller may
             # already hold a transaction.
-            self.connection.execute("SAVEPOINT record_study_build")
-            try:
+            with self._write_unit("record_study_build"):
                 self._record_study_build(record, build_hash, study_id)
-            except Exception:
-                self.connection.execute("ROLLBACK TO SAVEPOINT record_study_build")
-                self.connection.execute("RELEASE SAVEPOINT record_study_build")
-                raise
-            self.connection.execute("RELEASE SAVEPOINT record_study_build")
             return deepcopy(record)
 
     def _record_study_build(self, record: dict[str, Any], build_hash: str, study_id: str) -> None:

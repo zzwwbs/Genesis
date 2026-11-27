@@ -10,7 +10,9 @@ from genesis.app import create_app
 
 
 def _html(tmp_path: Path) -> str:
-    return TestClient(create_app(tmp_path / "workspace")).get("/ui").text
+    return (
+        TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1").get("/ui").text
+    )
 
 
 def test_actions_are_rendered_from_server_allowed_actions(tmp_path: Path) -> None:

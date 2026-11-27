@@ -40,7 +40,7 @@ def test_create_run_cannot_read_a_json_file_or_forge_outcomes(tmp_path: Path) ->
     secret.write_text(json.dumps([{"api_key": "sk-OUTSIDE"}]))
     dictionary = outside / "dictionary.json"
     dictionary.write_text(json.dumps({"t": {"columns": {}}}))
-    client = TestClient(create_app(tmp_path / "ws"))
+    client = TestClient(create_app(tmp_path / "ws"), base_url="http://127.0.0.1")
 
     created = client.post(
         "/runs",
@@ -159,7 +159,7 @@ def test_equality_on_a_missing_score_stays_missing() -> None:
 
 
 def test_a_package_id_of_251_characters_is_a_client_error(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "ws"))
+    client = TestClient(create_app(tmp_path / "ws"), base_url="http://127.0.0.1")
     too_long = client.post("/packages", json={"id": "a" * 251})
     assert too_long.status_code == 422
     assert too_long.json()["error"]["code"] == "PACKAGE_ID_INVALID"
@@ -241,7 +241,7 @@ def test_a_symlinked_package_asset_is_a_client_error(tmp_path: Path) -> None:
     link = study / "prompts" / "interpret.txt"
     link.unlink()
     link.symlink_to(real)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     response = client.post("/compile", json={"source": "study", "output": "builds/linked"})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "PACKAGE_SYMLINK"
@@ -1041,7 +1041,7 @@ def test_a_missing_state_field_named_phase_keeps_the_round() -> None:
         },
         {"state": [{"other": "x", "_round": 3}]},
     )["rounds"]
-    assert rows == [{"phase": 3}]
+    assert rows == [{"phase": 3, "state_phase": None}]
 
 
 def test_the_artifact_relation_does_not_copy_a_record_onto_its_id() -> None:

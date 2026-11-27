@@ -45,8 +45,8 @@ study_id: '{{study_id}}'
 #       # 'feedback'), or the injected value would never reach the actor.
 #
 # delays:
-# - process: settle
-#   rounds: 1
+# - process: settle            # `rounds` is refused: the delay the scheduler honours is
+#                              # `dependencies.delay.rounds` on the process
 #   execution: {kind: annotation, reason: Settlement resolves after publication.}
 #
 # observables:

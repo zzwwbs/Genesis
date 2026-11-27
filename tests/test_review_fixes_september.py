@@ -3283,12 +3283,20 @@ def test_a_purge_during_artifact_iteration_says_so(tmp_path) -> None:
     land mid-read. It can now, and reporting it as a missing object sends the
     reader looking for a corrupt store instead of a concurrent purge.
     """
+    import itertools
     import json as _json
 
     from genesis.persistence import PersistenceCoordinator
 
+    databases = itertools.count()
+
     def populated():
-        store = PersistenceCoordinator(tmp_path / f"{id(object())}.sqlite", tmp_path / "objects")
+        # Each store gets a database of its own. Naming it by id(object()) did not:
+        # the object is freed at once, so CPython may hand the next call the same
+        # address and the same file, and the second create_run("r") collided.
+        store = PersistenceCoordinator(
+            tmp_path / f"store-{next(databases)}.sqlite", tmp_path / "objects"
+        )
         store.create_run({"id": "r", "study_id": "s"})
         for version in range(1, 6):
             store.commit_process_result(

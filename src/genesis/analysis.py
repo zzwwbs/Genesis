@@ -12,7 +12,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from genesis.outcome_plan import _observation_key
+from genesis.outcome_plan import _matches, _observation_key
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,8 @@ class OutcomePlan:
     operation: str = "aggregate"  # aggregate | distribution | trajectory
     missingness: str = "exclude"  # exclude | zero
     window: dict[str, Any] | None = None
+    # A count with no field: every admitted row counts, whatever columns it has.
+    count_rows: bool = False
 
 
 class _GroupState:
@@ -116,7 +118,12 @@ class _Accumulator:
             if end is not None and moment > end:
                 return False
         return all(
-            all(
+            # {field, op, value} is the dataset `where` grammar; else {column: value}.
+            _matches(row, predicate)
+            if "field" in predicate
+            and ("op" in predicate or "value" in predicate)
+            and set(predicate) <= {"field", "op", "value"}
+            else all(
                 _observation_key(row.get(key)) == _observation_key(value)
                 for key, value in predicate.items()
             )
@@ -131,7 +138,7 @@ class _Accumulator:
         if state is None:
             state = self.groups[key] = _GroupState()
         state.count += 1
-        value = row.get(self.plan.select)
+        value = 1 if self.plan.count_rows else row.get(self.plan.select)
         if value is None:
             return
         state.values += 1
@@ -444,6 +451,20 @@ def duckdb_aggregate(
         connection.close()
 
 
+_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _cell(value: Any) -> Any:
+    """A spreadsheet runs a text cell that starts like a formula; a plain number is no formula."""
+    if not isinstance(value, str) or value[:1] not in _FORMULA:
+        return value
+    try:
+        float(value)
+    except ValueError:
+        return "'" + value
+    return value
+
+
 class AnalysisExporter:
     def export_json(self, rows: list[dict[str, Any]], path: str | Path) -> Path:
         target = Path(path)
@@ -454,9 +475,9 @@ class AnalysisExporter:
         target = Path(path)
         fields = sorted({key for row in rows for key in row})
         with target.open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
+            writer = csv.writer(stream)
+            writer.writerow(_cell(name) for name in fields)
+            writer.writerows([_cell(row.get(name, "")) for name in fields] for row in rows)
         return target
 
     @staticmethod
@@ -465,7 +486,17 @@ class AnalysisExporter:
         import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
         target = Path(path)
-        pq.write_table(pa.Table.from_pylist(rows), target)
+        # from_pylist reads its columns off the first row; take every row's, in first-seen order.
+        names = list(dict.fromkeys(key for row in rows for key in row))
+        columns = {}
+        for name in names:
+            values = [row.get(name) for row in rows]
+            try:
+                columns[name] = pa.array(values)
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                # No one type fits the values: keep the column, as text.
+                columns[name] = pa.array([None if v is None else str(v) for v in values])
+        pq.write_table(pa.table(columns), target)
         return target
 
     @staticmethod

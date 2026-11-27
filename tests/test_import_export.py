@@ -63,7 +63,7 @@ def _prepared_workspace(tmp_path: Path) -> Path:
 
 def test_required_routes_are_available(tmp_path: Path) -> None:
     workspace = _prepared_workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     assert client.get("/specifications/exchange-study/checklist").status_code == 200
     assert client.get("/builds").status_code == 200
     builds = client.get("/builds").json()
@@ -75,14 +75,14 @@ def test_required_routes_are_available(tmp_path: Path) -> None:
 
 def test_experiments_api_group_is_available(tmp_path: Path) -> None:
     workspace = _prepared_workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     assert client.get("/experiments").status_code == 200
     listed = client.get("/experiments").json()
     assert isinstance(listed, list)
 
 
 def test_error_envelope_carries_correlation_id(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path / "empty"))
+    client = TestClient(create_app(tmp_path / "empty"), base_url="http://127.0.0.1")
     response = client.post("/runs/missing/execute", headers={"X-Correlation-ID": "corr-123"})
     assert response.status_code == 404
     body = response.json()

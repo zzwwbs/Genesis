@@ -100,7 +100,7 @@ def test_every_stated_rationale_is_stripped_wherever_it_sits(service: GenesisSer
                 "id": "publish",
                 "openness_rationale": "WHY-OPEN",
                 "closure_rationale": "WHY-CLOSED",
-                "origin": "WHY-THERE",
+                "origin": {"origin": "WHY-THERE"},  # provenance is a record, as compiled
                 "outputs": [{"artifact_type": "article", "closure_rationale": "WHY-NESTED"}],
             }
         ],
@@ -179,7 +179,7 @@ def test_the_reading_can_be_asked_for_over_http(
     ref = _build(genesis, processes__json=[{"id": "publish"}])
     genesis.close()
 
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     response = client.post(f"/builds/{ref}/readback", json={"model_profile_id": "reader"})
     assert response.status_code == 200
     assert response.json()["text"] == READING
@@ -191,7 +191,7 @@ def test_the_readback_route_refuses_what_it_does_not_support(tmp_path: Path) -> 
 
     from genesis.app import create_app
 
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     unknown = client.post("/builds/builds/b1/readback", json={"model": "gpt"})
     assert unknown.status_code >= 400
     assert "model" in unknown.json()["error"]["message"]

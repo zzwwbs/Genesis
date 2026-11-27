@@ -206,7 +206,29 @@ def compile_theory_execution(
                     )
                 )
                 continue
+            if producer == consumer:
+                plan.issues.append(
+                    TheoryExecutionIssue(
+                        "THEORY_PRECEDENCE_SELF",
+                        decl_type,
+                        decl_id,
+                        f"precedence from '{producer}' to itself orders nothing",
+                    )
+                )
+                continue
             existing_for_consumer = existing.get(str(consumer), set())
+            if str(producer) in existing_for_consumer and lag > 0:
+                plan.issues.append(
+                    TheoryExecutionIssue(
+                        "THEORY_DEPENDENCY_CONFLICT",
+                        decl_type,
+                        decl_id,
+                        f"a lagged precedence '{producer}' -> '{consumer}' would turn the "
+                        "declared immediate dependency into a delayed one; change the "
+                        "dependency in openness instead",
+                    )
+                )
+                continue
             if str(producer) in existing_for_consumer and lag == 0:
                 plan.issues.append(
                     TheoryExecutionIssue(
@@ -287,7 +309,9 @@ def compile_theory_execution(
             continue
         if kind == "mechanism_binding":
             mechanism = binding.get("mechanism")
-            process = binding.get("consumer_process") or declaration.get("target")
+            process = binding.get("consumer_process")
+            if process is None and declaration.get("target") in known_processes:
+                process = declaration.get("target")  # a construct target names no process
             mechanism_id = str(mechanism) if mechanism else ""
             if mechanism_id not in known_mechanisms:
                 plan.issues.append(

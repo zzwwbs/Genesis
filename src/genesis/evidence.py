@@ -218,6 +218,18 @@ def _is_contained_relative(relative: str) -> bool:
     return True
 
 
+def refuse_bundle_links(destination: Path, code: str) -> None:
+    """Refuse any symlink in the bundle: import reads it in place, so a link to
+    a directory would load files from outside it that no digest covers."""
+    for root, directories, files in os.walk(destination):
+        for name in (*directories, *files):
+            if (Path(root) / name).is_symlink():
+                raise ValueError(
+                    f"{code}: bundle contains a link "
+                    f"'{(Path(root) / name).relative_to(destination).as_posix()}'"
+                )
+
+
 def verify_bundle_manifest(destination: Path) -> dict[str, Any]:
     """Verify every member against the bundle manifest digest table (EVD-004/T05).
 
@@ -233,6 +245,9 @@ def verify_bundle_manifest(destination: Path) -> dict[str, Any]:
         manifest = json.loads(manifest_path.read_text())
     except json.JSONDecodeError as exc:
         raise ValueError("IMPORT_BUNDLE: bundle manifest is invalid JSON") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("members", []), list):
+        raise ValueError("IMPORT_BUNDLE: bundle manifest must be an object with a members list")
+    refuse_bundle_links(destination, "IMPORT_BUNDLE")
     if manifest.get("bundle_version") != BUNDLE_VERSION:
         raise ValueError(
             f"IMPORT_BUNDLE: unsupported bundle_version "

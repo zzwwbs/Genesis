@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from genesis import providers
 from genesis.app import create_app
 from genesis.providers import OpenAICompatibleProvider, ProviderRequest, ProviderResponse
 from genesis.runtime import ProcessInvocation
@@ -53,7 +54,7 @@ def test_openai_compatible_provider_formats_request_and_normalizes_response(
         )
 
     monkeypatch.setenv("GENESIS_TEST_API_KEY", "secret-value")
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(providers._OPENER, "open", fake_urlopen)
     provider = OpenAICompatibleProvider(
         base_url="https://example.test/v1/",
         model="test-model",
@@ -106,8 +107,8 @@ def test_provider_executor_records_latency_and_context_hash(
 ) -> None:
     monkeypatch.setenv("GENESIS_TEST_API_KEY", "secret-value")
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        providers._OPENER,
+        "open",
         lambda _request, timeout: FakeResponse(
             {"id": "request-1", "choices": [{"message": {"content": "OK"}}]}
         ),
@@ -128,7 +129,7 @@ def test_provider_executor_records_latency_and_context_hash(
 
 
 def test_model_profile_api_persists_non_secret_configuration(tmp_path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     response = client.post(
         "/llm/profiles",
         json={
@@ -156,7 +157,7 @@ def test_model_profile_api_persists_non_secret_configuration(tmp_path) -> None:
 def test_model_profile_status_reports_key_presence_without_revealing_value(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     client.post(
         "/llm/profiles",
         json={
@@ -183,7 +184,7 @@ def test_model_profile_status_reports_key_presence_without_revealing_value(
 def test_model_profile_connection_test_is_explicit_and_returns_normalized_metadata(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
     client.post(
         "/llm/profiles",
         json={
@@ -196,8 +197,8 @@ def test_model_profile_connection_test_is_explicit_and_returns_normalized_metada
     )
     monkeypatch.setenv("OPENAI_API_KEY", "secret-value")
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        providers._OPENER,
+        "open",
         lambda _request, timeout: FakeResponse(
             {"id": "test-request", "choices": [{"message": {"content": "OK"}}]}
         ),
@@ -212,7 +213,7 @@ def test_model_profile_connection_test_is_explicit_and_returns_normalized_metada
 
 
 def test_model_profile_rejects_non_http_endpoint(tmp_path) -> None:
-    client = TestClient(create_app(tmp_path / "workspace"))
+    client = TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
 
     response = client.post(
         "/llm/profiles",

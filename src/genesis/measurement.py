@@ -176,6 +176,16 @@ def measurement_diagnostics(
                         "measurement_use with a rationale",
                     )
                 )
+            elif declared_use.get("when") is not None and f"exchanges.{source}" in artifact_reads:
+                errors.append(
+                    _issue(
+                        "MEASUREMENT_USE_INVALID",
+                        path,
+                        f"process '{process_id}' limits its use of '{source}' with 'when', but "
+                        f"reads exchanges.{source}, and exchanges cannot be withheld per "
+                        "condition; read it as an input artifact instead",
+                    )
+                )
             elif declared_use.get("when") is not None and state_reads:
                 errors.append(
                     _issue(
@@ -260,6 +270,9 @@ def _process_state_reads(process: Mapping[str, Any]) -> list[str]:
     actors = process.get("actors")
     if isinstance(actors, Mapping) and actors.get("source"):
         found.append(str(actors["source"]))
+    per = actors.get("per") if isinstance(actors, Mapping) else None
+    if isinstance(per, Mapping) and per.get("source"):
+        found.append(str(per["source"]))
     return found
 
 

@@ -70,6 +70,18 @@ def _plain(value: Any) -> Any:
     return value
 
 
+class _FrozenEventHistory(tuple[Mapping[str, Any], ...]):
+    """A history tuple whose entries the runtime has already deep-frozen.
+
+    Only ``RunController`` builds one, when it appends an event to its history
+    and when it hands a history to an invocation. ``ProcessInvocation`` reuses
+    these entries as they are, so an event is frozen once rather than once per
+    invocation. Anything else a caller passes -- plain dicts, lists, or its own
+    ``MappingProxyType`` -- is not this type and is deep-frozen entry by entry,
+    so a later change to a caller's objects cannot reach the invocation.
+    """
+
+
 def _event_safe_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Remove purgeable provider bodies from the immutable event ledger."""
     safe = dict(_plain(metadata))
@@ -103,9 +115,12 @@ def _hash(value: Any) -> str:
 def _condition_token(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    token = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
+    text = str(value).lower()
+    token = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
     if not token or not re.match(r"^[a-z]", token):
-        token = f"level-{token or 'value'}"
+        # The sign survives, so -1 and 1 stay distinct.
+        negative = "neg-" if text.startswith("-") and token else ""
+        token = f"level-{negative}{token or 'value'}"
     return token
 
 
@@ -129,6 +144,7 @@ def expand_protocol_conditions(protocol: Mapping[str, Any]) -> list[dict[str, An
             raise ValueError("protocol factor levels must be a non-empty list")
         normalized.append((factor_id, list(levels)))
     conditions = []
+    seen: dict[str, dict[str, Any]] = {}
     for values in product(*(levels for _factor_id, levels in normalized)):
         factor_values = {
             factor_id: value for (factor_id, _levels), value in zip(normalized, values, strict=True)
@@ -136,6 +152,12 @@ def expand_protocol_conditions(protocol: Mapping[str, Any]) -> list[dict[str, An
         condition_id = "-".join(
             f"{factor_id}-{_condition_token(value)}" for factor_id, value in factor_values.items()
         )
+        if condition_id in seen:
+            raise ValueError(
+                f"CONDITION_ID_COLLISION: {seen[condition_id]} and {factor_values} "
+                f"both get the id {condition_id!r}; rename the factor levels so they differ"
+            )
+        seen[condition_id] = factor_values
         conditions.append({"id": condition_id, "factors": factor_values})
     return conditions
 
@@ -462,11 +484,14 @@ class ProcessInvocation:
         object.__setattr__(self, "executor_binding", _freeze(dict(self.executor_binding)))
         object.__setattr__(self, "condition", _freeze(dict(self.condition)))
         object.__setattr__(self, "exchanges", _freeze(dict(self.exchanges)))
-        object.__setattr__(
-            self,
-            "event_history",
-            tuple(_freeze(dict(event)) for event in self.event_history),
-        )
+        if isinstance(self.event_history, _FrozenEventHistory):
+            object.__setattr__(self, "event_history", self.event_history)
+        else:
+            object.__setattr__(
+                self,
+                "event_history",
+                _FrozenEventHistory(_freeze(dict(event)) for event in self.event_history),
+            )
 
 
 @dataclass(frozen=True)
@@ -1899,6 +1924,7 @@ class Scheduler:
             process["_edge_delays"] = resolved
         self._validate_cycles()
         self._delayed_bootstrap_edges = self._find_delayed_cycle_edges()
+        self.first_phase = 0
         self.completed: dict[str, int | float] = {}
         self.events: dict[str, int] = {}
         self._event_consumed: dict[tuple[str, str], int] = {}
@@ -2070,7 +2096,7 @@ class Scheduler:
             return bool(
                 delay > 0
                 and (pid, dep) in self._delayed_bootstrap_edges
-                and phase == process.get("phase", 0)
+                and phase == max(process.get("phase", 0), self.first_phase)
             )
         if delay > 0:
             earliest = self._earliest_completion.get(str(dep), self.completed[dep])
@@ -2206,6 +2232,16 @@ class _ExecutorRaised:
     error: Exception
 
 
+# How each executor invocation's seed is derived, named once so the service can
+# pass a run's recorded scheme without spelling it. ``per-round-attempt`` is the
+# default since 4622d76: the phase and attempt join the draw, so a repeating
+# process draws anew each round and a retry does not repeat what just failed.
+# ``per-actor`` derives from the actor ids alone, as every run before 4622d76 did.
+SEED_SCHEME_PER_ROUND_ATTEMPT = "per-round-attempt"
+SEED_SCHEME_PER_ACTOR = "per-actor"
+SEED_SCHEMES = frozenset({SEED_SCHEME_PER_ROUND_ATTEMPT, SEED_SCHEME_PER_ACTOR})
+
+
 @dataclass(frozen=True)
 class _RunScope:
     """Run-level inputs every actor turn is prepared from."""
@@ -2216,6 +2252,7 @@ class _RunScope:
     experiment_id: str
     condition_id: str
     replication: int
+    seed_scheme: str
     matching: Mapping[str, Any]
     condition: Mapping[str, Any]
     state: Mapping[str, Any] | None
@@ -2333,7 +2370,7 @@ class RunController:
         self._event_count = 0
         self._next_phase = 0
         self._last_event_id: str | None = None
-        self._event_history: list[dict[str, Any]] = []
+        self._event_history: list[Mapping[str, Any]] = []
         self._completed_process_events: list[dict[str, Any]] = []
         self._actor_queues: dict[tuple[str, int | float], list[tuple[str, ...]]] = {}
         self._completed_actor_occurrences: set[tuple[str, int | float, tuple[str, ...]]] = set()
@@ -2350,6 +2387,11 @@ class RunController:
         # batches read from a view.
         self._batch_orders: dict[tuple[str, int | float], tuple[tuple[str, ...], ...]] = {}
         self._recorded_batch_orders: dict[tuple[str, int | float], tuple[tuple[str, ...], ...]] = {}
+        # Occurrences whose actors were drawn from state and came out empty. No
+        # event ever names them, so the next event written records them, in whatever
+        # phase that is; those an event already recorded are not repeated.
+        self._empty_draws: set[tuple[str, int | float]] = set()
+        self._empty_draws_recorded: set[tuple[str, int | float]] = set()
         self._view_decisions: dict[str, bool] = {}
         # When each open view was taken (commit-log position), so an undeclared
         # batch notices another process committing part-way through; for a
@@ -2501,6 +2543,10 @@ class RunController:
             # actors drawn from state), the first actor's first attempt records it,
             # so a resumed run reopens the batch exactly as it began (CON-008, CON-010).
             record["batch_actors"] = [list(group) for group in batch_order]
+        empty = sorted(self._empty_draws - self._empty_draws_recorded)
+        if empty:
+            record["empty_draws"] = [list(key) for key in empty]
+            self._empty_draws_recorded.update(empty)
         if isinstance(process.get("information_timing"), Mapping):
             mode, order = timing_of(process)
             record["information_timing"] = {"mode": mode, "order": order}
@@ -2749,6 +2795,10 @@ class RunController:
                     (str(event.get("process_id")), event.get("phase", 0)),
                     tuple(tuple(str(actor) for actor in group) for group in order),
                 )
+        for event in events:
+            for process_id, phase in event.get("empty_draws") or ():
+                self._empty_draws.add((str(process_id), phase))
+                self._empty_draws_recorded.add((str(process_id), phase))
         # How far each invocation's retries already got. A resume restarted the
         # retry loop at attempt 1 and re-emitted an attempt id that was already
         # committed -- with a different dispatch order and state version, which
@@ -2946,13 +2996,15 @@ class RunController:
                     self.scheduler.mark_started(str(process_id), phase)
             for emitted in event.get("events", []):
                 self._event_history.append(
-                    {
-                        **dict(emitted),
-                        "producer_event": event.get("event_id"),
-                        "producer_process": event.get("process_id"),
-                        "actor_ids": list(event.get("actors", [])),
-                        "phase": event.get("phase", 0),
-                    }
+                    _freeze(
+                        {
+                            **dict(emitted),
+                            "producer_event": event.get("event_id"),
+                            "producer_process": event.get("process_id"),
+                            "actor_ids": list(event.get("actors", [])),
+                            "phase": event.get("phase", 0),
+                        }
+                    )
                 )
                 event_name = emitted.get("type") or emitted.get("kind") or emitted.get("event")
                 if event_name:
@@ -2976,6 +3028,12 @@ class RunController:
             )
             if expected.issubset(actor_groups):
                 self.scheduler.complete(process_id, phase)
+        for process_id, phase in self._empty_draws:
+            # Drew nobody, so it finished without a turn; one request is crossed
+            # off, as the run did when it took that empty turn.
+            if process_id in self.scheduler.processes:
+                self.scheduler.consume_scheduled(process_id, phase)
+                self._complete_occurrence(process_id, phase)
         self._event_count = len(completed)
 
     def _sync_persisted_state_version(self) -> None:
@@ -3119,6 +3177,15 @@ class RunController:
         before the executor runs.
         """
         actor_seed_id = "\x1f".join(turn.actor_ids)
+        # The scheme chooses only the fourth ``derive_seed`` argument. Under the
+        # old scheme every round and attempt of one actor group draws the same
+        # seed, which is what a run started before 4622d76 expects on a resume or
+        # replay; the new one names the round and attempt so it draws anew.
+        seed_key = (
+            actor_seed_id
+            if scope.seed_scheme == SEED_SCHEME_PER_ACTOR
+            else f"{actor_seed_id}@{turn.phase}#{attempt}"
+        )
         view = turn.view
         # A measurement used only under some conditions or rounds is not resolved
         # outside them, so the process cannot read it there at all.
@@ -3174,7 +3241,7 @@ class RunController:
                 scope.seed,
                 scope.seed_identity or scope.run_id,
                 turn.process_id,
-                actor_seed_id,
+                seed_key,
                 experiment_id=scope.experiment_id,
                 condition_id=scope.condition_id,
                 replication=scope.replication,
@@ -3182,7 +3249,9 @@ class RunController:
             ),
             attempt=attempt,
             condition=scope.condition,
-            event_history=(view.event_history if view is not None else tuple(self._event_history)),
+            event_history=(
+                view.event_history if view is not None else _FrozenEventHistory(self._event_history)
+            ),
             feedback_slots=turn.feedback_slots,
             exchanges=self._exchanges_for(turn),
         )
@@ -3274,31 +3343,28 @@ class RunController:
         executor_returned = False
         failure_recorded = False
         try:
+            # The failure policy is what happens once the attempts are spent,
+            # however the last one failed; earlier attempts are recorded and retried.
+            last_attempt = attempt == turn.max_attempts
             if isinstance(outcome, _ExecutorRaised):
-                raise outcome.error
-            result = outcome
-            executor_returned = True
-            retry_policy = turn.process.get("retry_policy", {})
-            retry_policy = retry_policy if isinstance(retry_policy, Mapping) else {}
-            if result.status == "failed":
-                failure_policy = str(retry_policy.get("failure_policy", "fail_run"))
-                if failure_policy == "use_declared_fallback" and isinstance(
-                    retry_policy.get("fallback_outputs"), Mapping
+                result = ProcessResult(
+                    status="failed",
+                    metadata={"error": str(outcome.error), "code": "executor_exception"},
+                )
+                # A provider pause or cancellation is not a failure, so it is raised.
+                if (
+                    not last_attempt
+                    or self._pause_for(outcome.error, turn, False, False) is not None
+                    or self._apply_failure_policy(turn, result) is result
                 ):
-                    result = ProcessResult(
-                        outputs=dict(retry_policy["fallback_outputs"]),
-                        metadata={
-                            **_plain(result.metadata),
-                            "fallback": True,
-                            "original_code": result.metadata.get("code"),
-                        },
-                    )
-                elif failure_policy == "skip_with_event":
-                    result = ProcessResult(
-                        status="skipped",
-                        outputs=dict(retry_policy.get("fallback_outputs", {})),
-                        metadata={**_plain(result.metadata), "skipped_fallback": True},
-                    )
+                    raise outcome.error
+            else:
+                result = outcome
+            executor_returned = True
+            first = result
+            if last_attempt:
+                result = self._apply_failure_policy(turn, result)
+            policy_applied = result is not first
             # Only a succeeded result commits outputs. A skip_with_event policy
             # keeps its fallback_outputs on the result for the trace, but the
             # skipped branch below commits no artifacts and an empty state
@@ -3306,47 +3372,18 @@ class RunController:
             # there would only turn a clean skip into a failure.
             if result.status == "succeeded":
                 result = _stamp_engine_fields(result, turn.process, call.actor_ids, call.phase)
-            # F3/SCH-002: every declared artifact output — including a
-            # fallback — must satisfy its declared schema before any
-            # state or artifact commit. This is the common
-            # output-commit boundary, so all executors are covered.
-            if result.status == "succeeded" and self.output_schema_validator is not None:
-                # F1: the schema comes from the executing process's
-                # own output declaration (process.outputs[].schema_ref),
-                # not from a separate domain-artifact id, so a
-                # process-declared schema is always enforced.
-                declared_outputs = turn.process.get("outputs") or []
-                declared_schemas: list[tuple[str, str]] = []
-                for decl in declared_outputs:
-                    if not isinstance(decl, Mapping):
-                        continue
-                    artifact_type = decl.get("artifact_type")
-                    schema_ref = decl.get("schema_ref")
-                    if isinstance(artifact_type, str) and isinstance(schema_ref, str):
-                        declared_schemas.append((artifact_type, schema_ref))
-                schema_errors: list[str] = []
-                for artifact_id, schema_ref in declared_schemas:
-                    if artifact_id not in (result.outputs or {}):
-                        continue
-                    # Normalize frozen mappingproxies to plain
-                    # JSON-able values before schema validation.
-                    schema_value = _plain(result.outputs[artifact_id])
-                    for message in self.output_schema_validator(schema_ref, schema_value):
-                        schema_errors.append(f"{artifact_id}: {message}")
-                if schema_errors:
-                    metadata = dict(_plain(result.metadata))
-                    metadata.update(
-                        {
-                            "code": "OUTPUT_VALIDATION_FAILED",
-                            "schema_valid": False,
-                            "validation_errors": schema_errors,
-                        }
-                    )
-                    result = ProcessResult(
-                        status="failed",
-                        outputs=result.outputs,
-                        metadata=metadata,
-                    )
+            result = self._check_output_schemas(turn, result)
+            if last_attempt and not policy_applied and result.status == "failed":
+                # An output that broke its schema is a failure like any other; a
+                # fallback that breaks it too is checked again and fails the run.
+                handled = self._apply_failure_policy(turn, result)
+                if handled is not result:
+                    result = handled
+                    if result.status == "succeeded":
+                        result = _stamp_engine_fields(
+                            result, turn.process, call.actor_ids, call.phase
+                        )
+                    result = self._check_output_schemas(turn, result)
             if result.status == "failed":
                 self.failures.append(
                     {
@@ -3363,48 +3400,10 @@ class RunController:
                 failure_recorded = True
                 if self.persistence:
                     persistence_attempted = True
-                    failed_event_id = f"{call.invocation_id}-attempt-{attempt}"
-                    failed_commit_order = len(self.commit_log) + 1
-                    self.persistence.commit_process_result(
-                        {
-                            "event_id": failed_event_id,
-                            "invocation_id": call.invocation_id,
-                            "run_id": call.run_id,
-                            "kind": "process_failed",
-                            "process_id": turn.process_id,
-                            "actors": list(call.actor_ids),
-                            "phase": turn.phase,
-                            "attempt": attempt,
-                            "dispatch_order": dispatch_order,
-                            "commit_order": failed_commit_order,
-                            "metadata": _event_safe_metadata(result.metadata),
-                            **self._trace_meta(turn.process, call),
-                            "state_version": self._persisted_count + 1,
-                            "state_delta": {},
-                        },
-                        {
-                            "run_id": call.run_id,
-                            "state_version": self._persisted_count + 1,
-                            "payload": json.dumps(
-                                self.state_store.snapshot() if self.state_store else {},
-                                sort_keys=True,
-                            ).encode(),
-                        },
-                        [],
+                    order = self._commit_marker_row(
+                        turn, call, dispatch_order, attempt, "process_failed", result
                     )
-                    self._persisted_count += 1
-                    self._record_committed_attempt(call.invocation_id, attempt)
-                    self._sync_persisted_state_version()
-                    self._last_event_id = failed_event_id
-                    self.commit_log.append(
-                        {
-                            "order": failed_commit_order,
-                            "invocation_id": call.invocation_id,
-                            "process_id": turn.process_id,
-                            "phase": turn.phase,
-                            "status": "failed",
-                        }
-                    )
+                    self._note_marker_committed(turn, call, attempt, order, "failed")
                 self.results.append(result)
                 if attempt == turn.max_attempts:
                     self.status = "failed"
@@ -3413,275 +3412,38 @@ class RunController:
             if result.status == "skipped":
                 if self.persistence:
                     persistence_attempted = True
-                    skipped_commit_order = len(self.commit_log) + 1
-                    self.persistence.commit_process_result(
-                        {
-                            "event_id": f"{call.invocation_id}-attempt-{attempt}",
-                            "invocation_id": call.invocation_id,
-                            "run_id": call.run_id,
-                            "kind": "process_skipped",
-                            "process_id": turn.process_id,
-                            "actors": list(call.actor_ids),
-                            "phase": turn.phase,
-                            "attempt": attempt,
-                            "dispatch_order": dispatch_order,
-                            "commit_order": skipped_commit_order,
-                            "metadata": _event_safe_metadata(result.metadata),
-                            **self._trace_meta(turn.process, call),
-                            "state_version": self._persisted_count + 1,
-                            "state_delta": {},
-                        },
-                        {
-                            "run_id": call.run_id,
-                            "state_version": self._persisted_count + 1,
-                            "payload": json.dumps(
-                                self.state_store.snapshot() if self.state_store else {},
-                                sort_keys=True,
-                            ).encode(),
-                        },
-                        [],
+                    order = self._commit_marker_row(
+                        turn, call, dispatch_order, attempt, "process_skipped", result
                     )
                     persistence_committed = True
-                    self._persisted_count += 1
-                    self._record_committed_attempt(call.invocation_id, attempt)
-                    self._sync_persisted_state_version()
-                    self._last_event_id = f"{call.invocation_id}-attempt-{attempt}"
-                    self.commit_log.append(
-                        {
-                            "order": skipped_commit_order,
-                            "invocation_id": call.invocation_id,
-                            "process_id": turn.process_id,
-                            "phase": turn.phase,
-                            "status": "skipped",
-                        }
-                    )
+                    self._note_marker_committed(turn, call, attempt, order, "skipped")
                 self.results.append(result)
                 return True
             _validate_scheduling_effects(self.scheduler, result.scheduling_effects)
-            raw_state_effects = turn.process.get("state_effects", [])
-            declared: set[str] = set()
-            for effect_item in raw_state_effects:
-                if isinstance(effect_item, str):
-                    declared.add(effect_item)
-                elif isinstance(effect_item, Mapping) and effect_item.get("field"):
-                    declared.add(str(effect_item["field"]))
-            effects: Any
-            if result.state_effects:
-                effects = result.state_effects
-            elif executor_mode(turn.process) in MODEL_CALL_MODES and not result.metadata.get(
-                "recorded"
-            ):
-                # A model call's declared operations are applied to committed
-                # state, not written whole from its outputs.
-                effects = model_call_effects(turn.process, result.outputs, turn.actor_ids)
-            elif _declares_composable_write(raw_state_effects):
-                # A process that declares a keyed or accumulating write means it
-                # for its own outputs too. Writing the field whole instead lost
-                # the key: fanned-out siblings overwrote one another under
-                # sequential timing, and collided at commit under simultaneous
-                # timing -- after every call had already run. The compiler calls
-                # such a declaration composable, so the runtime has to honour it.
-                effects = model_call_effects(turn.process, result.outputs, turn.actor_ids)
-            else:
-                effects = {key: value for key, value in result.outputs.items() if key in declared}
-            # A replayed result carries recorded deltas, which reproduce the
-            # recorded state exactly when applied in commit order.
-            if (
-                turn.view is not None
-                and turn.view.simultaneous
-                and not result.metadata.get("recorded")
-            ):
-                # Every sibling computed its writes from the same view, so a
-                # whole-field write would overwrite those committed before it.
-                if isinstance(effects, Mapping):
-                    whole = sorted(str(key) for key in effects)
-                else:
-                    whole = sorted(
-                        str(effect.get("field"))
-                        for effect in effects
-                        if not _composes_with_siblings(effect, turn.actor_ids)
-                    )
-                if whole:
-                    raise ValueError(
-                        "SIMULTANEOUS_WRITE_CONFLICT: a simultaneous batch may commit only "
-                        f"composable state effects; '{turn.process_id}' wrote whole fields: "
-                        f"{', '.join(whole)}"
-                    )
+            effects, declared = self._resolve_state_effects(turn, result)
             if self.state_store and effects:
                 self.state_store.apply(effects, declared, expected_version=self.state_store.version)
                 state_applied = True
-            declared_artifacts: list[dict[str, Any]] = []
-            if self.artifact_store is not None:
-                for artifact_id, value in result.outputs.items():
-                    if artifact_id not in self.artifact_store.catalog:
-                        continue
-                    catalog = self.artifact_store.catalog[artifact_id]
-                    artifact_instance_id = f"{artifact_id}-{call.invocation_id}-attempt-{attempt}"
-                    producer_event = f"{call.invocation_id}-attempt-{attempt}"
-                    consumed_input_ids = sorted(self._consumed_input_records(call).keys())
-                    self.artifact_store.put(
-                        artifact_id,
-                        value,
-                        owner=catalog.get("owner"),
-                        schema_ref=catalog.get("schema_ref"),
-                        visibility=catalog.get("visibility"),
-                        lifecycle_scope=catalog.get("lifecycle_scope"),
-                        lineage=consumed_input_ids,
-                        instance_id=artifact_instance_id,
-                        actors=call.actor_ids,
-                        producer_process=turn.process_id,
-                        producer_event=producer_event,
-                        phase=turn.phase,
-                    )
-                    declared_artifacts.append(
-                        {
-                            "artifact_id": artifact_instance_id,
-                            "run_id": call.run_id,
-                            "payload": json.dumps(
-                                {
-                                    "value": _plain(value),
-                                    "content_hash": _hash(value),
-                                    "schema_ref": catalog.get("schema_ref"),
-                                    "owner": catalog.get("owner"),
-                                    "visibility": catalog.get("visibility"),
-                                    "lifecycle_scope": catalog.get("lifecycle_scope"),
-                                    "producer_event": producer_event,
-                                    "producer_process": turn.process_id,
-                                    "declared_artifact_id": artifact_id,
-                                    "invocation_id": call.invocation_id,
-                                    "phase": turn.phase,
-                                    "attempt": attempt,
-                                    "actors": list(call.actor_ids),
-                                    "lineage": consumed_input_ids,
-                                },
-                                sort_keys=True,
-                            ).encode(),
-                        }
-                    )
+            declared_artifacts = self._put_declared_artifacts(turn, call, attempt, result)
             if self.persistence:
                 persistence_attempted = True
-                trace = turn.process.get("trace_policy", {})
-                trace = trace if isinstance(trace, Mapping) else {}
-                storage_outputs = dict(_plain(result.outputs))
-                omit_provider_bodies = trace.get("record_raw_response", True) is False
-                storage_metadata = (
-                    _event_safe_metadata(result.metadata)
-                    if omit_provider_bodies
-                    else _plain(result.metadata)
+                commit_args = self._completed_commit_args(
+                    turn, call, dispatch_order, attempt, result, state_before, declared_artifacts
                 )
-                if (
-                    omit_provider_bodies
-                    and (turn.process.get("executor", {}).get("mode") == "generative")
-                    and "response" in storage_outputs
-                ):
-                    storage_outputs["response"] = "<raw-response-not-recorded>"
-                state_after = self.state_store.snapshot() if self.state_store else None
-                state_delta = (
-                    self._state_delta(state_before, state_after)
-                    if self.state_store and state_after is not None
-                    else {}
-                )
-                payload = json.dumps(
-                    {
-                        "outputs": storage_outputs,
-                        "raw_response": storage_metadata.get("raw_response"),
-                        "parsed_response": _plain(storage_metadata.get("parsed_response")),
-                        "provider_attempts": _plain(storage_metadata.get("provider_attempts", [])),
-                        "process_id": turn.process_id,
-                        "invocation_id": call.invocation_id,
-                        "phase": turn.phase,
-                        "attempt": attempt,
-                        "actors": list(call.actor_ids),
-                    },
-                    sort_keys=True,
-                ).encode()
-                state_payload = json.dumps(
-                    state_after if state_after is not None else {},
-                    sort_keys=True,
-                ).encode()
-                persist_version = self._persisted_count + 1
-                self.persistence.commit_process_result(
-                    {
-                        "event_id": f"{call.invocation_id}-attempt-{attempt}",
-                        "invocation_id": call.invocation_id,
-                        "run_id": call.run_id,
-                        "kind": "process_completed",
-                        "process_id": turn.process_id,
-                        "actors": list(call.actor_ids),
-                        "phase": turn.phase,
-                        "attempt": attempt,
-                        "dispatch_order": dispatch_order,
-                        "commit_order": len(self.commit_log) + 1,
-                        "events": _plain(result.events),
-                        "metadata": _event_safe_metadata(result.metadata),
-                        "scheduling_effects": _plain(result.scheduling_effects),
-                        **self._trace_meta(turn.process, call),
-                        "state_version": persist_version,
-                        "state_delta": state_delta,
-                    },
-                    {
-                        "run_id": call.run_id,
-                        "state_version": persist_version,
-                        "payload": state_payload,
-                    },
-                    [
-                        {
-                            "artifact_id": (f"{call.invocation_id}-attempt-{attempt}"),
-                            "run_id": call.run_id,
-                            "payload": payload,
-                        },
-                        *declared_artifacts,
-                    ],
-                )
+                self.persistence.commit_process_result(*commit_args)
                 persistence_committed = True
                 self._persisted_count += 1
                 self._record_committed_attempt(call.invocation_id, attempt)
                 self._sync_persisted_state_version()
                 self._last_event_id = f"{call.invocation_id}-attempt-{attempt}"
-            commit_order = len(self.commit_log) + 1
-            self.commit_log.append(
-                {
-                    "order": commit_order,
-                    "invocation_id": call.invocation_id,
-                    "process_id": turn.process_id,
-                    "phase": turn.phase,
-                }
+            # The committed delta, which a resume replays: a value rewritten
+            # unchanged is not a write, live or restored.
+            written = (
+                self._state_delta(state_before, self.state_store.snapshot())
+                if state_applied and self.state_store
+                else {}
             )
-            self._completed_process_events.append(
-                {
-                    "event_id": f"{call.invocation_id}-attempt-{attempt}",
-                    "process_id": turn.process_id,
-                    "phase": turn.phase,
-                    "actors": list(call.actor_ids),
-                }
-            )
-            self._record_exchange(turn, call, result, attempt)
-            if state_applied:
-                self._record_state_writes(
-                    f"{call.invocation_id}-attempt-{attempt}", turn.phase, effects
-                )
-            self.results.append(result)
-            for emitted in result.events:
-                self._event_history.append(
-                    {
-                        **_plain(emitted),
-                        "producer_event": (f"{call.invocation_id}-attempt-{attempt}"),
-                        "producer_process": turn.process_id,
-                        "actor_ids": list(call.actor_ids),
-                        "phase": turn.phase,
-                    }
-                )
-                event_name = emitted.get("type") or emitted.get("kind") or emitted.get("event")
-                if event_name:
-                    self.scheduler.signal_event(str(event_name))
-            for effect in result.scheduling_effects:
-                effect_type = effect.get("type")
-                if effect_type == "signal_event" and effect.get("event"):
-                    self.scheduler.signal_event(str(effect["event"]))
-                elif effect_type == "schedule":
-                    target = effect.get("process_id")
-                    scheduled_phase = effect.get("phase")
-                    self.scheduler.schedule(str(target), cast(int | float, scheduled_phase))
+            self._publish_commit(turn, call, attempt, result, written, state_applied)
             return True
         except _ReportedProcessFailure:
             raise
@@ -3694,27 +3456,15 @@ class RunController:
                 and self.artifact_store is not None
             ):
                 self.artifact_store.restore(artifact_before)
-            # Checked before anything is recorded: the provider could not serve
-            # the call, so there is no attempt to count against the process and
-            # nothing to commit. Recording it as failed made the run terminal.
-            pause = provider_pause_reason(exc) if not executor_returned else None
-            if (
-                pause is None
-                and not executor_returned
-                and not persistence_committed
-                and is_provider_cancellation(exc)
-                and self._poll_external_status()
-            ):
-                # The researcher paused or cancelled this run, or the lease moved
-                # on: the call was aborted on purpose, so it is not an attempt
-                # that failed. Recording it as one made the run terminal, and a
-                # resume then re-emitted this attempt's event id.
-                pause = {
-                    "kind": "cancelled" if self.status == "cancelled" else "researcher_paused",
-                    "status": None,
-                    "error": "the call was stopped by the researcher",
-                }
+            pause = self._pause_for(exc, turn, executor_returned, persistence_committed)
             if pause is not None and not persistence_committed:
+                # Nothing committed, so the dispatch must not keep its order number:
+                # the retry after an in-process resume logs it again.
+                if (
+                    self.dispatch_log
+                    and self.dispatch_log[-1]["invocation_id"] == call.invocation_id
+                ):
+                    self.dispatch_log.pop()
                 raise _ProviderPause(
                     {**pause, "process_id": turn.process_id, "phase": turn.phase}
                 ) from exc
@@ -3733,33 +3483,14 @@ class RunController:
                 classification = "executor_exception" if not executor_returned else "invalid_output"
                 try:
                     persistence_attempted = True
-                    self.persistence.commit_process_result(
-                        {
-                            "event_id": f"{call.invocation_id}-attempt-{attempt}",
-                            "invocation_id": call.invocation_id,
-                            "run_id": call.run_id,
-                            "kind": "process_failed",
-                            "process_id": turn.process_id,
-                            "actors": list(call.actor_ids),
-                            "phase": turn.phase,
-                            "attempt": attempt,
-                            "dispatch_order": dispatch_order,
-                            "commit_order": failed_commit_order,
-                            "classification": classification,
-                            "error": str(exc),
-                            **self._trace_meta(turn.process, call),
-                            "state_version": self._persisted_count + 1,
-                            "state_delta": {},
-                        },
-                        {
-                            "run_id": call.run_id,
-                            "state_version": self._persisted_count + 1,
-                            "payload": json.dumps(
-                                self.state_store.snapshot() if self.state_store else {},
-                                sort_keys=True,
-                            ).encode(),
-                        },
-                        [],
+                    self._commit_exception_row(
+                        turn,
+                        call,
+                        dispatch_order,
+                        attempt,
+                        failed_commit_order,
+                        classification,
+                        exc,
                     )
                 except Exception:
                     self.status = "failed"
@@ -3785,6 +3516,461 @@ class RunController:
                 self.status = "failed"
                 raise
         return False
+
+    @staticmethod
+    def _apply_failure_policy(turn: _ActorTurn, result: ProcessResult) -> ProcessResult:
+        """A failed result under the process's failure policy: as is, fallback, or skipped."""
+        retry_policy = turn.process.get("retry_policy", {})
+        retry_policy = retry_policy if isinstance(retry_policy, Mapping) else {}
+        if result.status == "failed":
+            failure_policy = str(retry_policy.get("failure_policy", "fail_run"))
+            if failure_policy == "use_declared_fallback" and isinstance(
+                retry_policy.get("fallback_outputs"), Mapping
+            ):
+                result = ProcessResult(
+                    outputs=dict(retry_policy["fallback_outputs"]),
+                    metadata={
+                        **_plain(result.metadata),
+                        "fallback": True,
+                        "original_code": result.metadata.get("code"),
+                    },
+                )
+            elif failure_policy == "skip_with_event":
+                result = ProcessResult(
+                    status="skipped",
+                    outputs=dict(retry_policy.get("fallback_outputs", {})),
+                    metadata={**_plain(result.metadata), "skipped_fallback": True},
+                )
+        return result
+
+    def _check_output_schemas(self, turn: _ActorTurn, result: ProcessResult) -> ProcessResult:
+        """A succeeded result whose outputs break their declared schema, as a failure."""
+        # F3/SCH-002: every declared artifact output — including a
+        # fallback — must satisfy its declared schema before any
+        # state or artifact commit. This is the common
+        # output-commit boundary, so all executors are covered.
+        if result.status != "succeeded" or self.output_schema_validator is None:
+            return result
+        # F1: the schema comes from the executing process's
+        # own output declaration (process.outputs[].schema_ref),
+        # not from a separate domain-artifact id, so a
+        # process-declared schema is always enforced.
+        declared_outputs = turn.process.get("outputs") or []
+        declared_schemas: list[tuple[str, str]] = []
+        for decl in declared_outputs:
+            if not isinstance(decl, Mapping):
+                continue
+            artifact_type = decl.get("artifact_type")
+            schema_ref = decl.get("schema_ref")
+            if isinstance(artifact_type, str) and isinstance(schema_ref, str):
+                declared_schemas.append((artifact_type, schema_ref))
+        schema_errors: list[str] = []
+        for artifact_id, schema_ref in declared_schemas:
+            if artifact_id not in (result.outputs or {}):
+                continue
+            # Normalize frozen mappingproxies to plain
+            # JSON-able values before schema validation.
+            schema_value = _plain(result.outputs[artifact_id])
+            for message in self.output_schema_validator(schema_ref, schema_value):
+                schema_errors.append(f"{artifact_id}: {message}")
+        if schema_errors:
+            metadata = dict(_plain(result.metadata))
+            metadata.update(
+                {
+                    "code": "OUTPUT_VALIDATION_FAILED",
+                    "schema_valid": False,
+                    "validation_errors": schema_errors,
+                }
+            )
+            result = ProcessResult(
+                status="failed",
+                outputs=result.outputs,
+                metadata=metadata,
+            )
+        return result
+
+    def _commit_marker_row(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        dispatch_order: int,
+        attempt: int,
+        kind: str,
+        result: ProcessResult,
+    ) -> int:
+        """Commit a failed or skipped attempt's row, which carries no state or artifacts.
+
+        Returns the commit order it was recorded under.
+        """
+        commit_order = len(self.commit_log) + 1
+        self.persistence.commit_process_result(  # type: ignore[union-attr]
+            {
+                "event_id": f"{call.invocation_id}-attempt-{attempt}",
+                "invocation_id": call.invocation_id,
+                "run_id": call.run_id,
+                "kind": kind,
+                "process_id": turn.process_id,
+                "actors": list(call.actor_ids),
+                "phase": turn.phase,
+                "attempt": attempt,
+                "dispatch_order": dispatch_order,
+                "commit_order": commit_order,
+                "metadata": _event_safe_metadata(result.metadata),
+                **self._trace_meta(turn.process, call),
+                "state_version": self._persisted_count + 1,
+                "state_delta": {},
+            },
+            {
+                "run_id": call.run_id,
+                "state_version": self._persisted_count + 1,
+                "payload": json.dumps(
+                    self.state_store.snapshot() if self.state_store else {},
+                    sort_keys=True,
+                ).encode(),
+            },
+            [],
+        )
+        return commit_order
+
+    def _note_marker_committed(
+        self, turn: _ActorTurn, call: ProcessInvocation, attempt: int, order: int, status: str
+    ) -> None:
+        """Advance the in-memory ledger past a committed failed or skipped row."""
+        self._persisted_count += 1
+        self._record_committed_attempt(call.invocation_id, attempt)
+        self._sync_persisted_state_version()
+        self._last_event_id = f"{call.invocation_id}-attempt-{attempt}"
+        self.commit_log.append(
+            {
+                "order": order,
+                "invocation_id": call.invocation_id,
+                "process_id": turn.process_id,
+                "phase": turn.phase,
+                "status": status,
+            }
+        )
+
+    def _commit_exception_row(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        dispatch_order: int,
+        attempt: int,
+        commit_order: int,
+        classification: str,
+        exc: Exception,
+    ) -> None:
+        """Commit the failed row for an attempt that raised before anything was persisted."""
+        self.persistence.commit_process_result(  # type: ignore[union-attr]
+            {
+                "event_id": f"{call.invocation_id}-attempt-{attempt}",
+                "invocation_id": call.invocation_id,
+                "run_id": call.run_id,
+                "kind": "process_failed",
+                "process_id": turn.process_id,
+                "actors": list(call.actor_ids),
+                "phase": turn.phase,
+                "attempt": attempt,
+                "dispatch_order": dispatch_order,
+                "commit_order": commit_order,
+                "classification": classification,
+                "error": str(exc),
+                **self._trace_meta(turn.process, call),
+                "state_version": self._persisted_count + 1,
+                "state_delta": {},
+            },
+            {
+                "run_id": call.run_id,
+                "state_version": self._persisted_count + 1,
+                "payload": json.dumps(
+                    self.state_store.snapshot() if self.state_store else {},
+                    sort_keys=True,
+                ).encode(),
+            },
+            [],
+        )
+
+    def _resolve_state_effects(
+        self, turn: _ActorTurn, result: ProcessResult
+    ) -> tuple[Any, set[str]]:
+        """The state effects a succeeded result commits, and the fields the process declares."""
+        raw_state_effects = turn.process.get("state_effects", [])
+        declared: set[str] = set()
+        for effect_item in raw_state_effects:
+            if isinstance(effect_item, str):
+                declared.add(effect_item)
+            elif isinstance(effect_item, Mapping) and effect_item.get("field"):
+                declared.add(str(effect_item["field"]))
+        effects: Any
+        if result.state_effects:
+            effects = result.state_effects
+        elif executor_mode(turn.process) in MODEL_CALL_MODES and not result.metadata.get(
+            "recorded"
+        ):
+            # A model call's declared operations are applied to committed
+            # state, not written whole from its outputs.
+            effects = model_call_effects(turn.process, result.outputs, turn.actor_ids)
+        elif _declares_composable_write(raw_state_effects):
+            # A process that declares a keyed or accumulating write means it
+            # for its own outputs too. Writing the field whole instead lost
+            # the key: fanned-out siblings overwrote one another under
+            # sequential timing, and collided at commit under simultaneous
+            # timing -- after every call had already run. The compiler calls
+            # such a declaration composable, so the runtime has to honour it.
+            effects = model_call_effects(turn.process, result.outputs, turn.actor_ids)
+        else:
+            effects = {key: value for key, value in result.outputs.items() if key in declared}
+        # A replayed result carries recorded deltas, which reproduce the
+        # recorded state exactly when applied in commit order.
+        if turn.view is not None and turn.view.simultaneous and not result.metadata.get("recorded"):
+            # Every sibling computed its writes from the same view, so a
+            # whole-field write would overwrite those committed before it.
+            if isinstance(effects, Mapping):
+                whole = sorted(str(key) for key in effects)
+            else:
+                whole = sorted(
+                    str(effect.get("field"))
+                    for effect in effects
+                    if not _composes_with_siblings(effect, turn.actor_ids)
+                )
+            if whole:
+                raise ValueError(
+                    "SIMULTANEOUS_WRITE_CONFLICT: a simultaneous batch may commit only "
+                    f"composable state effects; '{turn.process_id}' wrote whole fields: "
+                    f"{', '.join(whole)}"
+                )
+        return effects, declared
+
+    def _put_declared_artifacts(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        attempt: int,
+        result: ProcessResult,
+    ) -> list[dict[str, Any]]:
+        """Store the result's declared artifacts; return their persistence records."""
+        declared_artifacts: list[dict[str, Any]] = []
+        if self.artifact_store is None:
+            return declared_artifacts
+        for artifact_id, value in result.outputs.items():
+            if artifact_id not in self.artifact_store.catalog:
+                continue
+            catalog = self.artifact_store.catalog[artifact_id]
+            artifact_instance_id = f"{artifact_id}-{call.invocation_id}-attempt-{attempt}"
+            producer_event = f"{call.invocation_id}-attempt-{attempt}"
+            consumed_input_ids = sorted(self._consumed_input_records(call).keys())
+            self.artifact_store.put(
+                artifact_id,
+                value,
+                owner=catalog.get("owner"),
+                schema_ref=catalog.get("schema_ref"),
+                visibility=catalog.get("visibility"),
+                lifecycle_scope=catalog.get("lifecycle_scope"),
+                lineage=consumed_input_ids,
+                instance_id=artifact_instance_id,
+                actors=call.actor_ids,
+                producer_process=turn.process_id,
+                producer_event=producer_event,
+                phase=turn.phase,
+            )
+            declared_artifacts.append(
+                {
+                    "artifact_id": artifact_instance_id,
+                    "run_id": call.run_id,
+                    "payload": json.dumps(
+                        {
+                            "value": _plain(value),
+                            "content_hash": _hash(value),
+                            "schema_ref": catalog.get("schema_ref"),
+                            "owner": catalog.get("owner"),
+                            "visibility": catalog.get("visibility"),
+                            "lifecycle_scope": catalog.get("lifecycle_scope"),
+                            "producer_event": producer_event,
+                            "producer_process": turn.process_id,
+                            "declared_artifact_id": artifact_id,
+                            "invocation_id": call.invocation_id,
+                            "phase": turn.phase,
+                            "attempt": attempt,
+                            "actors": list(call.actor_ids),
+                            "lineage": consumed_input_ids,
+                        },
+                        sort_keys=True,
+                    ).encode(),
+                }
+            )
+        return declared_artifacts
+
+    def _completed_commit_args(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        dispatch_order: int,
+        attempt: int,
+        result: ProcessResult,
+        state_before: Mapping[str, Any] | None,
+        declared_artifacts: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """The event, state record and artifact records that commit a succeeded attempt."""
+        trace = turn.process.get("trace_policy", {})
+        trace = trace if isinstance(trace, Mapping) else {}
+        storage_outputs = dict(_plain(result.outputs))
+        omit_provider_bodies = trace.get("record_raw_response", True) is False
+        storage_metadata = (
+            _event_safe_metadata(result.metadata)
+            if omit_provider_bodies
+            else _plain(result.metadata)
+        )
+        if (
+            omit_provider_bodies
+            and (turn.process.get("executor", {}).get("mode") == "generative")
+            and "response" in storage_outputs
+        ):
+            storage_outputs["response"] = "<raw-response-not-recorded>"
+        state_after = self.state_store.snapshot() if self.state_store else None
+        state_delta = (
+            self._state_delta(state_before, state_after)
+            if self.state_store and state_after is not None
+            else {}
+        )
+        payload = json.dumps(
+            {
+                "outputs": storage_outputs,
+                "raw_response": storage_metadata.get("raw_response"),
+                "parsed_response": _plain(storage_metadata.get("parsed_response")),
+                "provider_attempts": _plain(storage_metadata.get("provider_attempts", [])),
+                "process_id": turn.process_id,
+                "invocation_id": call.invocation_id,
+                "phase": turn.phase,
+                "attempt": attempt,
+                "actors": list(call.actor_ids),
+            },
+            sort_keys=True,
+        ).encode()
+        state_payload = json.dumps(
+            state_after if state_after is not None else {},
+            sort_keys=True,
+        ).encode()
+        persist_version = self._persisted_count + 1
+        return (
+            {
+                "event_id": f"{call.invocation_id}-attempt-{attempt}",
+                "invocation_id": call.invocation_id,
+                "run_id": call.run_id,
+                "kind": "process_completed",
+                "process_id": turn.process_id,
+                "actors": list(call.actor_ids),
+                "phase": turn.phase,
+                "attempt": attempt,
+                "dispatch_order": dispatch_order,
+                "commit_order": len(self.commit_log) + 1,
+                "events": _plain(result.events),
+                "metadata": _event_safe_metadata(result.metadata),
+                "scheduling_effects": _plain(result.scheduling_effects),
+                **self._trace_meta(turn.process, call),
+                "state_version": persist_version,
+                "state_delta": state_delta,
+            },
+            {
+                "run_id": call.run_id,
+                "state_version": persist_version,
+                "payload": state_payload,
+            },
+            [
+                {
+                    "artifact_id": (f"{call.invocation_id}-attempt-{attempt}"),
+                    "run_id": call.run_id,
+                    "payload": payload,
+                },
+                *declared_artifacts,
+            ],
+        )
+
+    def _publish_commit(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        attempt: int,
+        result: ProcessResult,
+        state_delta: Mapping[str, Any],
+        state_applied: bool,
+    ) -> None:
+        """Record a committed attempt in the in-memory logs and signal what it emitted."""
+        commit_order = len(self.commit_log) + 1
+        self.commit_log.append(
+            {
+                "order": commit_order,
+                "invocation_id": call.invocation_id,
+                "process_id": turn.process_id,
+                "phase": turn.phase,
+            }
+        )
+        self._completed_process_events.append(
+            {
+                "event_id": f"{call.invocation_id}-attempt-{attempt}",
+                "process_id": turn.process_id,
+                "phase": turn.phase,
+                "actors": list(call.actor_ids),
+            }
+        )
+        self._record_exchange(turn, call, result, attempt)
+        if state_applied:
+            self._record_state_writes(
+                f"{call.invocation_id}-attempt-{attempt}", turn.phase, state_delta
+            )
+        self.results.append(result)
+        for emitted in result.events:
+            self._event_history.append(
+                _freeze(
+                    {
+                        **_plain(emitted),
+                        "producer_event": (f"{call.invocation_id}-attempt-{attempt}"),
+                        "producer_process": turn.process_id,
+                        "actor_ids": list(call.actor_ids),
+                        "phase": turn.phase,
+                    }
+                )
+            )
+            event_name = emitted.get("type") or emitted.get("kind") or emitted.get("event")
+            if event_name:
+                self.scheduler.signal_event(str(event_name))
+        for effect in result.scheduling_effects:
+            effect_type = effect.get("type")
+            if effect_type == "signal_event" and effect.get("event"):
+                self.scheduler.signal_event(str(effect["event"]))
+            elif effect_type == "schedule":
+                target = effect.get("process_id")
+                scheduled_phase = effect.get("phase")
+                self.scheduler.schedule(str(target), cast(int | float, scheduled_phase))
+
+    def _pause_for(
+        self,
+        exc: Exception,
+        turn: _ActorTurn,
+        executor_returned: bool,
+        persistence_committed: bool,
+    ) -> dict[str, Any] | None:
+        """Why this failed attempt is a pause, not a failure; ``None`` when it is a failure."""
+        # Checked before anything is recorded: the provider could not serve
+        # the call, so there is no attempt to count against the process and
+        # nothing to commit. Recording it as failed made the run terminal.
+        pause = provider_pause_reason(exc) if not executor_returned else None
+        if (
+            pause is None
+            and not executor_returned
+            and not persistence_committed
+            and is_provider_cancellation(exc)
+            and self._poll_external_status()
+        ):
+            # The researcher paused or cancelled this run, or the lease moved
+            # on: the call was aborted on purpose, so it is not an attempt
+            # that failed. Recording it as one made the run terminal, and a
+            # resume then re-emitted this attempt's event id.
+            pause = {
+                "kind": "cancelled" if self.status == "cancelled" else "researcher_paused",
+                "status": None,
+                "error": "the call was stopped by the researcher",
+            }
+        return pause
 
     def _activation_order(
         self,
@@ -3863,7 +4049,7 @@ class RunController:
         running them one at a time.
         """
         view = self._batch_views.get(batch_key)
-        if view is None and not self._batch_orders.get(batch_key):
+        if view is None and len(self._batch_orders.get(batch_key) or ()) <= 1:
             if len(self._actor_queues.get(batch_key) or ()) <= 1:
                 return 1
         requested = int(self.max_concurrency.get(process_id, 1))
@@ -4106,8 +4292,14 @@ class RunController:
                 executed.append(turn.process_id)
                 self._event_count += 1
                 self.scheduler.mark_started(turn.process_id, turn.phase)
-                if max_events is not None and self._event_count >= max_events:
-                    self._stop_on_budget(work_remains=bool(queue or pending))
+                # A batch that empties exactly on the cap leaves the verdict to the
+                # main loop's pre-turn check, as the serial path does.
+                if (
+                    max_events is not None
+                    and self._event_count >= max_events
+                    and (queue or pending)
+                ):
+                    self._stop_on_budget(work_remains=True)
                     stopped_cleanly = True
                     return False
             if prepare_error is not None:
@@ -4231,7 +4423,6 @@ class RunController:
             if not remaining:
                 # Every recorded actor committed: the batch is done, even if the
                 # current state would now expand to a different actor list.
-                self.scheduler.consume_scheduled(process_id, phase)
                 self._complete_occurrence(process_id, phase)
                 continue
             if (process_id, phase) in self.scheduler._completed_occurrences:
@@ -4294,7 +4485,7 @@ class RunController:
             return _BatchView(
                 state=self.state_store.snapshot() if self.state_store else dict(scope.state or {}),
                 state_version=current,
-                event_history=tuple(self._event_history),
+                event_history=_FrozenEventHistory(self._event_history),
                 artifact_ids=(
                     frozenset(self.artifact_store._metadata)
                     if self.artifact_store is not None
@@ -4313,7 +4504,7 @@ class RunController:
         return _BatchView(
             state=self._state_at_version(scope, recorded),
             state_version=recorded,
-            event_history=tuple(
+            event_history=_FrozenEventHistory(
                 entry for entry in self._event_history if before_view(entry.get("producer_event"))
             ),
             artifact_ids=(
@@ -4357,11 +4548,24 @@ class RunController:
     def run(self, run_id: str, *args: Any, **kwargs: Any) -> list[str]:
         """Execute the run until it ends, pauses, is cancelled or reaches its cap.
 
+        ``seed_scheme`` names how each executor invocation's seed is derived:
+        ``"per-round-attempt"`` (the default) includes the turn's phase and the
+        attempt in the draw, so a repeating process draws anew each round and a
+        retry does not repeat the draw that failed; ``"per-actor"`` derives from
+        the joined actor ids alone, as runs before 4622d76 did, so every round
+        and attempt repeats the same seed. Any other value raises ``ValueError``
+        naming it, before the status changes or anything is dispatched.
+
         A call the provider cannot serve -- no credit, a rejected key, an outage
         that outlasted the retries -- pauses the run instead of failing it. The
         call is not recorded as a failure: nothing it would have produced was
         committed, and resuming runs it again. ``pause_reason`` says why.
         """
+        scheme = kwargs.get("seed_scheme", SEED_SCHEME_PER_ROUND_ATTEMPT)
+        if not isinstance(scheme, str) or scheme not in SEED_SCHEMES:
+            raise ValueError(
+                f"unknown seed scheme {scheme!r}; expected one of {sorted(SEED_SCHEMES)}"
+            )
         try:
             return self._run_body(run_id, *args, **kwargs)
         except _ProviderPause as pause:
@@ -4373,6 +4577,107 @@ class RunController:
             else:
                 self.status = "cancelled"
             return list(self._executed)
+
+    def _record_phase_start_state(self, phase: int, snapshot_now: dict[str, Any]) -> None:
+        # Capture the state snapshot at the START of every phase for the
+        # state-feedback ring (feedback lag N reads the ring at phase - N).
+        # Resuming re-enters the interrupted phase with state that is
+        # already partly updated, so an existing entry — the real
+        # round-start snapshot, kept in memory or rebuilt from persistence —
+        # is never overwritten. Otherwise pausing mid-round changed what
+        # later readers saw, making an operational interruption alter the
+        # simulation's information flow.
+        if self._speculative_round_start == phase:
+            # Reconstructed from the interrupted round before it finished;
+            # the round has now completed, so record its real end state.
+            self._round_state_at_phase[phase] = snapshot_now
+            self._speculative_round_start = None
+        else:
+            self._round_state_at_phase.setdefault(phase, snapshot_now)
+
+    def _open_actor_queue(
+        self,
+        scope: _RunScope,
+        process: Mapping[str, Any],
+        process_id: str,
+        phase: int,
+        actor_key: tuple[str, int],
+        state: Mapping[str, Any] | None,
+    ) -> None:
+        """Expand a process's actors for this phase, once, and open its batch view."""
+        if actor_key in self._actor_queues:
+            return
+        actor_groups = expand_actor_instances(
+            process,
+            self.state_store.snapshot() if self.state_store is not None else (state or {}),
+        )
+        timing_mode, timing_order = timing_of(process)
+        if timing_order == "shuffled":
+            actor_groups = self._activation_order(scope, process_id, phase, actor_groups)
+        self._actor_queues[actor_key] = [
+            actors
+            for actors in actor_groups
+            if (process_id, phase, actors) not in self._completed_actor_occurrences
+        ]
+        batched = len(actor_groups) > 1 and bool(self._actor_queues[actor_key])
+        reads_from_view = batched and self._reads_from_view(process_id, process)
+        # Actors drawn from state must be recorded as well as viewed
+        # or shuffled ones: they are the case where re-expanding
+        # after a pause can yield a different set, because the batch
+        # may have written the field it draws from. A literal actor
+        # list re-expands identically and needs no record.
+        drawn_from_state = (
+            isinstance(process.get("actors"), Mapping) and process["actors"].get("ids") is None
+        )
+        if drawn_from_state and not actor_groups:
+            self._empty_draws.add((process_id, phase))
+        # Even a single group is recorded: what it drew is what finished, however
+        # the state has grown by the time a resumed run looks again.
+        if self._actor_queues[actor_key] and (
+            drawn_from_state or (batched and (reads_from_view or timing_order == "shuffled"))
+        ):
+            self._batch_orders[actor_key] = tuple(actor_groups)
+        if reads_from_view:
+            self._batch_views[actor_key] = self._open_batch_view(
+                scope, actor_key, simultaneous=timing_mode == "simultaneous"
+            )
+
+    def _forget_actor_batch(self, actor_key: tuple[str, int]) -> None:
+        """Drop everything kept for a finished (process, phase) actor batch."""
+        self._actor_queues.pop(actor_key, None)
+        self._batch_views.pop(actor_key, None)
+        self._batch_orders.pop(actor_key, None)
+        self._view_opened_at.pop(actor_key, None)
+
+    def _run_serial_turn(
+        self,
+        scope: _RunScope,
+        turn: _ActorTurn,
+        actor_key: tuple[str, int],
+        actor_ids: tuple[str, ...],
+        consumed: ScheduledProcess | None,
+    ) -> None:
+        """Run one actor's turn, attempt by attempt, putting it back if a pause interrupts."""
+        # Refused outright when the ledger already spent every attempt:
+        # the range below would be empty and the invocation would vanish.
+        first_attempt = self._next_attempt_or_fail(scope, turn)
+        try:
+            for attempt in range(first_attempt, turn.max_attempts + 1):
+                call = self._prepare_call(scope, turn, attempt)
+                dispatch_order = self._log_dispatch(turn, call, attempt)
+                outcome = self._execute_call(turn, call)
+                if self._commit_attempt(turn, call, dispatch_order, attempt, outcome):
+                    break
+        except _ProviderPause:
+            # The actor was taken off its queue before its turn, and a
+            # pause commits nothing for it. Left off, an in-process
+            # resume skipped it and still reported the run completed; and
+            # with the readiness that made it run also dropped, a sibling
+            # whose only readiness was that same effect was left without
+            # one -- the paused actor's retry consumed the entry it needed.
+            self._actor_queues[actor_key].insert(0, actor_ids)
+            self.scheduler.restore_scheduled(consumed)
+            raise
 
     def _run_body(
         self,
@@ -4391,6 +4696,7 @@ class RunController:
         matching: Mapping[str, Any] | None = None,
         terminal_phase: int | None = None,
         seed_identity: str | None = None,
+        seed_scheme: str = SEED_SCHEME_PER_ROUND_ATTEMPT,
     ) -> list[str]:
         if self.status in {"paused", "cancelled", "completed", "failed"}:
             return []
@@ -4400,6 +4706,7 @@ class RunController:
         self._terminal_phase = terminal_phase
         self._stopped_at = None
         self._phase_start = int(phase_start)
+        self.scheduler.first_phase = self._phase_start
         if self.state_store is None and state is not None:
             # A caller may provide a lightweight initial snapshot without a
             # separately declared state schema. Infer the narrow runtime schema
@@ -4407,10 +4714,6 @@ class RunController:
             # explicit schema through ``StateStore``.
             self.state_store = StateStore({key: type(value) for key, value in state.items()}, state)
         self._restore_persisted_frontier(run_id)
-        if max_events is not None and self._event_count >= max_events:
-            self.budget_exhausted = True
-            self.status = "completed"
-            return []
         executed: list[str] = []
         self._executed = executed
         condition = dict(condition or {})
@@ -4422,6 +4725,7 @@ class RunController:
             experiment_id=experiment_id,
             condition_id=condition_id,
             replication=replication,
+            seed_scheme=seed_scheme,
             matching=matching,
             condition=condition,
             state=state,
@@ -4430,7 +4734,12 @@ class RunController:
         stop_phase = phase_end + 1 if phase_end is not None else phase_limit
         start_phase = max(self._next_phase, phase_start)
         for phase in range(start_phase, stop_phase):
-            executed_this_phase: set[str] = set()
+            # A process that already finished its occurrence in this phase (a
+            # resumed run re-enters mid-phase) has run in it, so a schedule request
+            # for it waits for the next phase, as it did in the uninterrupted run.
+            executed_this_phase: set[str] = {
+                pid for pid, done in self.scheduler._completed_occurrences if done == phase
+            }
             # The state this phase starts from: the stop check below needs to know
             # what is ready, and the phase-start ring snapshot is the same state,
             # so it is captured once and read by both.
@@ -4456,21 +4765,7 @@ class RunController:
                 return executed
             if self.status in {"paused", "cancelled"}:
                 return executed
-            # Capture the state snapshot at the START of every phase for the
-            # state-feedback ring (feedback lag N reads the ring at phase - N).
-            # Resuming re-enters the interrupted phase with state that is
-            # already partly updated, so an existing entry — the real
-            # round-start snapshot, kept in memory or rebuilt from persistence —
-            # is never overwritten. Otherwise pausing mid-round changed what
-            # later readers saw, making an operational interruption alter the
-            # simulation's information flow.
-            if self._speculative_round_start == phase:
-                # Reconstructed from the interrupted round before it finished;
-                # the round has now completed, so record its real end state.
-                self._round_state_at_phase[phase] = snapshot_now
-                self._speculative_round_start = None
-            else:
-                self._round_state_at_phase.setdefault(phase, snapshot_now)
+            self._record_phase_start_state(phase, snapshot_now)
             while True:
                 scheduler_state = {
                     **(self.state_store.snapshot() if self.state_store else dict(state or {})),
@@ -4508,42 +4803,7 @@ class RunController:
                     continue
                 max_attempts = process.get("retry_policy", {}).get("max_attempts", 1)
                 actor_key = (item.process_id, phase)
-                if actor_key not in self._actor_queues:
-                    actor_groups = expand_actor_instances(
-                        process,
-                        self.state_store.snapshot()
-                        if self.state_store is not None
-                        else (state or {}),
-                    )
-                    timing_mode, timing_order = timing_of(process)
-                    if timing_order == "shuffled":
-                        actor_groups = self._activation_order(
-                            scope, item.process_id, phase, actor_groups
-                        )
-                    self._actor_queues[actor_key] = [
-                        actors
-                        for actors in actor_groups
-                        if (item.process_id, phase, actors) not in self._completed_actor_occurrences
-                    ]
-                    batched = len(actor_groups) > 1 and bool(self._actor_queues[actor_key])
-                    reads_from_view = batched and self._reads_from_view(item.process_id, process)
-                    # Actors drawn from state must be recorded as well as viewed
-                    # or shuffled ones: they are the case where re-expanding
-                    # after a pause can yield a different set, because the batch
-                    # may have written the field it draws from. A literal actor
-                    # list re-expands identically and needs no record.
-                    drawn_from_state = (
-                        isinstance(process.get("actors"), Mapping)
-                        and process["actors"].get("ids") is None
-                    )
-                    if batched and (
-                        reads_from_view or timing_order == "shuffled" or drawn_from_state
-                    ):
-                        self._batch_orders[actor_key] = tuple(actor_groups)
-                    if reads_from_view:
-                        self._batch_views[actor_key] = self._open_batch_view(
-                            scope, actor_key, simultaneous=timing_mode == "simultaneous"
-                        )
+                self._open_actor_queue(scope, process, item.process_id, phase, actor_key, state)
                 if not self._actor_queues[actor_key]:
                     self._complete_occurrence(item.process_id, phase)
                     continue
@@ -4600,10 +4860,7 @@ class RunController:
                         scope, actor_key, template, batch_limit, max_events, executed, consumed
                     ):
                         return executed
-                    self._actor_queues.pop(actor_key, None)
-                    self._batch_views.pop(actor_key, None)
-                    self._batch_orders.pop(actor_key, None)
-                    self._view_opened_at.pop(actor_key, None)
+                    self._forget_actor_batch(actor_key)
                     self._complete_occurrence(item.process_id, phase)
                     continue
                 actor_ids = self._actor_queues[actor_key].pop(0)
@@ -4616,26 +4873,7 @@ class RunController:
                     feedback_slots=feedback_slots,
                     view=self._batch_views.get(actor_key),
                 )
-                # Refused outright when the ledger already spent every attempt:
-                # the range below would be empty and the invocation would vanish.
-                first_attempt = self._next_attempt_or_fail(scope, turn)
-                try:
-                    for attempt in range(first_attempt, max_attempts + 1):
-                        call = self._prepare_call(scope, turn, attempt)
-                        dispatch_order = self._log_dispatch(turn, call, attempt)
-                        outcome = self._execute_call(turn, call)
-                        if self._commit_attempt(turn, call, dispatch_order, attempt, outcome):
-                            break
-                except _ProviderPause:
-                    # The actor was taken off its queue before its turn, and a
-                    # pause commits nothing for it. Left off, an in-process
-                    # resume skipped it and still reported the run completed; and
-                    # with the readiness that made it run also dropped, a sibling
-                    # whose only readiness was that same effect was left without
-                    # one -- the paused actor's retry consumed the entry it needed.
-                    self._actor_queues[actor_key].insert(0, actor_ids)
-                    self.scheduler.restore_scheduled(consumed)
-                    raise
+                self._run_serial_turn(scope, turn, actor_key, actor_ids, consumed)
                 executed.append(item.process_id)
                 self._event_count += 1
                 self.scheduler.mark_started(item.process_id, phase)
@@ -4643,10 +4881,7 @@ class RunController:
                 if self._actor_queues.get(actor_key):
                     executed_this_phase.discard(item.process_id)
                     continue
-                self._actor_queues.pop(actor_key, None)
-                self._batch_views.pop(actor_key, None)
-                self._batch_orders.pop(actor_key, None)
-                self._view_opened_at.pop(actor_key, None)
+                self._forget_actor_batch(actor_key)
                 self._complete_occurrence(item.process_id, phase)
             self._next_phase = phase + 1
             if self.status in {"cancelled", "paused"}:

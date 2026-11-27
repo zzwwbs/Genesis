@@ -22,7 +22,7 @@ relations:
 feedback:
   - {from: creator-memory, to: form-strategy, relation: retained experience}
 delays:
-  - {process: form-strategy, rounds: 1}
+  - {process: form-strategy}
 observables:
   - {id: clickbait-rate, definition: share of detected articles}
   - {id: creator-revenue, definition: creator revenue after governance}

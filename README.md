@@ -33,6 +33,8 @@ genesis serve --workspace ./genesis-workspace
 
 Open http://127.0.0.1:8000/ui for the browser workflow or http://127.0.0.1:8000/docs for the API console.
 
+The server has no authentication: it accepts only requests addressed to this machine (or the host given to `--host`), so do not expose it to untrusted networks. `--host 0.0.0.0` (or `::`) therefore still answers only `localhost`/`127.0.0.1` names; to reach it from another machine pass `--host <this machine's address>`.
+
 ---
 
 # Part 1 — Instructions for an AI agent
@@ -72,7 +74,7 @@ A study is 7 YAML files plus optional `prompts/`, `schemas/` and `data/` directo
 - `theory.yaml` — constructs, theory functions, relations (with executable precedence and lag bindings), feedback
 - `openness.yaml` — processes: model-backed (`generative`, `semantic-evaluator`) or closed (`computational`, `deterministic`, `stochastic`, `rule`, `state-transition`, `recorded_artifact`, `extension`), each with a context policy
 - `domain.yaml` — states, actors, artifacts, visibility policies (what each process may see), initialisation
-- `protocol.yaml` — time model, factors or conditions, phases, random streams, matching
+- `protocol.yaml` — time model, factors or conditions, random streams, matching
 - `outcomes.yaml` — datasets (analysis tables), simple outcome summaries, declared traces
 - `models.yaml` — the model profiles generative processes use
 
@@ -88,6 +90,8 @@ A declaration that compiles but is never read looks like a working design. The c
 - a `termination` other than `{type: end_time, at: <time_model.end>}`, and an unknown `trace_policy.retention` value;
 - an outcome whose source, aggregation, missingness, window or join the evaluator would ignore or cannot compute;
 - an empirical `data_source` outside the package, and output actor/phase fields a schema cannot hold.
+
+A stored specification keeps `protocol.phases`, `model_freezing`, a theory delay's `rounds` and unknown `matching` keys across edits so that nothing is erased unseen; `genesis drop-unread <workspace> --specification <id> [--version <n>]` saves a new draft without them and prints what it removed.
 
 It warns about softer risks, such as a condition trigger listing several rounds without `repeat: true` (it fires once).
 
@@ -112,7 +116,7 @@ svc.export_run("exp-1-<condition-id>-1", "exports/run")      # one run's evidenc
 svc.export_experiment("exp-1", "exports/exp-1-tables")        # every cell, stacked tables
 ```
 
-For a single run without a protocol, `svc.execute_run("<run-id>")` executes it (deterministic-only studies can pass `executor_overrides`). `max_events` is a spend guard: a run stopped by it is recorded as `stopped_by: max_events`, never as a finished run.
+For a single run without a protocol, `svc.execute_run("<run-id>")` executes it (deterministic-only studies can pass `executor_overrides`). `max_events` is a spend guard: a run stopped by it is recorded as `stopped_by: max_events`, never as a finished run. A protocol leaves a cell the cap stopped out of `aggregates` and lists it under `capped_runs`, so a truncated cell is not averaged with the full ones; re-run it under a larger cap or a new experiment id.
 
 **Interruptions.** Every completed call is committed before the next starts, so a run continues from its last committed event:
 
@@ -202,7 +206,7 @@ Open `/ui` → **Run**:
 1. **Compile approved draft.** Compilation is deterministic, makes no provider calls, and produces an immutable build (`builds/<study>/`) with validation and integrity manifests — or the refusals described in Part 1, section 3.
 2. **Read this build back** (optional): a model restates the compiled study in plain language, blind to your stated intent, so you can check it says what you meant.
 3. **Plan — costs nothing** shows how many runs and events a choice of replications, conditions, worlds and event cap implies. **Execute protocol** then runs exactly the planned settings.
-4. Every run freezes a manifest: build and compiler hashes, model and prompt versions, condition, random streams and seeds, data provenance, and the event cap.
+4. Every run freezes a manifest: build and compiler hashes, model and prompt versions, condition, random streams and seeds, the seed scheme its draws use (recorded as `seed_scheme`: `per-round-attempt` or the older `per-actor`), data provenance, and the event cap. A run recorded before the scheme was kept is read by its manifest's date: one first executed before 2026-11-21T13:07:22Z resumes and replays with the seeds it drew then.
 5. **Run control** — pick a running, paused or waiting run to **Pause**, **Resume** or **Cancel** it. A run that paused itself because its model provider could not serve it (out of credit, a rejected key, an outage) shows the reason here; fix it, then resume.
 
 ## 4. Outputs

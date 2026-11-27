@@ -86,9 +86,10 @@ class StudyAssistant:
         root = Path(source)
         issues: list[dict[str, Any]] = []
         try:
-            compiler = StudyCompiler(root, theory_templates=self.theory_templates)
+            compiler = StudyCompiler(root, theory_templates=self.theory_templates, stored=True)
             loaded = compiler._load()  # read-only schema and package checks
             issues.extend(_validation_issue(item) for item in compiler._validate(loaded))
+            issues.extend(_validation_issue(item) for item in compiler._unread)
             theory_errors, theory_warnings = compiler._validate_theory(loaded)
             issues.extend(_validation_issue(item) for item in theory_errors)
             issues.extend(_validation_issue(item, severity="warning") for item in theory_warnings)

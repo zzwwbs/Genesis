@@ -5,7 +5,6 @@ termination: []
 conditions:
   - {id: transparency-visible}
   - {id: transparency-hidden}
-matching: {mode: none}
+matching: {}
 random_streams:
   - {id: stream-a, seed: 42}
-model_freezing: true

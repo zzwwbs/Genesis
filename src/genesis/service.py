@@ -31,7 +31,14 @@ from genesis import __version__
 from genesis.analysis import AnalysisEngine, AnalysisExporter, OutcomePlan
 from genesis.assistant import StudyAssistant
 from genesis.checklists import CHECKLIST_ITEMS, checklist_record, persist_checklist
-from genesis.compiler import RETIRED_KEYS, StudyCompiler
+from genesis.compiler import (
+    RETIRED_KEYS,
+    UNREAD_KEYS,
+    StudyCompiler,
+    carry_unread,
+    drop_legacy_defaults,
+    drop_unread,
+)
 from genesis.elicitation import (
     ElicitationAssistant,
     ElicitationEngine,
@@ -51,6 +58,7 @@ from genesis.evidence import (
     _is_contained_relative,
     evaluate_capabilities,
     publish_bundle,
+    refuse_bundle_links,
     stage_bundle,
     verify_bundle_manifest_and_size,
     write_bundle_manifest,
@@ -70,6 +78,7 @@ from genesis.intent_check import (
     blocking_findings,
     parse_intent_findings,
 )
+from genesis.measurement import produced_refs
 from genesis.outcome_plan import (
     _INCOMPLETE_ROUND,
     _observation_key,
@@ -85,18 +94,23 @@ from genesis.persistence import (
     _redact_raw_responses,
     retention_purges,
 )
+from genesis.provider_errors import _own_words
 from genesis.providers import (
     DEFAULT_MAX_RETRIES,
     AnswerPoolProvider,
     OpenAICompatibleProvider,
     ProviderExecutor,
     ProviderRequest,
+    key_is_printable_ascii,
 )
 from genesis.readback import BUILD_PARTS, assemble_readback_request, readback_record
 from genesis.readback import SYSTEM as READBACK_SYSTEM
 from genesis.replay import ReplayMode
 from genesis.runtime import _ID as _RUN_ID_SEGMENT
 from genesis.runtime import (
+    SEED_SCHEME_PER_ACTOR,
+    SEED_SCHEME_PER_ROUND_ATTEMPT,
+    SEED_SCHEMES,
     STATE_VALUE_TYPES,
     ArtifactStore,
     CallableExecutor,
@@ -112,6 +126,7 @@ from genesis.runtime import (
     StateTransitionExecutor,
     StochasticExecutor,
     derive_seed,
+    expand_actor_instances,
     expand_protocol_conditions,
 )
 from genesis.schema_validation import PackageSchemaCatalog, SchemaDiagnostic, SchemaValidationError
@@ -120,6 +135,12 @@ from genesis.tracing import DEFAULT_DEPTH, DEFAULT_MAX_STEPS, build_chain, resol
 
 # One declared vocabulary, shared with the compiler's validation.
 _STATE_TYPES = STATE_VALUE_TYPES
+
+# 4622d76 (2026-11-21T13:07:22Z) changed how each invocation's seed is derived.
+# A manifest written before seed schemes were recorded carries no
+# ``seed_scheme``, so its own ``generated_at`` says which code drew its seeds
+# (plan d8). Compared as a parsed UTC time, never as a string.
+SEED_SCHEME_CUTOFF = datetime(2026, 11, 21, 13, 7, 22, tzinfo=UTC)
 
 
 class _ElicitationOutputFailure(ValueError):
@@ -219,10 +240,8 @@ _FORM_FIELDS: frozenset[str] = frozenset(
         "termination",
         "conditions",
         "factors",
-        "phases",
         "matching",
         "random_streams",
-        "model_freezing",
         "outcomes",
         "datasets",
         "traces",
@@ -261,10 +280,8 @@ _PROTOCOL_BLOCK_FIELDS = frozenset(
         "termination",
         "conditions",
         "factors",
-        "phases",
         "matching",
         "random_streams",
-        "model_freezing",
     }
 )
 
@@ -341,6 +358,83 @@ def _table_order(row: Mapping[str, Any]) -> tuple[str, float]:
         float(phase) if isinstance(phase, int | float) and not isinstance(phase, bool) else math.inf
     )
     return (str(row.get("run_id", "")), numeric)
+
+
+def _dataset_origin(source: Mapping[str, Any], build_path: Path) -> dict[str, Any]:
+    """Where a dataset's values came from: the processes behind it, by kind.
+
+    Read from the build's own files, so the label says what the declaration
+    makes possible, not what a particular run happened to do.
+    """
+
+    def read(name: str) -> Any:
+        path = build_path / name
+        return json.loads(path.read_text()) if path.is_file() else None
+
+    processes = read("processes.json")
+    if not isinstance(processes, list):
+        return {"label": "unknown", "sources": []}
+    profiles = {
+        str(item.get("id")): item
+        for item in read("model_profiles.json") or []
+        if isinstance(item, dict)
+    }
+    declared = [
+        str(item.get("id")) for item in read("state_model.json") or [] if isinstance(item, dict)
+    ]
+    init = read("initialization.json")
+    init = init if isinstance(init, dict) else {}
+
+    def of(process: Mapping[str, Any]) -> dict[str, Any]:
+        executor = process.get("executor")
+        executor = executor if isinstance(executor, Mapping) else {}
+        mode = executor.get("mode")
+        if mode in {"generative", "semantic-evaluator"}:
+            profile = profiles.get(str(executor.get("model_profile")), {})
+            return {
+                "kind": "model-generated",
+                "process": process.get("id"),
+                "model": profile.get("model"),
+            }
+        kind = "recorded" if mode == "recorded_artifact" else "engine-computed"
+        return {"kind": kind, "process": process.get("id")}
+
+    def writes(process: Mapping[str, Any]) -> set[str]:
+        return {
+            str(effect.get("field") if isinstance(effect, Mapping) else effect)
+            for effect in process.get("state_effects") or []
+        }
+
+    kind = str(source.get("kind", ""))
+    sources: list[dict[str, Any]] = []
+    if kind == "artifacts":
+        wanted = str(source.get("artifact_type"))
+        sources = [of(p) for p in processes if wanted in produced_refs(p)]
+    elif kind == "events":
+        sources = [{"kind": "engine-computed"}]
+    elif kind == "state":
+        field = source.get("state")
+        started = {
+            "kind": str(init.get("origin") or "imported"),
+            "data_source": init.get("data_source"),
+        }
+        init_field = init.get("state_field")
+        if field is None:
+            sources = [started] if init_field else []
+            if any(name != init_field for name in declared):
+                sources.append({"kind": "researcher-supplied"})
+            sources += [of(p) for p in processes if writes(p)]
+        else:
+            if init_field == field:
+                sources.append(started)
+            elif field in declared:
+                sources.append({"kind": "researcher-supplied"})
+            sources += [of(p) for p in processes if field in writes(p)]
+    sources = [item for index, item in enumerate(sources) if item not in sources[:index]]
+    kinds = {item["kind"] for item in sources}
+    if not kinds:
+        return {"label": "unknown", "sources": []}
+    return {"label": kinds.pop() if len(kinds) == 1 else "mixed", "sources": sources}
 
 
 class _RunLease:
@@ -974,11 +1068,13 @@ def _validated_block(payload: dict[str, Any], name: str, allowed: frozenset[str]
         return {}
     if not isinstance(block, dict):
         raise ValueError(f"INVALID_FIELD: {name} must be an object")
+    # Stored forms carry what the service once wrote by default; it declares nothing.
+    block = drop_legacy_defaults(name, block)
     unsupported = sorted(set(block) - allowed)
     if unsupported:
         # A key that used to be accepted gets the sentence saying where it went,
         # so authoring and compilation refuse it for the same stated reason.
-        retired = RETIRED_KEYS.get(name, {})
+        retired = {**RETIRED_KEYS.get(name, {}), **UNREAD_KEYS.get(name, {})}
         hints = [f"{key} -- {retired[key]}" for key in unsupported if key in retired]
         detail = "; ".join(hints) if hints else ", ".join(unsupported)
         raise ValueError(f"INVALID_FIELD: unsupported {name} field(s): {detail}")
@@ -1370,6 +1466,15 @@ class _RecordedExecutor:
         )
 
 
+def _origin(url: Any) -> tuple[str, str, int | None]:
+    parsed = urlparse(str(url))
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1  # a malformed port is no port any well-formed origin has
+    return (parsed.scheme, (parsed.hostname or "").lower(), port)
+
+
 class GenesisService:
     """Own a contained local workspace and all durable GENESIS mutations."""
 
@@ -1413,6 +1518,29 @@ class GenesisService:
         # Temporary files an interrupted write left behind; recent ones may belong
         # to a writer in another process, so only old ones are removed.
         self.persistence.object_store.cleanup_orphans(older_than=3600.0)
+        # Opt-in trail of what runs did (never what they saw); see _log_event.
+        self._log_path: Path | None = None
+        self._log_lock = threading.Lock()
+        if os.environ.get("GENESIS_LOG") == "1":
+            self._log_path = internal / "logs" / "genesis.log"
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _log_event(self, event: str, **fields: Any) -> None:
+        """Append one JSON line to the operational log, when enabled.
+
+        Errors are reduced to GENESIS's own words: a provider's body can echo the
+        prompt. Writing the log must never change what a run does.
+        """
+        if self._log_path is None:
+            return
+        if "error" in fields:
+            fields["error"] = _own_words(str(fields["error"]))
+        record = {"at": datetime.now(UTC).isoformat(), "event": event, **fields}
+        try:
+            with self._log_lock, self._log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, default=str) + "\n")
+        except Exception:  # noqa: BLE001 - the log is operational metadata only
+            return
 
     def register_extension(
         self,
@@ -1723,6 +1851,13 @@ class GenesisService:
         api_key = payload.get("api_key")
         if api_key is not None and (not isinstance(api_key, str) or not api_key.strip()):
             raise ValueError("MODEL_CREDENTIAL: api_key must be a non-empty string")
+        if api_key is not None:
+            api_key = api_key.strip()
+            if not key_is_printable_ascii(api_key):
+                raise ValueError(
+                    f"MODEL_CREDENTIAL: api_key for profile '{profile_id}' contains control "
+                    "anything but printable ASCII; paste the key again"
+                )
         parameters = payload.get("parameters", {})
         if not isinstance(parameters, dict):
             raise ValueError("MODEL_PARAMETERS: parameters must be an object")
@@ -1763,10 +1898,10 @@ class GenesisService:
                 "but no local model profile has that id"
             ) from exc
 
-    def _check_model_profiles_current(
-        self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None = None
-    ) -> None:
-        """Preflight: each model the run will call resolves to an undrifted profile.
+    def _used_model_profiles(
+        self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """The build hash and compiled profiles of the models the run will call.
 
         Only models bound by processes the run will actually dispatch to a
         provider -- the same set the executors are built for. A process whose
@@ -1774,12 +1909,12 @@ class GenesisService:
         """
         build_ref = run.get("build") or run.get("build_path")
         if not build_ref:
-            return
+            return "", []
         build_path = self.resolve_path(build_ref)
         profiles_path = build_path / "model_profiles.json"
         processes_path = build_path / "processes.json"
         if not profiles_path.is_file() or not processes_path.is_file():
-            return
+            return "", []
         overridden = set(executor_overrides or {})
         used = {
             str(binding.get("model_profile"))
@@ -1789,18 +1924,59 @@ class GenesisService:
             if isinstance(binding, dict) and isinstance(binding.get("model_profile"), str)
         }
         if not used:
-            return
+            return "", []
         build_hash = str(
             json.loads((build_path / "build_manifest.json").read_text()).get("build_hash", "")
         )
-        for compiled in json.loads(profiles_path.read_text()):
-            if not isinstance(compiled, dict) or str(compiled.get("id")) not in used:
+        return build_hash, [
+            compiled
+            for compiled in json.loads(profiles_path.read_text())
+            if isinstance(compiled, dict)
+            and str(compiled.get("id")) in used
+            and str(compiled.get("provider") or "") in {"openai-compatible", "answer-pool"}
+        ]
+
+    def _missing_credentials(
+        self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None = None
+    ) -> list[tuple[str, str]]:
+        """Sorted (profile id, api_key_env) of called profiles with no credential."""
+        # Looked up on the module name: tests substitute fakes that hold no key.
+        available = getattr(OpenAICompatibleProvider, "credential_available", None)
+        if available is None:
+            return []
+        missing = []
+        for compiled in self._used_model_profiles(run, executor_overrides)[1]:
+            if compiled["provider"] != "openai-compatible":
                 continue
-            if str(compiled.get("provider") or "") not in {"openai-compatible", "answer-pool"}:
-                continue
+            try:
+                profile = self._runtime_profile(str(compiled["id"]), compiled)
+            except (ValueError, NotFoundError):
+                continue  # an unresolvable profile is the drift check's to report
+            if not available(profile.get("api_key"), str(profile.get("api_key_env") or "")):
+                missing.append((str(compiled["id"]), str(profile.get("api_key_env") or "")))
+        return sorted(missing)
+
+    def _check_model_profiles_current(
+        self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None = None
+    ) -> None:
+        """Preflight: each model the run will call resolves to an undrifted profile
+        and has a credential to call it with."""
+        build_hash, used = self._used_model_profiles(run, executor_overrides)
+        for compiled in used:
             model_id = str(compiled["id"])
             _check_profile_drift(
                 model_id, self._runtime_profile(model_id, compiled), compiled, build_hash
+            )
+        self._refuse_missing_credentials(self._missing_credentials(run, executor_overrides))
+
+    @staticmethod
+    def _refuse_missing_credentials(missing: list[tuple[str, str]]) -> None:
+        if missing:
+            ids = ", ".join(sorted({profile for profile, _ in missing}))
+            envs = ", ".join(sorted({env for _, env in missing}))
+            raise ValueError(
+                f"PROVIDER_CREDENTIAL: credential unavailable for model profile(s) {ids}; "
+                f"set {envs} or store an api_key on the model profile"
             )
 
     def _full_model_profile(self, profile_id: str) -> dict[str, Any]:
@@ -1855,6 +2031,11 @@ class GenesisService:
                 "id": profile_id,
                 "version": expected_version + 1,
             }
+            # A stored key belongs to the endpoint it was stored for.
+            if "api_key" not in payload and _origin(candidate.get("base_url")) != _origin(
+                current.get("base_url")
+            ):
+                candidate.pop("api_key", None)
             profile = self._validate_model_profile(candidate)
             profiles[profile_id] = profile
             self._save_model_profiles(profiles)
@@ -1928,7 +2109,7 @@ class GenesisService:
         return (self._specification_dir(specification_id) / "metadata.json").is_file()
 
     def _current_form_payload(self, directory: Path, specification_id: str) -> dict[str, Any]:
-        loaded = StudyCompiler(directory)._load()  # schema validation, raises on invalid
+        loaded = StudyCompiler(directory, stored=True)._load()  # raises on invalid
         return self._form_from_package(loaded, directory, specification_id)
 
     def _snapshot_package(self, directory: Path) -> str:
@@ -2039,10 +2220,8 @@ class GenesisService:
                 termination=pick(protocol_block, "termination", []),
                 conditions=pick(protocol_block, "conditions", []),
                 factors=pick(protocol_block, "factors", []),
-                phases=pick(protocol_block, "phases", []),
                 matching=pick(protocol_block, "matching", {}),
                 random_streams=pick(protocol_block, "random_streams", []),
-                model_freezing=pick(protocol_block, "model_freezing", True),
             ),
             "outcomes": artifact(
                 outcomes=payload.get("outcomes", []),
@@ -2074,7 +2253,16 @@ class GenesisService:
             json.dumps(content)
         directory.mkdir(parents=True, exist_ok=True)
         for name, value in canonical.items():
-            self._write_yaml(directory / f"{name}.yaml", value)
+            path = directory / f"{name}.yaml"
+            if path.is_file():
+                # Load strips the keys the compiler refuses; a save must not erase them.
+                try:
+                    on_disk = yaml.safe_load(path.read_text())
+                except yaml.YAMLError:
+                    on_disk = None
+                if isinstance(on_disk, Mapping):
+                    value = carry_unread(name, on_disk, value)
+            self._write_yaml(path, value)
         if "prompts" in payload and (directory / "prompts").exists():
             for existing in (directory / "prompts").glob("*.txt"):
                 if existing.stem not in prompts:
@@ -2129,14 +2317,10 @@ class GenesisService:
             backup = Path(temporary) / "before"
             if directory.exists():
                 shutil.copytree(directory, backup, symlinks=True)
-            connection = self.persistence.connection
-            connection.execute("SAVEPOINT package_edit")
             try:
-                yield
-                connection.execute("RELEASE SAVEPOINT package_edit")
+                with self.persistence._write_unit("package_edit"):
+                    yield
             except Exception:
-                connection.execute("ROLLBACK TO SAVEPOINT package_edit")
-                connection.execute("RELEASE SAVEPOINT package_edit")
                 if directory.exists():
                     directory.rename(Path(temporary) / "failed")
                 if backup.exists():
@@ -2198,6 +2382,42 @@ class GenesisService:
     ) -> dict[str, Any]:
         with self._package_transaction(specification_id):
             return self._update_specification(specification_id, payload, expected_version)
+
+    def drop_unread_declarations(
+        self, specification_id: str, expected_version: int
+    ) -> dict[str, Any]:
+        """Save a draft without the keys the compiler refuses; ``removed`` lists them."""
+        with self._package_transaction(specification_id):
+            current = self.get_specification(specification_id)
+            if current["version"] != expected_version:
+                raise ValueError(
+                    f"EXPECTED_VERSION: expected {expected_version}, found {current['version']}"
+                )
+            directory = self._specification_dir(specification_id)
+            removed: list[dict[str, Any]] = []
+            for name in ("protocol", "theory"):
+                path = directory / f"{name}.yaml"
+                document = yaml.safe_load(path.read_text()) if path.is_file() else None
+                if isinstance(document, Mapping):
+                    document, gone = drop_unread(name, document)
+                    if gone:
+                        # Written before the save, so the save has nothing to carry back.
+                        self._write_yaml(path, document)
+                        removed += gone
+            if not removed:
+                return {**current, "removed": []}
+            # `matching` is read from the form too, and a save rewrites the files from it.
+            form = dict(current.get("form", {}))
+            if isinstance(form.get("protocol"), Mapping):
+                form["protocol"] = drop_unread("protocol", form["protocol"])[0]
+            if isinstance(form.get("theory"), Mapping):
+                form["theory"] = drop_unread("theory", form["theory"])[0]
+            if "matching" in form:
+                form["matching"] = drop_unread("protocol", {"matching": form["matching"]})[0][
+                    "matching"
+                ]
+            saved = self._update_specification(specification_id, form, expected_version)
+            return {**saved, "removed": removed}
 
     def _update_specification(
         self, specification_id: str, payload: dict[str, Any], expected_version: int
@@ -2528,9 +2748,6 @@ class GenesisService:
             "approved_version": expected_version,
             "approved_by": approved_by,
         }
-        (self._specification_dir(specification_id) / "metadata.json").write_text(
-            json.dumps(self._metadata_for_storage(metadata), indent=2, sort_keys=True)
-        )
         directory = self._specification_dir(specification_id)
         metadata["snapshot_digest"] = self._snapshot_package(directory)
         self.persistence.record_package_version(
@@ -2540,6 +2757,10 @@ class GenesisService:
             None,
             "approved",
             metadata,
+        )
+        # Written only once the registry has accepted the content.
+        (directory / "metadata.json").write_text(
+            json.dumps(self._metadata_for_storage(metadata), indent=2, sort_keys=True)
         )
         return metadata
 
@@ -2560,56 +2781,66 @@ class GenesisService:
         source_path = self.resolve_path(source)
         output_path = self.resolve_path(output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_existed = output_path.exists()
         build = StudyCompiler(
             source_path,
             theory_templates=self._workflow_registry.theory_templates(),
+            stored=bool(specification_id),
         ).compile(output_path)
-        package_version = 0
         try:
-            versions = self.persistence.list_package_versions(build.study_id)
-            if versions:
-                package_version = int(versions[-1]["version"])
-        except ValueError:
             package_version = 0
-        package_content_hash = self._package_content_hash(source_path)
-        build_manifest_path = build.path / "build_manifest.json"
-        if package_version:
-            for recorded in self.persistence.list_package_versions(str(build.study_id)):
-                if int(recorded["version"]) == int(package_version):
-                    snapshot_digest = str(recorded.get("snapshot_digest", ""))
-                    if snapshot_digest and build_manifest_path.is_file():
-                        import stat as _stat
+            try:
+                versions = self.persistence.list_package_versions(build.study_id)
+                if versions:
+                    package_version = int(versions[-1]["version"])
+            except ValueError:
+                package_version = 0
+            package_content_hash = self._package_content_hash(source_path)
+            build_manifest_path = build.path / "build_manifest.json"
+            if package_version:
+                for recorded in self.persistence.list_package_versions(str(build.study_id)):
+                    if int(recorded["version"]) == int(package_version):
+                        snapshot_digest = str(recorded.get("snapshot_digest", ""))
+                        if snapshot_digest and build_manifest_path.is_file():
+                            import stat as _stat
 
-                        build_manifest_path.chmod(
-                            _stat.S_IRUSR | _stat.S_IWUSR | _stat.S_IRGRP | _stat.S_IROTH
-                        )
-                        manifest_payload = json.loads(build_manifest_path.read_text())
-                        manifest_payload["package_snapshot"] = snapshot_digest
-                        build_manifest_path.write_text(
-                            json.dumps(manifest_payload, indent=2, sort_keys=True)
-                        )
-                        # Recompute integrity for the touched manifest so
-                        # verify_build remains consistent.
-                        self._recompute_build_integrity(build.path)
-                    break
-        self.persistence.record_study_build(
-            {
-                "build_hash": build.build_hash,
-                "study_id": build.study_id,
-                "package_version": package_version,
-                "package_content_hash": package_content_hash,
-                "compiler_version": build.compiler_version
-                if hasattr(build, "compiler_version")
-                else "1.0",
-                "created_at": datetime.now(UTC).isoformat(),
-                "path": str(build.path),
-            }
-        )
+                            build_manifest_path.chmod(
+                                _stat.S_IRUSR | _stat.S_IWUSR | _stat.S_IRGRP | _stat.S_IROTH
+                            )
+                            manifest_payload = json.loads(build_manifest_path.read_text())
+                            manifest_payload["package_snapshot"] = snapshot_digest
+                            build_manifest_path.write_text(
+                                json.dumps(manifest_payload, indent=2, sort_keys=True)
+                            )
+                            # Recompute integrity for the touched manifest so
+                            # verify_build remains consistent.
+                            self._recompute_build_integrity(build.path)
+                        break
+            self.persistence.record_study_build(
+                {
+                    "build_hash": build.build_hash,
+                    "study_id": build.study_id,
+                    "package_version": package_version,
+                    "package_content_hash": package_content_hash,
+                    "compiler_version": build.compiler_version
+                    if hasattr(build, "compiler_version")
+                    else "1.0",
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "path": str(build.path),
+                }
+            )
+        except BaseException:
+            # A build nothing recorded would hold its path against a retry.
+            if not output_existed:
+                shutil.rmtree(build.path, ignore_errors=True)
+            raise
+        report = json.loads((build.path / "validation_report.json").read_text())
         return {
             "study_id": build.study_id,
             "build_hash": build.build_hash,
             "path": str(build.path),
             "manifest": build.manifest,
+            "warnings": report.get("warnings", []),
         }
 
     def readback_build(self, build_ref: str | Path, *, model_profile_id: str) -> dict[str, Any]:
@@ -2705,7 +2936,11 @@ class GenesisService:
 
         Covers package identity, build/protocol hashes, data provenance, named
         random streams, model/prompt versions, and the resolved runtime profile
-        parameters (review finding 2).
+        parameters (review finding 2). ``seed_scheme`` records which derivation
+        the run's draws use: a new root starts on the current scheme, a new
+        replay child records its lineage's scheme, and a manifest written
+        without the key is read by its ``generated_at`` (see
+        ``_resolve_seed_scheme``).
         """
         manifest: dict[str, Any] = {
             "run_id": run["id"],
@@ -2731,6 +2966,7 @@ class GenesisService:
         }
         protocol: dict[str, Any] = {}
         build_manifest: dict[str, Any] = {}
+        compiled_profiles: dict[str, dict[str, Any]] = {}
         code_identity: dict[str, dict[str, Any]] = {}
         build_ref = run.get("build") or run.get("build_path")
         if build_ref:
@@ -2777,6 +3013,9 @@ class GenesisService:
             models_path = build_path / "model_profiles.json"
             if models_path.is_file():
                 profiles = json.loads(models_path.read_text())
+                compiled_profiles = {
+                    str(p["id"]): p for p in profiles if isinstance(p, dict) and p.get("id")
+                }
                 manifest["model_versions"] = {
                     str(profile["id"]): str(profile.get("model", ""))
                     for profile in profiles
@@ -2800,8 +3039,11 @@ class GenesisService:
         resolved: dict[str, Any] = {}
         for profile_id in manifest.get("model_versions", {}):
             try:
-                configured = self.get_model_profile(str(profile_id))
-            except KeyError:
+                # The profile the executors call, honouring endpoint_ref.
+                configured = self._public_model_profile(
+                    self._runtime_profile(str(profile_id), compiled_profiles.get(profile_id, {}))
+                )
+            except (KeyError, ValueError):
                 continue
             endpoint_identity = self._profile_identity(configured)
             resolved[str(profile_id)] = {
@@ -2828,6 +3070,11 @@ class GenesisService:
         # child IDs, replay-of-replay, imports and creation times.
         randomness = self._randomness_inputs(run)
         manifest["randomness_inputs"] = randomness
+        # Record which derivation the run's draws use. Resolving first means a
+        # replay child records its lineage's scheme explicitly, and a root
+        # records the scheme it starts on; the record lives outside
+        # ``execution`` so no digest built from it moves.
+        manifest["seed_scheme"] = self._resolve_seed_scheme(run)
         # Retain the matching block so the seeds stay independently derivable
         # from the manifest alone (see verify_manifest_seeds).
         if matching:
@@ -3292,6 +3539,42 @@ class GenesisService:
         executor_overrides: Mapping[str, Any] | None,
         max_concurrency: int | dict[str, int] | None,
     ) -> dict[str, Any]:
+        """Execute a run this process has claimed, logging how it ended."""
+        started = [False]
+        try:
+            result = self._execute_claimed_run_body(
+                run_id,
+                executor_overrides=executor_overrides,
+                max_concurrency=max_concurrency,
+                started=started,
+            )
+        except Exception as exc:
+            # A lost lease leaves the run to the process that took it over.
+            if str(exc).startswith("RUN_LEASE_LOST"):
+                event = "run_stopped"
+            else:
+                event = "run_failed" if started[0] else "run_refused"
+            self._log_event(event, run_id=run_id, error=exc)
+            raise
+        if result["status"] == "paused":
+            paused = ((self.get_run(run_id).get("executions") or [{}])[-1]).get("paused_by") or {}
+            self._log_event(
+                "run_paused",
+                run_id=run_id,
+                **{k: paused.get(k) for k in ("kind", "status", "process_id", "phase", "error")},
+            )
+        else:
+            self._log_event("run_ended", run_id=run_id, status=result["status"])
+        return result
+
+    def _execute_claimed_run_body(
+        self,
+        run_id: str,
+        *,
+        executor_overrides: Mapping[str, Any] | None,
+        max_concurrency: int | dict[str, int] | None,
+        started: list[bool],
+    ) -> dict[str, Any]:
         """Execute a run this process has claimed (see ``execute_run``).
 
         A run still marked ``running`` here is not executing in this process --
@@ -3330,11 +3613,17 @@ class GenesisService:
         # Profile drift refuses the dispatch; checked here it leaves the run as it
         # was, where raised inside the dispatch it left the run failed.
         self._check_model_profiles_current(run, executor_overrides)
+        # The run's stored seed scheme decides every seed it draws, so an
+        # unknown value or an unreadable record is refused before the
+        # transition too: the run keeps the status and record it had (d8).
+        self._resolve_seed_scheme(run)
         manifest = None
         if run.get("manifest") is None and resumed_from != "running":
             manifest = self._build_run_manifest(run)
         if resumed_from in {"created", "paused"}:
             run = self.persistence.transition_run(run_id, "running", run["version"])
+        started[0] = True
+        self._log_event("run_started", run_id=run_id, resumed_from=resumed_from)
         try:
             if run.get("manifest") is None:
                 run = self.persistence.attach_run_manifest(
@@ -3542,6 +3831,15 @@ class GenesisService:
         max_concurrency: int | Mapping[str, int] | None = None,
         resumed_from: str | None = None,
     ) -> dict[str, Any]:
+        """Dispatch a claimed run's processes under its recorded seed scheme.
+
+        The scheme comes from ``_resolve_seed_scheme``: ``seed_scheme`` from the
+        run's frozen manifest, or, when a manifest written before the scheme
+        was recorded has no such key, the side of ``SEED_SCHEME_CUTOFF`` its
+        ``generated_at`` falls on. It is passed to the one ``controller.run``
+        call every way of executing a run meets, so a resumed or replayed old
+        run draws its old seeds and a run started now draws current ones.
+        """
         cancel_event = threading.Event()
 
         def _status_provider() -> str:
@@ -3732,6 +4030,7 @@ class GenesisService:
                 condition_id=randomness["condition_id"],
                 replication=randomness["replication"],
                 seed_identity=randomness["run_id"],
+                seed_scheme=self._resolve_seed_scheme(run),
                 phase_start=int(protocol.get("time_model", {}).get("start") or 0)
                 if build_ref
                 else 0,
@@ -3861,6 +4160,111 @@ class GenesisService:
         if rows:
             self.persistence.record_process_instances(run_id, rows)
 
+    @staticmethod
+    def _model_call_bound(build_path: Path, *, data_source: str | None = None) -> dict[str, Any]:
+        """An upper bound on model calls per run, per model profile.
+
+        Each generative or semantic-evaluator process counts its actor
+        invocations x the rounds it can fire in x ``retry_policy.max_attempts``
+        x the calls an attempt may send: one, or ``1 + max_repairs`` (the model
+        profile's, default 1) when its output has a schema to repair against.
+        ``data_source`` is the world a run is given in place of the package's
+        own population; its actors are counted from that.
+        A process whose actors depend on what the run produces (a ``per``
+        selector, or a selector empty at the starting state) cannot be counted
+        beforehand: its profile is ``None`` and the process is listed under
+        ``unbounded``. Provider-level HTTP retries are not counted, and neither
+        are extra occurrences a ``schedule`` effect may request at run time.
+        """
+        processes = json.loads((build_path / "processes.json").read_text())
+        protocol = json.loads((build_path / "protocol.json").read_text())
+
+        def read(name: str, default: Any) -> Any:
+            path = build_path / name
+            return json.loads(path.read_text()) if path.is_file() else default
+
+        # The runtime takes the run's rounds from start/end whatever the
+        # time_model type, so this does too.
+        time_model = protocol.get("time_model") or {}
+        start, end = time_model.get("start") or 0, time_model.get("end")
+        # The starting state of the package's own population; a run may pick another world.
+        state = {
+            str(item["id"]): item["initial"]
+            for item in read("state_model.json", [])
+            if isinstance(item, dict) and item.get("id") and item.get("initial") is not None
+        }
+        init = read("initialization.json", {})
+        if isinstance(init, dict) and (init.get("mode") == "empirical" or data_source):
+            ref = str(data_source or init.get("data_source", ""))
+            asset = (build_path / ref).resolve()
+            if asset.is_relative_to(build_path.resolve()) and asset.is_file():
+                state[str(init.get("state_field", "population"))] = _load_empirical_data(asset, ref)
+        written = {
+            str(effect.get("field") if isinstance(effect, Mapping) else effect)
+            for process in processes
+            for effect in process.get("state_effects") or []
+        }
+        repairs = {
+            str(item["id"]): int(item.get("max_repairs", 1))
+            for item in read("model_profiles.json", [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        per_run: dict[str, int | None] = {}
+        unbounded: list[dict[str, str]] = []
+        for process in processes:
+            executor = process.get("executor")
+            executor = executor if isinstance(executor, Mapping) else {}
+            profile = executor.get("model_profile")
+            if executor.get("mode") not in {"generative", "semantic-evaluator"} or not profile:
+                continue
+            profile = str(profile)
+            reason = None
+            actors = process.get("actors")
+            if not isinstance(end, int):
+                reason = "the protocol declares no integer time_model.end"
+            elif isinstance(actors, Mapping) and actors.get("per") is not None:
+                reason = "its actors fan out per records the run itself produces (actors.per)"
+            elif (
+                isinstance(actors, Mapping)
+                and actors.get("source")
+                and str(actors["source"]).split(".")[0] in written
+            ):
+                # Counted at the start, the set could grow as the run writes it.
+                reason = f"its actors are drawn from state the run writes ({actors['source']})"
+            else:
+                try:
+                    invocations = len(expand_actor_instances(process, state))
+                except ValueError as exc:
+                    invocations, reason = 0, f"its actors cannot be expanded: {exc}"
+                if reason is None and invocations == 0:
+                    reason = "its actor selector matches nothing in the starting state"
+            if reason is not None:
+                per_run[profile] = None
+                unbounded.append(
+                    {"process": str(process.get("id")), "model_profile": profile, "reason": reason}
+                )
+                continue
+            trigger = process.get("trigger")
+            trigger = trigger if isinstance(trigger, Mapping) else {}
+            first = max(int(process.get("phase", trigger.get("phase", 0))), start)
+            # As the Scheduler decides it: without `repeat`, a process runs once per run.
+            repeats = bool(process.get("repeat", trigger.get("repeat", False)))
+            assert isinstance(end, int)  # unbounded above otherwise
+            rounds = max(end - first + 1, 0) if repeats else int(first <= end)
+            attempts = (process.get("retry_policy") or {}).get("max_attempts", 1)
+            outputs = process.get("outputs")
+            schema_bound = executor.get("mode") == "semantic-evaluator" or (
+                isinstance(outputs, list)
+                and bool(outputs)
+                and isinstance(outputs[0], Mapping)
+                and isinstance(outputs[0].get("schema_ref"), str)
+            )
+            sends = 1 + repairs.get(profile, 1) if schema_bound else 1
+            if profile in per_run and per_run[profile] is None:
+                continue
+            per_run[profile] = per_run.get(profile, 0) + invocations * rounds * attempts * sends
+        return {"per_run": per_run, "unbounded": unbounded}
+
     def execute_protocol(
         self,
         run_id: str,
@@ -3966,11 +4370,42 @@ class GenesisService:
             "runs": len(worlds) * len(conditions) * draws,
             "max_events": int(max_events) if max_events is not None else None,
         }
+        missing = self._missing_credentials(template, executor_overrides)
         if plan_only:
+            # Each world is counted from its own population; the cells of a world
+            # all run it, so the total multiplies that world's bound.
+            bounds = [
+                self._model_call_bound(
+                    build_path,
+                    data_source=None if world["id"] == _DEFAULT_WORLD else world["data_source"],
+                )
+                for world in worlds
+            ]
+            cells = len(conditions) * draws
+            per_run: dict[str, int | None] = {}
+            total: dict[str, int | None] = {}
+            unbounded: list[dict[str, str]] = []
+            for bound in bounds:
+                unbounded.extend(item for item in bound["unbounded"] if item not in unbounded)
+                for profile, calls in bound["per_run"].items():
+                    if calls is None or per_run.get(profile, 0) is None:
+                        per_run[profile] = total[profile] = None
+                        continue
+                    per_run[profile] = max(per_run.get(profile) or 0, calls)
+                    total[profile] = (total.get(profile) or 0) + calls * cells
             # The multiplication is reported before it is paid for, rather than
             # inferred afterwards from the bill -- and planning writes nothing,
             # so asking what a choice would cost does not commit to it.
-            return {**plan, "status": "planned", "runs_planned": plan["runs"]}
+            return {
+                **plan,
+                "status": "planned",
+                "runs_planned": plan["runs"],
+                "credentials_missing": [profile for profile, _ in missing],
+                "model_calls": {"per_run": per_run, "total": total, "unbounded": unbounded},
+            }
+        # Before any cell exists: each cell's own preflight would find it only
+        # after the protocol had created every run.
+        self._refuse_missing_credentials(missing)
         try:
             self.persistence.create_experiment(
                 {
@@ -4109,6 +4544,15 @@ class GenesisService:
         }
         failures = {key: value for key, value in failures.items() if key not in paused}
         failed_ids = list(failures)
+        # A cell its event cap stopped is still completed, so it is reported
+        # apart from failures and pauses, as the cap left it out of the results.
+        capped: dict[str, list[str]] = {}
+        for trial_id in run_ids:
+            if trial_id in failures or trial_id in paused:
+                continue
+            stops = self._execution_stop_reasons(self.get_run(trial_id))
+            if stops:
+                capped[trial_id] = stops
         aggregates = self._cross_run_aggregates(run_ids)
         summary = {
             "experiment_id": run_id,
@@ -4116,6 +4560,7 @@ class GenesisService:
             "failed_runs": failed_ids,
             "failures": failures,
             "paused_runs": paused,
+            "capped_runs": capped,
             "aggregates": aggregates,
         }
         self.append_run_collection(run_id, "outcomes", summary)
@@ -4143,6 +4588,21 @@ class GenesisService:
             )
         return groupings
 
+    @staticmethod
+    def _execution_stop_reasons(trial: Mapping[str, Any]) -> list[str]:
+        """The ``stopped_by`` values a run's executions record, in order.
+
+        A run its event cap stopped is still ``completed``, so its status cannot
+        tell a full cell from a truncated one; the stops it recorded can.
+        Reading every execution, not only the latest, keeps this agreeing with
+        ``export_experiment``'s ``complete``.
+        """
+        return [
+            str(item["stopped_by"])
+            for item in (trial.get("executions") or [])
+            if item.get("stopped_by")
+        ]
+
     def _cross_run_aggregates(self, run_ids: list[str]) -> list[dict[str, Any]]:
         """Summarize one measure across realizations OF THE SAME GROUP.
 
@@ -4153,27 +4613,51 @@ class GenesisService:
         are therefore grouped by their declared keys, and each group reports
         dispersion alongside the mean so within-configuration variation is
         visible rather than averaged away.
+
+        The group always includes the run's condition, experiment and condition
+        factors, so conditions are never pooled even when the outcome declares
+        no grouping. ``*_missing`` fields are counts, not measures: each measure
+        carries the sum of its paired count as ``missing``.
         """
         # Reserved row keys are identity/annotation, not measures or groupings.
         reserved = {"outcome_id", "run_id"}
         collected: dict[tuple[Any, ...], dict[str, Any]] = {}
         for trial_id in run_ids:
             declared_groupings = self._outcome_groupings(trial_id)
+            trial = self.get_run(trial_id)
+            # A cell that failed or paused stopped part-way; its numbers are not a result.
+            if trial.get("status") != "completed":
+                continue
+            # A cell its event cap stopped is completed, but a truncated one too.
+            if self._execution_stop_reasons(trial):
+                continue
+            cell = {
+                "condition_id": trial.get("condition_id"),
+                "experiment_id": trial.get("experiment_id"),
+                "factors": (trial.get("condition") or {}).get("factors") or {},
+            }
             for row in self.evaluate_outcomes(trial_id):
                 outcome_id = str(row.get("outcome_id", ""))
                 group_names = declared_groupings.get(outcome_id, ())
-                grouping = {name: row.get(name) for name in group_names if name in row}
+                grouping = {
+                    **{name: row.get(name) for name in group_names if name in row},
+                    **cell,
+                }
                 measures = {
                     key: value
                     for key, value in row.items()
                     if key not in reserved
+                    and not key.endswith("_missing")
                     and key not in grouping
                     and not key.startswith("group_")
                     and isinstance(value, (int, float))
                     and not isinstance(value, bool)
                 }
                 group_key = tuple(
-                    sorted((str(k), json.dumps(v, default=str)) for k, v in grouping.items())
+                    sorted(
+                        (str(k), json.dumps(v, default=str, sort_keys=True))
+                        for k, v in grouping.items()
+                    )
                 )
                 for field, value in measures.items():
                     entry = collected.setdefault(
@@ -4183,9 +4667,13 @@ class GenesisService:
                             "field": field,
                             "group": dict(grouping),
                             "values": [],
+                            "missing": 0,
                         },
                     )
                     entry["values"].append(float(value))
+                    # The count of absent values paired with this measure
+                    # (phase_count -> phase_missing).
+                    entry["missing"] += int(row.get(f"{field.rpartition('_')[0]}_missing", 0))
         aggregates: list[dict[str, Any]] = []
         for _key, entry in sorted(collected.items(), key=lambda item: str(item[0])):
             values = entry.pop("values")
@@ -4398,19 +4886,6 @@ class GenesisService:
         self, run_id: str, field: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         return self.persistence.append_run_collection(run_id, field, payload)
-
-    def checkpoint_run(self, run_id: str) -> str:
-        run = self.get_run(run_id)
-        latest = self.persistence.latest_json_state(run_id)
-        state = latest[1] if latest else {}
-        return self.persistence.create_checkpoint(
-            run_id,
-            {
-                "run": run,
-                "state": state,
-                "event_count": len(self.trace_run(run_id)),
-            },
-        )
 
     def _branch_factors(
         self,
@@ -4785,6 +5260,60 @@ class GenesisService:
             f"'{randomness.get('run_id')}'; the manifest cannot reconstruct "
             "the run it names"
         )
+
+    def _resolve_seed_scheme(self, run: Mapping[str, Any]) -> str:
+        """The seed scheme a run's draws use, from its manifest or its lineage.
+
+        A run's own frozen manifest wins: its ``seed_scheme`` when one was
+        recorded, or, for a manifest written before schemes were recorded, the
+        side of ``SEED_SCHEME_CUTOFF`` its ``generated_at`` falls on (plan d8).
+        A run that has no manifest yet has drawn nothing: a replay child takes
+        the scheme resolved for its ``replay_of`` parent, walking further while
+        a parent has no manifest, and a root starts on the current scheme.
+
+        A recorded value that is not one of the named schemes, and a manifest
+        that records neither a scheme nor a readable ``generated_at``, are
+        refused rather than guessed: choosing for them would change seeds the
+        run may already have drawn.
+        """
+        current = run
+        seen: set[str] = set()
+        while True:
+            manifest = current.get("manifest")
+            if isinstance(manifest, Mapping):
+                if "seed_scheme" in manifest:
+                    scheme = manifest["seed_scheme"]
+                    if not isinstance(scheme, str) or scheme not in SEED_SCHEMES:
+                        raise ValueError(
+                            f"RUN_SEED_SCHEME: run '{current.get('id')}' records unknown seed "
+                            f"scheme {scheme!r}; expected one of {sorted(SEED_SCHEMES)}"
+                        )
+                    return scheme
+                generated_at = manifest.get("generated_at")
+                if generated_at is None:
+                    raise ValueError(
+                        f"RUN_SEED_SCHEME: run '{current.get('id')}' has no seed_scheme and "
+                        "no generated_at to read one from"
+                    )
+                try:
+                    parsed = datetime.fromisoformat(str(generated_at))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"RUN_SEED_SCHEME: run '{current.get('id')}' has no seed_scheme and "
+                        f"its generated_at {generated_at!r} is not a readable time"
+                    ) from exc
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                if parsed.astimezone(UTC) < SEED_SCHEME_CUTOFF:
+                    return SEED_SCHEME_PER_ACTOR
+                return SEED_SCHEME_PER_ROUND_ATTEMPT
+            parent = current.get("replay_of")
+            if not parent:
+                return SEED_SCHEME_PER_ROUND_ATTEMPT
+            if str(parent) in seen:
+                raise ValueError("REPLAY_LINEAGE_INVALID: cyclic seed-scheme lineage")
+            seen.add(str(parent))
+            current = self.get_run(str(parent))
 
     def _randomness_inputs(self, run: Mapping[str, Any]) -> dict[str, Any]:
         """Resolve and freeze seed inputs independently of mutable local lineage.
@@ -5361,6 +5890,18 @@ class GenesisService:
             ).encode()
         ).hexdigest()[:12]
         replay_run_id = f"{run_id}-replay-{child_key}"
+        # A failed child stays listed as evidence and cannot be executed again, so
+        # a repeat of the same request runs under the next free id.
+        retry = 1
+        while True:
+            try:
+                failed = self.get_run(replay_run_id).get("status") == "failed"
+            except NotFoundError:
+                break
+            if not failed:
+                break
+            retry += 1
+            replay_run_id = f"{run_id}-replay-{child_key}-retry{retry}"
         try:
             self.create_run(
                 {
@@ -5402,6 +5943,12 @@ class GenesisService:
             if "ALREADY_EXISTS" in str(exc):
                 # Duplicate confirmed request: return the existing child run.
                 existing = self.get_run(replay_run_id)
+                # A child refused before it started never ran; the retry runs it.
+                if (
+                    existing.get("status") == "created"
+                    and not self.persistence.event_marker(replay_run_id)[0]
+                ):
+                    self.execute_run(replay_run_id, executor_overrides=executor_overrides)
                 return {
                     "run_id": replay_run_id,
                     "source_run_id": run_id,
@@ -5526,7 +6073,7 @@ class GenesisService:
         # variable, so that plan stays on the in-process engine.
         if plan.missingness != "exclude":
             return None
-        if plan.filters:
+        if plan.filters or plan.count_rows:
             return None
         self.last_outcome_engine = "python"
         declared_keys = (
@@ -5803,7 +6350,8 @@ class GenesisService:
                 )
             )
             field = aggregation.get("field") or aggregation.get("select")
-            if not field and op_type == "count":
+            count_rows = not field and op_type == "count"
+            if count_rows:
                 field = "value"
             if not field:
                 continue
@@ -5836,6 +6384,7 @@ class GenesisService:
                 operation=operation,
                 missingness=missingness,
                 window=window,
+                count_rows=count_rows,
             )
             prepared.append((definition, plan))
 
@@ -6017,6 +6566,7 @@ class GenesisService:
                 "fields": (declared.get(name) or {}).get("fields", []),
                 "where": (declared.get(name) or {}).get("where", []),
                 "columns": described,
+                "origin": _dataset_origin(source, build_path),
             }
         return tables, dictionary
 
@@ -6285,7 +6835,7 @@ class GenesisService:
         directory = self._specification_dir(session.specification_id)
         if not (directory / "metadata.json").is_file():
             return {}
-        loaded = StudyCompiler(directory)._load()
+        loaded = StudyCompiler(directory, stored=True)._load()
         workflow = self._workflow_registry.get(session.workflow_id)
         projections: dict[str, str] = {}
         for stage in workflow.stages:
@@ -6514,6 +7064,9 @@ class GenesisService:
                 self.draft_elicitation(session_id)
                 return self.preview_elicitation_stage(session_id)
             except Exception:
+                # The answer is rolled back; what the failed draft recorded is not.
+                attempts = self._elicitation_store.get(session_id).last_assistant_attempts
+                before.last_assistant_attempts = attempts
                 self._elicitation_store.update(
                     session_id, lambda stored: stored.__dict__.update(before.__dict__)
                 )
@@ -6667,6 +7220,15 @@ class GenesisService:
                 "STAGE_INCOMPLETE: simulation-critical decisions remain unresolved: "
                 + ", ".join(remaining)
             )
+        # A specification changed outside the session is the base of a new draft; an
+        # older draft is still refused as stale when approved.
+        try:
+            current_version = int(self.get_specification(session.specification_id)["version"])
+        except KeyError:
+            current_version = session.base_specification_version
+        if current_version != session.base_specification_version:
+            self._elicitation_store.put_base_version(session_id, current_version)
+            session = self._elicitation_engine.require_session(session_id)
         provider = self._elicitation_provider(session.model_profile_id)
         request = self._assemble_draft_request(session, workflow, stage)
         profile = self.get_model_profile(session.model_profile_id)
@@ -6718,6 +7280,7 @@ class GenesisService:
             )
             projection = self._canonical_specification(current_form)
             projection["schemas"] = current_form.get("schemas", {})
+            projection["prompts"] = current_form.get("prompts", {})
             candidate = apply_operations(projection, patch.operations)
             self._validate_schema_files(candidate.get("schemas", {}))
             _validate_canonical_sections(candidate, CANONICAL)
@@ -6981,6 +7544,11 @@ class GenesisService:
         the researcher has seen and decided to approve anyway. They are recorded
         with the approval: a finding waved through, and why, is part of the
         study's record rather than something the system forgets.
+
+        The package edit, the approval record and the final specification
+        approval are one transaction: if any refuses, the package, its registry
+        rows and its metadata are as they were, and the same approval can be
+        retried. Session bookkeeping is written only after those succeed.
         """
         session = self._elicitation_engine.require_session(session_id)
         if not approved_by or approved_by == "assistant" or approved_by == session.model_profile_id:
@@ -7032,6 +7600,14 @@ class GenesisService:
             # Re-approval of already-published YAML: no patch required.
             if current is None:
                 raise ValueError("STAGE_INCOMPLETE: no accepted package to re-approve")
+            if not any(
+                approval.get("stage") == stage.id
+                for approval in current.get("elicitation_approvals", [])
+            ):
+                raise ValueError(
+                    f"STAGE_INCOMPLETE: stage '{stage.id}' was never approved; request a "
+                    "draft and preview before approving"
+                )
             live_validation = self._inspect_current_package(session)
             live_checks = completion_checks(
                 checklist_state={
@@ -7071,7 +7647,7 @@ class GenesisService:
                     "SPECIFICATION_INVALID: the package does not compile: "
                     + attribute_specification_error(compile_errors[0], workflow, stage)
                 )
-            updated = self.update_specification(session.specification_id, form, current["version"])
+            to_write = form
         else:
             if session.pending_patch is None or session.pending_preview is None:
                 raise ValueError("STAGE_INCOMPLETE: request a draft and preview before approving")
@@ -7161,17 +7737,49 @@ class GenesisService:
                 )
             candidate_form = dict(preview.get("candidate_form", {}))
             candidate_form["id"] = session.specification_id
+            to_write = candidate_form
+            touched = self._touched_sections(patch)
+        final_stage = workflow.next_stage(session.current_stage) is None
+        # Only the package writes hold the transaction (and the workspace DB
+        # lock); the validation, preview and intent checks above may call a model.
+        with self._package_transaction(session.specification_id):
             if current is None:
-                updated = self.create_specification(candidate_form)
+                updated = self.create_specification(to_write)
             else:
                 updated = self.update_specification(
-                    session.specification_id, candidate_form, current["version"]
+                    session.specification_id, to_write, current["version"]
                 )
-            touched = self._touched_sections(patch)
-        new_version = int(updated["version"])
-        # 2. Advance the session base to the accepted immutable version.
+            new_version = int(updated["version"])
+            self._record_stage_approval(session, new_version, approved_by)
+            if final_stage:
+                # Before any session bookkeeping: a refusal rolls the package
+                # back and leaves the stage approvable again.
+                self.approve_specification(session.specification_id, new_version, approved_by)
+        # 3. Advance the session base to the accepted immutable version.
         self._elicitation_store.put_base_version(session_id, new_version)
-        # 3. Record approval metadata (IEL-025: identity and timestamp).
+        # 4. Invalidate dependent downstream stages from data-defined rules.
+        invalidations: list[dict[str, Any]] = []
+        if progress.status != "needs_review":
+            invalidations = self._invalidate_downstream_stages(session, workflow, touched)
+        summary = None
+        for turn in reversed(session.turns):
+            if turn.evaluation and turn.evaluation.get("summary"):
+                summary = turn.evaluation["summary"]
+                break
+        self._elicitation_engine.mark_approved(session, revision=new_version, summary=summary)
+        if final_stage:
+            self._elicitation_store.rename_to_completed(session_id)
+            self._elicitation_store.put_pending_patch(session_id, None)
+            return self.get_elicitation(session_id)
+        existing = list(session.invalidations)
+        self._elicitation_store.put_invalidations(session_id, existing + invalidations)
+        self._advance_stage(session, workflow.next_stage(session.current_stage))
+        self._elicitation_store.put_pending_patch(session_id, None)
+        self._elicitation_store.put_pending_preview(session_id, None)
+        return self.get_elicitation(session_id)
+
+    def _record_stage_approval(self, session: Any, new_version: int, approved_by: str) -> None:
+        """Record approval metadata (IEL-025: identity and timestamp), atomically."""
         directory = self._specification_dir(session.specification_id)
         metadata = self.get_specification(session.specification_id)
         approvals = list(metadata.get("elicitation_approvals", []))
@@ -7184,31 +7792,11 @@ class GenesisService:
             }
         )
         metadata["elicitation_approvals"] = approvals
-        (directory / "metadata.json").write_text(
+        staged = directory / "metadata.json.tmp"
+        staged.write_text(
             json.dumps(self._metadata_for_storage(metadata), indent=2, sort_keys=True)
         )
-        # 3. Invalidate dependent downstream stages from data-defined rules.
-        invalidations: list[dict[str, Any]] = []
-        if progress.status != "needs_review":
-            invalidations = self._invalidate_downstream_stages(session, workflow, touched)
-        summary = None
-        for turn in reversed(session.turns):
-            if turn.evaluation and turn.evaluation.get("summary"):
-                summary = turn.evaluation["summary"]
-                break
-        self._elicitation_engine.mark_approved(session, revision=new_version, summary=summary)
-        if workflow.next_stage(session.current_stage) is None:
-            # Final approval: complete the session and mark the package approved.
-            self.approve_specification(session.specification_id, new_version, approved_by)
-            self._elicitation_store.rename_to_completed(session_id)
-            self._elicitation_store.put_pending_patch(session_id, None)
-            return self.get_elicitation(session_id)
-        existing = list(session.invalidations)
-        self._elicitation_store.put_invalidations(session_id, existing + invalidations)
-        self._advance_stage(session, workflow.next_stage(session.current_stage))
-        self._elicitation_store.put_pending_patch(session_id, None)
-        self._elicitation_store.put_pending_preview(session_id, None)
-        return self.get_elicitation(session_id)
+        os.replace(staged, directory / "metadata.json")
 
     def _advance_stage(self, session: Any, next_stage: Any) -> None:
         def _mutate(stored: Any) -> None:
@@ -7241,6 +7829,20 @@ class GenesisService:
                     return str(stage.id)
         return None
 
+    @staticmethod
+    def _touches_rule(touched: list[str], rule_key: str) -> bool:
+        """Whether a touched section is, contains or lies under a rule key.
+
+        One segment (a whole-section replace such as ``domain``) contains every
+        rule key beneath it, so it must match them too.
+        """
+        return any(
+            section == rule_key
+            or section.startswith(rule_key + ".")
+            or rule_key.startswith(section + ".")
+            for section in touched
+        )
+
     def _invalidate_downstream_stages(
         self, session: Any, workflow: Any, touched: list[str]
     ) -> list[dict[str, Any]]:
@@ -7248,10 +7850,7 @@ class GenesisService:
         stage_ids = [stage.id for stage in workflow.stages]
         current_index = stage_ids.index(session.current_stage)
         for rule_key, targets in workflow.invalidation.items():
-            if not any(
-                touched_section == rule_key or touched_section.startswith(rule_key + ".")
-                for touched_section in touched
-            ):
+            if not self._touches_rule(touched, rule_key):
                 continue
             for target in targets:
                 downstream = self._stage_for_section(workflow, target)
@@ -7294,13 +7893,7 @@ class GenesisService:
         through the default workflow's `domain.states: [openness.inputs, ...]`
         rule.
         """
-        touched: list[str] = []
-        for operation in patch.operations:
-            parts = [part for part in str(operation.path).split("/") if part]
-            if len(parts) >= 2:
-                touched.append(f"{parts[0]}.{parts[1]}")
-            elif parts:
-                touched.append(parts[0])
+        touched = self._touched_sections(patch)
         result: list[dict[str, Any]] = []
         stage_ids = [stage.id for stage in workflow.stages]
         current_index = (
@@ -7309,9 +7902,7 @@ class GenesisService:
             else None
         )
         for rule_key, targets in workflow.invalidation.items():
-            if not any(
-                section == rule_key or section.startswith(rule_key + ".") for section in touched
-            ):
+            if not self._touches_rule(touched, rule_key):
                 continue
             for target in targets:
                 mapped = self._stage_for_section(workflow, target)
@@ -7340,7 +7931,9 @@ class GenesisService:
         with tempfile.TemporaryDirectory() as staging:
             try:
                 StudyCompiler(
-                    directory, theory_templates=self._workflow_registry.theory_templates()
+                    directory,
+                    theory_templates=self._workflow_registry.theory_templates(),
+                    stored=True,
                 ).compile(Path(staging) / "build")
             except ValidationIssue as exc:
                 return [
@@ -7512,6 +8105,15 @@ class GenesisService:
         session = self._elicitation_engine.require_session(session_id)
         if session.pending_patch is None:
             raise ValueError("ELICITATION_STATE_CONFLICT: no pending patch; request a draft first")
+        expected = {
+            name: getattr(session, name)
+            for name in (
+                "pending_preview",
+                "pending_patch",
+                "current_stage",
+                "base_specification_version",
+            )
+        }
         workflow, stage = self._elicitation_engine.stage_for(session)
         try:
             patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
@@ -7539,7 +8141,9 @@ class GenesisService:
         preview["intent_check"] = self._intent_check(
             session, stage, preview, dict((session.pending_preview or {}).get("intent_check") or {})
         )
-        self._elicitation_store.put_pending_preview(session_id, preview)
+        # Compare-and-set: the work above may call a model, and an approval or
+        # acknowledgement can have written the session meanwhile (E8).
+        self._elicitation_store.put_pending_preview_if(session_id, preview, expected)
         return self.get_elicitation(session_id)
 
     def _acknowledge_intent_findings(self, session_id: str, finding_ids: list[str]) -> None:
@@ -7958,6 +8562,57 @@ class GenesisService:
             raise
         return sorted(path for path in destination.rglob("*") if path.is_file())
 
+    def _methods_report(self, run: Mapping[str, Any]) -> dict[str, Any]:
+        """How a run's results were produced, from what the run already recorded.
+
+        Holds no endpoint, key or raw response, so retention purges need no redaction.
+        """
+        manifest = run.get("manifest") or {}
+        resolved = manifest.get("resolved_profiles") or {}
+        counts: dict[str, dict[str, int]] = {}
+        for event in self.trace_run(str(run["id"]), evidence=False):
+            kind = {
+                "process_completed": "completed",
+                "process_failed": "failed",
+                "process_skipped": "skipped",
+            }.get(str(event.get("kind")))
+            if kind is None:
+                continue
+            row = counts.setdefault(
+                str(event.get("process_id")),
+                dict.fromkeys(("completed", "failed", "skipped", "fallback", "repaired"), 0),
+            )
+            row[kind] += 1
+            metadata = event.get("metadata") or {}
+            if kind == "completed" and metadata.get("fallback"):
+                row["fallback"] += 1
+            if (metadata.get("repair_count") or 0) > 0:
+                row["repaired"] += 1
+        executions = run.get("executions") or []
+        return {
+            "run_id": run["id"],
+            "engine": "genesis-local",
+            "study_id": manifest.get("study_id") or run.get("study_id"),
+            "build_hash": manifest.get("build_hash"),
+            "genesis_version": manifest.get("genesis_version"),
+            "condition": {
+                "id": run.get("condition_id"),
+                "factors": (run.get("condition") or {}).get("factors", {}),
+            },
+            "replication": run.get("replication"),
+            "seeds": manifest.get("seeds"),
+            "models": {
+                str(profile): {
+                    "model": model,
+                    "parameters": (resolved.get(profile) or {}).get("parameters", {}),
+                }
+                for profile, model in (manifest.get("model_versions") or {}).items()
+            },
+            "processes": counts,
+            "stopped_by": [item["stopped_by"] for item in executions if item.get("stopped_by")],
+            "pauses": [item["paused_by"] for item in executions if item.get("paused_by")],
+        }
+
     def _write_bundle(self, run_id: str, destination: Path, *, mode: str) -> list[Path]:
         """Write all bundle members for one run into a prepared directory."""
         run = self.get_run(run_id)
@@ -7979,8 +8634,19 @@ class GenesisService:
         result_paths = AnalysisExporter().export_bundle(
             outcomes,
             destination,
-            methods={"run_id": run_id, "engine": "genesis-local"},
-            replay_lineage={"source_run_id": run_id},
+            methods=self._methods_report(run),
+            replay_lineage=(
+                {
+                    "source_run_id": run["replay_of"],
+                    "root_source_run_id": self._root_source_run_id(run),
+                    "mode": run.get("replay_mode"),
+                    "boundary": run.get("replay_boundary"),
+                    "justification": run.get("replay_justification"),
+                    "overrides": run.get("replay_overrides"),
+                }
+                if run.get("replay_of")
+                else {}
+            ),
         )
         output_paths = list(result_paths)
         imported_tables = run.get("imported_datasets")
@@ -8000,7 +8666,12 @@ class GenesisService:
                 )
             )
         extras: dict[str, str] = {
-            "run_manifest.json": json.dumps(run.get("manifest") or {}, indent=2, sort_keys=True)
+            # The status rides in the manifest file so an import can restore it.
+            "run_manifest.json": json.dumps(
+                {**(run.get("manifest") or {}), "status": run.get("status", "completed")},
+                indent=2,
+                sort_keys=True,
+            )
         }
         # How the run actually went, as distinct from how it was configured.
         # The manifest is frozen before execution, so a run stopped early by its
@@ -8523,16 +9194,12 @@ class GenesisService:
     ) -> dict[str, Any]:
         # All registry rows commit together; a rejected bundle leaves no run.
         with self.persistence._lock:
-            connection = self.persistence.connection
-            connection.execute("SAVEPOINT import_run")
             try:
-                result = self._import_run(source, run_id, size_limit_bytes=size_limit_bytes)
-                connection.execute("RELEASE SAVEPOINT import_run")
+                with self.persistence._write_unit("import_run"):
+                    result = self._import_run(source, run_id, size_limit_bytes=size_limit_bytes)
                 self._import_build_dir = None
                 return result
             except Exception:
-                connection.execute("ROLLBACK TO SAVEPOINT import_run")
-                connection.execute("RELEASE SAVEPOINT import_run")
                 build_dir = getattr(self, "_import_build_dir", None)
                 self._import_build_dir = None
                 if isinstance(build_dir, Path) and build_dir.is_dir():
@@ -8570,6 +9237,7 @@ class GenesisService:
         )
         integrity_path = source_path / "integrity.json"
         if integrity_path.is_file() and bundle_manifest is None:
+            refuse_bundle_links(source_path, "IMPORT_INTEGRITY")
             try:
                 manifest = json.loads(integrity_path.read_text())
             except json.JSONDecodeError as exc:
@@ -8628,6 +9296,12 @@ class GenesisService:
             raise ValueError("IMPORT_RUN: run_manifest.json is not valid JSON") from exc
         if not isinstance(run_manifest, dict):
             raise ValueError("IMPORT_RUN: run_manifest.json must be an object")
+        # The bundle is outside input: any other status would make a snapshot look resumable.
+        if run_manifest.get("status", "completed") not in {"completed", "failed", "cancelled"}:
+            raise ValueError(
+                f"IMPORT_RUN: run_manifest status {run_manifest.get('status')!r} is not one "
+                "of completed, failed, cancelled; an imported run is a finished snapshot"
+            )
         # Digests prove the bundle was not corrupted in transit; they cannot
         # show that the manifest is internally consistent. A manifest whose
         # seeds do not derive from the identity it states cannot reconstruct
@@ -8652,7 +9326,8 @@ class GenesisService:
             source_run_id = str(bundle_manifest.get("source_run_id", ""))
             if source_run_id:
                 origin["source_run_id"] = source_run_id
-        imported_manifest = dict(run_manifest)
+        imported_status = str(run_manifest.get("status", "completed"))
+        imported_manifest = {k: v for k, v in run_manifest.items() if k != "status"}
         imported_manifest.setdefault("origin", {}).update(origin)
         imported_manifest["imported_outcomes"] = "snapshot"
         if isinstance(bundle_manifest, Mapping):
@@ -8681,7 +9356,7 @@ class GenesisService:
             # the round trip whose members the bundle manifest digests.
             **self._import_dataset_tables(source_path),
             "study_id": run_manifest.get("study_id", ""),
-            "status": str(run_manifest.get("status", "completed")),
+            "status": imported_status,
             **(
                 {"retention_policy": run_payload_retention}
                 if run_payload_retention is not None
@@ -8702,7 +9377,7 @@ class GenesisService:
             self.persistence.connection.execute(
                 "INSERT INTO runs(run_id, status, version, experiment_id, payload_json) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (target_id, "completed", 1, run_manifest.get("experiment_id"), encoded),
+                (target_id, imported_status, 1, run_manifest.get("experiment_id"), encoded),
             )
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"ALREADY_EXISTS: run '{target_id}' already imported") from exc
@@ -8784,7 +9459,7 @@ class GenesisService:
         source_path = self.resolve_path(source)
         if not source_path.is_dir():
             raise ValueError("IMPORT_SOURCE: source must be a package directory")
-        loaded = StudyCompiler(source_path)._load()  # schema validation, raises on invalid
+        loaded = StudyCompiler(source_path, stored=True)._load()  # raises on invalid
         study = loaded["study"]
         spec_id = self._validate_specification_id(specification_id or study.study_id)
         target = self._specification_dir(spec_id)
@@ -8834,28 +9509,37 @@ class GenesisService:
                 total += path.stat().st_size
         if total > size_limit_bytes:
             raise ValueError(f"IMPORT_LIMIT: package size {total} exceeds limit {size_limit_bytes}")
-        target.mkdir(parents=True, exist_ok=True)
-        for name in _PACKAGE_SECTIONS:
-            shutil.copy(source_path / f"{name}.yaml", target / f"{name}.yaml")
-        for relative in ("prompts", "schemas", "data", "extensions"):
-            child = source_path / relative
-            if child.is_dir():
-                shutil.copytree(child, target / relative)
-        form = self._form_from_package(loaded, source_path, spec_id)
-        metadata = {
-            "id": spec_id,
-            "title": study.title,
-            "description": study.description,
-            "version": 1,
-            "status": "draft",
-            "form": form,
-        }
-        (target / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True))
-        persist_checklist(target, checklist_record(target))
-        metadata["snapshot_digest"] = self._snapshot_package(target)
-        self.persistence.record_package_version(
-            spec_id, 1, self._package_content_hash(target), None, "draft", metadata
-        )
+        # Created here, not inside the try, so only the creator ever cleans up.
+        try:
+            target.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError(f"ALREADY_EXISTS: specification '{spec_id}' already exists") from exc
+        try:
+            for name in _PACKAGE_SECTIONS:
+                shutil.copy(source_path / f"{name}.yaml", target / f"{name}.yaml")
+            for relative in ("prompts", "schemas", "data", "extensions"):
+                child = source_path / relative
+                if child.is_dir():
+                    shutil.copytree(child, target / relative)
+            form = self._form_from_package(loaded, source_path, spec_id)
+            metadata = {
+                "id": spec_id,
+                "title": study.title,
+                "description": study.description,
+                "version": 1,
+                "status": "draft",
+                "form": form,
+            }
+            (target / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True))
+            persist_checklist(target, checklist_record(target))
+            metadata["snapshot_digest"] = self._snapshot_package(target)
+            self.persistence.record_package_version(
+                spec_id, 1, self._package_content_hash(target), None, "draft", metadata
+            )
+        except BaseException:
+            # The target did not exist when this call began; leave its id free.
+            shutil.rmtree(target, ignore_errors=True)
+            raise
         return metadata
 
     @staticmethod
@@ -9046,6 +9730,7 @@ class GenesisService:
         )
 
     def close(self) -> None:
+        self._log_path = None
         self.persistence.close()
 
     def __enter__(self) -> GenesisService:

@@ -54,9 +54,10 @@ def is_provider_cancellation(error: BaseException) -> bool:
 def provider_pause_reason(error: BaseException) -> dict[str, Any] | None:
     """Why a failed call should pause its run rather than fail it, or ``None``.
 
-    Running out of credit or a provider outage longer than the retries is not a
-    fault in the study: the run can continue once the provider can serve it. A
-    failed run cannot be resumed, so treating these as failures lost the run.
+    Running out of credit, a key that has gone missing, or a provider outage
+    longer than the retries is not a fault in the study: the run can continue
+    once the provider can serve it. A failed run cannot be resumed, so treating
+    these as failures lost the run.
 
     The reason is persisted on the run and returned by the API, so it carries
     only what GENESIS itself wrote. Truncating the provider's body bounded its
@@ -66,6 +67,8 @@ def provider_pause_reason(error: BaseException) -> dict[str, Any] | None:
     the trace policy governs it.
     """
     message = str(error)
+    if message.startswith("PROVIDER_CREDENTIAL"):
+        return {"kind": "provider_credential", "status": None, "error": _own_words(message)}
     if message.startswith("PROVIDER_UNAVAILABLE"):
         return {"kind": "provider_unavailable", "status": None, "error": _own_words(message)}
     found = _PROVIDER_HTTP_STATUS.match(message)

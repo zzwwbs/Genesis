@@ -48,8 +48,14 @@ BUILD_PARTS = (
 INTENT_BEARING_SUFFIXES = ("rationale", "reason", "justification", "origin")
 
 
-def _is_intent_bearing(key: str) -> bool:
-    """Whether a declaration key holds prose about why, not a statement of what."""
+def _is_intent_bearing(key: str, value: Any) -> bool:
+    """Whether a declaration key holds prose about why, not a statement of what.
+
+    An `origin` is a provenance record only when it is a mapping; a scalar one
+    (the initialization's "researcher-constructed") says what the package does.
+    """
+    if key.endswith("origin"):
+        return isinstance(value, Mapping)
     return key.endswith(INTENT_BEARING_SUFFIXES)
 
 
@@ -59,7 +65,7 @@ def _without_intent(value: Any) -> Any:
         return {
             key: _without_intent(item)
             for key, item in value.items()
-            if not _is_intent_bearing(str(key))
+            if not _is_intent_bearing(str(key), item)
         }
     if isinstance(value, list):
         return [_without_intent(item) for item in value]

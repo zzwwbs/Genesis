@@ -75,8 +75,10 @@ study_id: '{{study_id}}'
 #   project:                   # hand over only part of each record
 #     leaderboard: {drop: [reason]}     # or {keep: [title, clicks]}
 #
-# availability:                # a path-level gate outside any one policy
-# - path: state.leaderboard
+# availability:                # a path-level gate outside any one policy; the path
+#                              # must be one a policy allows (`leaderboard` and
+#                              # `state.leaderboard` are the same state)
+# - path: leaderboard
 #   available_when: {path: condition.factors.visibility, op: eq, value: high}
 #
 # updates:                     # which state each declared effect may change

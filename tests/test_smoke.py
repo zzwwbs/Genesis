@@ -7,7 +7,7 @@ from genesis.cli import main
 
 
 def test_application_factory_exposes_health_endpoint() -> None:
-    client = TestClient(create_app())
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
 
     response = client.get("/health")
 

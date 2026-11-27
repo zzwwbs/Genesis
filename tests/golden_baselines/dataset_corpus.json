@@ -1,0 +1,451 @@
+{
+ "artifacts/each-payload-shape": {
+  "items": [
+   {
+    "artifact_id": "a3",
+    "declared_artifact_id": "item",
+    "phase": 2,
+    "title": "t"
+   },
+   {
+    "artifact_id": "a4",
+    "declared_artifact_id": "item",
+    "phase": 1,
+    "title": "own",
+    "value": {
+     "inner": 1
+    }
+   },
+   {
+    "artifact_id": "a7",
+    "declared_artifact_id": "item",
+    "phase": 1,
+    "value": {}
+   }
+  ],
+  "lists": [
+   {
+    "artifact_id": "a5",
+    "declared_artifact_id": "items",
+    "phase": 1,
+    "value": [
+     {
+      "x": 1
+     },
+     {
+      "x": 2
+     }
+    ]
+   }
+  ],
+  "named-value": [
+   {
+    "artifact_id": "a6",
+    "declared_artifact_id": "value",
+    "phase": 1,
+    "value": 5
+   }
+  ],
+  "scores": [
+   {
+    "artifact_id": "a1",
+    "declared_artifact_id": "score",
+    "phase": 1,
+    "score": 7
+   },
+   {
+    "artifact_id": "a2",
+    "declared_artifact_id": "score",
+    "phase": 1,
+    "score": 7.0
+   }
+  ]
+ },
+ "artifacts/explode-a-list-payload": {
+  "exploded": [
+   {
+    "artifact_id": "a5",
+    "declared_artifact_id": "items",
+    "phase": 1,
+    "x": 1
+   },
+   {
+    "artifact_id": "a5",
+    "declared_artifact_id": "items",
+    "phase": 1,
+    "x": 2
+   }
+  ]
+ },
+ "deduplicate/numbers-by-value-booleans-apart": {
+  "dedup": [
+   {
+    "k": 1,
+    "phase": 1,
+    "rating": true
+   },
+   {
+    "k": true,
+    "phase": 2,
+    "rating": 7.0
+   },
+   {
+    "k": 2,
+    "phase": 2,
+    "rating": 7
+   }
+  ]
+ },
+ "explode/records-containers-and-mappings": {
+  "mapping": [
+   {
+    "articles": [
+     {
+      "id": "x1",
+      "phase": 2
+     },
+     {
+      "id": "x2"
+     }
+    ],
+    "factor_policy": "strict",
+    "phase": 3,
+    "run_id": "r",
+    "state_delta": {
+     "note": "kept",
+     "phase": "draft",
+     "rows": [
+      {
+       "phase": 9,
+       "user": "u1"
+      },
+      {
+       "user": "u2"
+      }
+     ]
+    },
+    "tally": 3,
+    "tally_key": "up"
+   },
+   {
+    "articles": [
+     {
+      "id": "x1",
+      "phase": 2
+     },
+     {
+      "id": "x2"
+     }
+    ],
+    "factor_policy": "strict",
+    "phase": 3,
+    "run_id": "r",
+    "state_delta": {
+     "note": "kept",
+     "phase": "draft",
+     "rows": [
+      {
+       "phase": 9,
+       "user": "u1"
+      },
+      {
+       "user": "u2"
+      }
+     ]
+    },
+    "tally": 1,
+    "tally_key": "down"
+   }
+  ],
+  "nested": [
+   {
+    "articles": [
+     {
+      "id": "x1",
+      "phase": 2
+     },
+     {
+      "id": "x2"
+     }
+    ],
+    "factor_policy": "strict",
+    "note": "kept",
+    "phase": 9,
+    "run_id": "r",
+    "state_delta_phase": "draft",
+    "tally": {
+     "down": 1,
+     "up": 3
+    },
+    "user": "u1"
+   },
+   {
+    "articles": [
+     {
+      "id": "x1",
+      "phase": 2
+     },
+     {
+      "id": "x2"
+     }
+    ],
+    "factor_policy": "strict",
+    "note": "kept",
+    "phase": 3,
+    "run_id": "r",
+    "state_delta_phase": "draft",
+    "tally": {
+     "down": 1,
+     "up": 3
+    },
+    "user": "u2"
+   }
+  ],
+  "own-round": [
+   {
+    "factor_policy": "strict",
+    "id": "x1",
+    "phase": 2,
+    "run_id": "r",
+    "state_delta": {
+     "note": "kept",
+     "phase": "draft",
+     "rows": [
+      {
+       "phase": 9,
+       "user": "u1"
+      },
+      {
+       "user": "u2"
+      }
+     ]
+    },
+    "tally": {
+     "down": 1,
+     "up": 3
+    }
+   },
+   {
+    "factor_policy": "strict",
+    "id": "x2",
+    "phase": 3,
+    "run_id": "r",
+    "state_delta": {
+     "note": "kept",
+     "phase": "draft",
+     "rows": [
+      {
+       "phase": 9,
+       "user": "u1"
+      },
+      {
+       "user": "u2"
+      }
+     ]
+    },
+    "tally": {
+     "down": 1,
+     "up": 3
+    }
+   }
+  ]
+ },
+ "fields/missing-values-stay-missing": {
+  "derived": [
+   {
+    "half": null,
+    "high": null,
+    "k": 1,
+    "phase": 1,
+    "rating": true,
+    "same": false
+   },
+   {
+    "half": 0.5,
+    "high": false,
+    "k": 1.0,
+    "phase": 1,
+    "rating": 1,
+    "same": true
+   },
+   {
+    "half": 3.5,
+    "high": true,
+    "k": true,
+    "phase": 2,
+    "rating": 7.0,
+    "same": false
+   },
+   {
+    "half": 3.5,
+    "high": true,
+    "k": 2,
+    "phase": 2,
+    "rating": 7,
+    "same": false
+   },
+   {
+    "half": null,
+    "high": null,
+    "k": 2,
+    "phase": 3,
+    "rating": null,
+    "same": null
+   }
+  ]
+ },
+ "outcomes/group-filter-and-missing": {
+  "filtered-to-seven": [
+   {
+    "liked_missing": 0,
+    "liked_sum": 2
+   }
+  ],
+  "grouped-by-rating": [
+   {
+    "liked_count": 2,
+    "liked_missing": 0,
+    "rating": 7
+   },
+   {
+    "liked_count": 1,
+    "liked_missing": 0,
+    "rating": true
+   },
+   {
+    "liked_count": 0,
+    "liked_missing": 1,
+    "rating": null
+   },
+   {
+    "liked_count": 1,
+    "liked_missing": 0,
+    "rating": 3
+   }
+  ],
+  "grouped-by-structure": [
+   {
+    "group": "a",
+    "liked_missing": 0,
+    "liked_sum": 2
+   },
+   {
+    "group": "b",
+    "liked_missing": 1,
+    "liked_sum": 0
+   },
+   {
+    "group": {
+     "nested": 1
+    },
+    "liked_missing": 0,
+    "liked_sum": 0
+   }
+  ],
+  "mean-with-missing": [
+   {
+    "liked_mean": 0.5,
+    "liked_missing": 1
+   }
+  ]
+ },
+ "state/named-fields-and-the-round": {
+  "each_completed_round": {
+   "missing": [
+    {
+     "missing": null,
+     "phase": 1
+    },
+    {
+     "missing": null,
+     "phase": 2
+    },
+    {
+     "missing": null,
+     "phase": 3
+    }
+   ],
+   "phase": [
+    {
+     "phase": 1,
+     "state_phase": "draft"
+    },
+    {
+     "phase": 2,
+     "state_phase": null
+    },
+    {
+     "phase": 3,
+     "state_phase": null
+    }
+   ],
+   "score": [
+    {
+     "phase": 1,
+     "score": 4
+    },
+    {
+     "phase": 2,
+     "score": null
+    },
+    {
+     "phase": 3,
+     "score": null
+    }
+   ]
+  },
+  "final": {
+   "missing": [
+    {
+     "missing": null,
+     "phase": 3
+    }
+   ],
+   "phase": [
+    {
+     "phase": 3,
+     "state_phase": null
+    }
+   ],
+   "score": [
+    {
+     "phase": 3,
+     "score": null
+    }
+   ]
+  }
+ },
+ "where/true-is-not-one-and-seven-is-seven-point-zero": {
+  "eq-one": [
+   {
+    "k": 1.0,
+    "phase": 1,
+    "rating": 1
+   }
+  ],
+  "eq-seven": [
+   {
+    "k": true,
+    "phase": 2,
+    "rating": 7.0
+   },
+   {
+    "k": 2,
+    "phase": 2,
+    "rating": 7
+   }
+  ],
+  "ne-seven": [
+   {
+    "k": 1,
+    "phase": 1,
+    "rating": true
+   },
+   {
+    "k": 1.0,
+    "phase": 1,
+    "rating": 1
+   }
+  ]
+ }
+}

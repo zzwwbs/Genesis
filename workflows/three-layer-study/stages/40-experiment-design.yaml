@@ -20,9 +20,9 @@ clarification:
   max_turns: 6
 critical_decisions:
 - id: time-and-termination
-  question: What time model, phases, and stopping rule does the experiment require?
-  rationale: It determines scheduler phases and termination.
-  target_paths: [/protocol/time_model, /protocol/phases, /protocol/termination]
+  question: What time model and stopping rule does the experiment require?
+  rationale: It determines the rounds the scheduler runs and termination.
+  target_paths: [/protocol/time_model, /protocol/termination]
   required: true
 - id: conditions-and-interventions
   question: Which conditions must be compared, and by what does each treatment reach
@@ -41,9 +41,9 @@ critical_decisions:
   target_paths: [/protocol/random_streams, /protocol/matching]
   required: true
 - id: model-and-schema-freezing
-  question: Which model profiles and structured-output contracts must be frozen?
-  rationale: It determines provider bindings and publication-run stability.
-  target_paths: [/models/models, /protocol/model_freezing]
+  question: Which model profiles and structured-output contracts does the study use?
+  rationale: It determines provider bindings. There is no `model_freezing` flag -- the build pins the profiles -- so nothing is asked for beyond the profiles.
+  target_paths: [/models/models]
   required: true
 - id: outcome-plan
   question: Which artifact-backed outcomes, aggregations, groups, and windows answer the question?

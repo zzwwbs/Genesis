@@ -108,12 +108,3 @@ def test_analysis_export_bundle_includes_methods_dictionary_and_integrity_manife
     } <= {path.name for path in bundle}
     manifest = json.loads((tmp_path / "integrity.json").read_text())
     assert manifest["outcomes.json"]
-
-
-def test_checkpoint_payload_round_trip_is_hash_verified(tmp_path):
-    from genesis.persistence import PersistenceCoordinator
-
-    persistence = PersistenceCoordinator(tmp_path / "genesis.db", tmp_path / "objects")
-    checkpoint = persistence.create_checkpoint("run-1", {"state": {"x": 1}, "frontier": ["p"]})
-    assert persistence.restore_checkpoint(checkpoint)["state"] == {"x": 1}
-    persistence.close()

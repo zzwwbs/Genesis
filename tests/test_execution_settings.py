@@ -325,7 +325,7 @@ def test_the_protocol_route_plans_and_runs(tmp_path: Path) -> None:
     from genesis.app import create_app
 
     workspace = _workspace(tmp_path)
-    client = TestClient(create_app(workspace))
+    client = TestClient(create_app(workspace), base_url="http://127.0.0.1")
     planned = client.post("/runs/exp/protocol", json={"replications": 2, "plan": True})
     assert planned.status_code == 200
     assert planned.json()["runs"] == 4
@@ -341,7 +341,7 @@ def test_the_protocol_route_refuses_an_option_it_does_not_support(tmp_path: Path
 
     from genesis.app import create_app
 
-    client = TestClient(create_app(_workspace(tmp_path)))
+    client = TestClient(create_app(_workspace(tmp_path)), base_url="http://127.0.0.1")
     response = client.post("/runs/exp/protocol", json={"draws": 3})
     assert response.status_code >= 400
     assert "draws" in response.json()["error"]["message"]
@@ -404,7 +404,7 @@ def test_the_protocol_route_passes_the_cap_through(tmp_path: Path) -> None:
 
     from genesis.app import create_app
 
-    client = TestClient(create_app(_workspace(tmp_path)))
+    client = TestClient(create_app(_workspace(tmp_path)), base_url="http://127.0.0.1")
     planned = client.post("/runs/exp/protocol", json={"max_events": 3, "plan": True})
     assert planned.status_code == 200
     assert planned.json()["max_events"] == 3

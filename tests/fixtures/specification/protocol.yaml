@@ -8,4 +8,3 @@ termination: []
 conditions: []
 matching: {}
 random_streams: []
-model_freezing: true

@@ -69,7 +69,7 @@ FULL_PAYLOAD = {
         ],
         "relations": [{"from": "formulate", "to": "evaluate", "relation": "produces_variant"}],
         "feedback": [{"from": "performance-history", "to": "formulate", "relation": "conditions"}],
-        "delays": [{"process": "formulate", "rounds": 2}],
+        "delays": [{"process": "formulate"}],
         "observables": [{"id": "strategy-diversity", "definition": "distinct strategies"}],
     },
     "domain": {
@@ -92,9 +92,8 @@ FULL_PAYLOAD = {
         "time_model": {"type": "rounds", "start": 0, "end": 10, "step": 1},
         "termination": [{"type": "end_time", "at": 10}],
         "conditions": [{"id": "base"}, {"id": "alternative"}],
-        "matching": {"mode": "none"},
+        "matching": {},
         "random_streams": [{"id": "stream-a", "seed": 42}],
-        "model_freezing": True,
     },
     "outcomes": [
         {
