@@ -216,7 +216,7 @@ def test_mid_run_cancellation_stops_dispatch(tmp_path) -> None:
 
 
 def test_service_level_cancellation_stops_active_run(tmp_path) -> None:
-    """Finding 2: cancelling through the service/API stops dispatch mid-run."""
+    """Cancelling through the service/API stops dispatch mid-run."""
     import threading
     import time
 

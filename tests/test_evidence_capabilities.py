@@ -279,12 +279,12 @@ def test_capability_evaluation_reexecute_requires_build_and_closure() -> None:
 
 
 # ---------------------------------------------------------------------------
-# F1: evidence import integrity and size enforcement
+# Evidence import integrity and size enforcement
 # ---------------------------------------------------------------------------
 
 
 def test_import_rejects_incomplete_member_coverage(tmp_path: Path) -> None:
-    """F1: a manifest omitting a bundle member must be rejected."""
+    """A manifest omitting a bundle member must be rejected."""
     from genesis.evidence import verify_bundle_manifest
 
     bundle = tmp_path / "bundle"
@@ -312,7 +312,7 @@ def test_import_rejects_incomplete_member_coverage(tmp_path: Path) -> None:
 
 
 def test_import_verifies_actual_member_size(tmp_path: Path) -> None:
-    """F1: declared size must match the actual file size, not be trusted."""
+    """Declared size must match the actual file size, not be trusted."""
     from genesis.evidence import verify_bundle_manifest
 
     bundle = tmp_path / "bundle"
@@ -338,7 +338,7 @@ def test_import_verifies_actual_member_size(tmp_path: Path) -> None:
 
 
 def test_import_rejects_absolute_member_path(tmp_path: Path) -> None:
-    """F1: absolute member paths must be rejected."""
+    """Absolute member paths must be rejected."""
     from genesis.evidence import verify_bundle_manifest
 
     bundle = tmp_path / "bundle"
@@ -365,7 +365,7 @@ def test_import_rejects_absolute_member_path(tmp_path: Path) -> None:
 
 
 def test_import_size_limit_applies_to_real_bundle(tmp_path: Path) -> None:
-    """F1: a full-export bundle under a tiny size limit must be rejected."""
+    """A full-export bundle under a tiny size limit must be rejected."""
     workspace = _prepared_workspace(tmp_path)
     service = GenesisService(workspace)
     try:
@@ -387,12 +387,12 @@ def test_import_size_limit_applies_to_real_bundle(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F6: reproducibility capabilities reflect actual bundle contents
+# Reproducibility capabilities reflect actual bundle contents
 # ---------------------------------------------------------------------------
 
 
 def test_reproducibility_bundle_includes_executable_build_files(tmp_path: Path) -> None:
-    """F6: a reproducibility export must carry the executable build files."""
+    """A reproducibility export must carry the executable build files."""
     workspace = _prepared_workspace(tmp_path)
     service = GenesisService(workspace)
     try:
@@ -404,7 +404,7 @@ def test_reproducibility_bundle_includes_executable_build_files(tmp_path: Path) 
             "state_model.json",
             "artifact_catalog.json",
             "outcome_plan.json",
-            # F3-regression: without these the restored build cannot rebuild
+            # Without these the restored build cannot rebuild
             # live executors for partial/branch re-execution.
             "model_profiles.json",
             "prompt_templates.json",
@@ -419,7 +419,7 @@ def test_reproducibility_bundle_includes_executable_build_files(tmp_path: Path) 
 
 
 def test_exploration_bundle_without_build_does_not_claim_reexecute(tmp_path: Path) -> None:
-    """F6: a bundle without executable build files must not advertise them."""
+    """A bundle without executable build files must not advertise them."""
     from genesis.evidence import evaluate_capabilities
 
     caps = evaluate_capabilities(
@@ -435,12 +435,12 @@ def test_exploration_bundle_without_build_does_not_claim_reexecute(tmp_path: Pat
 
 
 # ---------------------------------------------------------------------------
-# F14 (effect): exported bundle paths point at real files
+# Exported bundle paths point at real files
 # ---------------------------------------------------------------------------
 
 
 def test_export_returns_existing_destination_paths(tmp_path: Path) -> None:
-    """F14: export_run must return paths under the final destination, not the
+    """export_run must return paths under the final destination, not the
     renamed staging directory."""
     workspace = _prepared_workspace(tmp_path)
     service = GenesisService(workspace)
@@ -455,12 +455,12 @@ def test_export_returns_existing_destination_paths(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F3 (effect): reproducibility imports restore the executable build and replay
+# Reproducibility imports restore the executable build and replay
 # ---------------------------------------------------------------------------
 
 
 def test_reproducibility_import_restores_build_and_replays(tmp_path: Path) -> None:
-    """F3: importing a reproducibility bundle restores + registers the build,
+    """Importing a reproducibility bundle restores + registers the build,
     so replay no longer fails with REPLAY_SOURCE_MISSING."""
     from genesis.replay import ReplayMode
 
@@ -482,7 +482,7 @@ def test_reproducibility_import_restores_build_and_replays(tmp_path: Path) -> No
             replay = importer.replay_run("imported-full", mode=ReplayMode.FULL)
             assert replay["run_id"].startswith("imported-full-replay-")
             # ARTIFACT retrieval must also resolve the workspace-relative build
-            # ref of the restored import (F3/F4 regression: _generative_process_ids).
+            # ref of the restored import (_generative_process_ids).
             artifact = importer.replay_run("imported-full", mode=ReplayMode.ARTIFACT)
             assert artifact["run_id"] == "imported-full"
         finally:
@@ -492,12 +492,12 @@ def test_reproducibility_import_restores_build_and_replays(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# F6 (effect): legacy import path applies coverage/containment/size checks
+# Legacy import path applies coverage/containment/size checks
 # ---------------------------------------------------------------------------
 
 
 def test_legacy_import_rejects_empty_integrity_manifest(tmp_path: Path) -> None:
-    """F6: an empty integrity.json must not bypass coverage checks."""
+    """An empty integrity.json must not bypass coverage checks."""
     service = GenesisService(tmp_path / "workspace-import")
     bundle = service.workspace / "legacy-bundle"
     bundle.mkdir()
@@ -515,7 +515,7 @@ def test_legacy_import_rejects_empty_integrity_manifest(tmp_path: Path) -> None:
 
 
 def test_legacy_import_enforces_containment_and_size(tmp_path: Path) -> None:
-    """F6: legacy members must stay contained and count toward the size limit."""
+    """Legacy members must stay contained and count toward the size limit."""
     service = GenesisService(tmp_path / "workspace-import2")
     bundle = service.workspace / "legacy-bundle2"
     bundle.mkdir()

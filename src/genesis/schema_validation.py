@@ -58,7 +58,7 @@ MAX_DIAGNOSTICS = 64
 
 @dataclass(frozen=True)
 class SchemaDiagnostic:
-    """One structured validation failure (spec §3.2)."""
+    """One structured validation failure."""
 
     code: str
     schema_id: str
@@ -107,7 +107,7 @@ def _schema_depth(schema: Any, depth: int = 0) -> int:
 
 
 def _instance_depth(value: Any, depth: int = 0) -> int:
-    """Measure true nesting depth, not sibling count (F11 fix)."""
+    """Measure true nesting depth, not sibling count."""
     if depth > MAX_INSTANCE_DEPTH:
         return depth
     deepest = depth
@@ -209,7 +209,7 @@ class PackageSchemaCatalog:
             registry = registry.with_resource(f"genesis://schemas/{schema_id}", resource)
             registry = registry.with_resource(schema_id, resource)
         self._registry = registry
-        # F13/F11: reject unresolved references at catalog construction,
+        # Reject unresolved references at catalog construction,
         # before any model invocation. Each schema's document base is its
         # registered package key, so local fragments and package-scoped
         # references resolve through the same registry resolver the real
@@ -238,7 +238,7 @@ class PackageSchemaCatalog:
         visit(resource, self._registry.resolver(document_uri))
 
     def _resolve_reference(self, schema_id: str, ref: str, resolver: Any, pointer: str) -> None:
-        # F11: resolve the reference through the registry resolver with the
+        # Resolve the reference through the registry resolver with the
         # document as the base URI, so local fragments (#/$defs/x) and
         # package-scoped references (b#/$defs/value) resolve the same way
         # the real validator would. Raising on an unresolvable reference at

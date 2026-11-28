@@ -145,7 +145,7 @@ def test_export_includes_data_manifest(tmp_path: Path) -> None:
 
 
 def test_reproducibility_bundle_preserves_empirical_population(tmp_path: Path) -> None:
-    """F2: a reproducibility (full) run bundle must carry the empirical
+    """A reproducibility (full) run bundle must carry the empirical
     initialization data so an imported replay of an empirically grounded run
     still initializes the population rows (regression: initialization.json /
     schemas.json / data assets were omitted from the bundle)."""

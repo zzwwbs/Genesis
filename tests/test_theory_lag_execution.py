@@ -1,4 +1,4 @@
-"""THY — runtime execution of lagged precedence and state feedback (F2+).
+"""THY — runtime execution of lagged precedence and state feedback.
 
 Effect-level tests: a positive-lag precedence must actually delay the consumer
 to a later phase, and a state-feedback binding must actually inject the state
@@ -88,7 +88,7 @@ def _compile(service: GenesisService, source: Path) -> str:
 
 
 def test_positive_lag_precedence_delays_consumer_phase(tmp_path: Path) -> None:
-    """F2+: a lag-1 theory precedence must run the consumer one phase later."""
+    """A lag-1 theory precedence must run the consumer one phase later."""
     import yaml
 
     source = tmp_path / "pkg-lag"
@@ -127,7 +127,7 @@ def test_positive_lag_precedence_delays_consumer_phase(tmp_path: Path) -> None:
 
 
 def test_state_feedback_injects_prior_round_state(tmp_path: Path) -> None:
-    """F2+: a state-feedback binding exposes the state of one completed round
+    """A state-feedback binding exposes the state of one completed round
     earlier through the declared context slot."""
     import yaml
 
@@ -231,7 +231,7 @@ def test_state_feedback_injects_prior_round_state(tmp_path: Path) -> None:
 def test_state_feedback_skip_consumer_defers_until_history_exists(
     tmp_path: Path,
 ) -> None:
-    """F2+: initial.policy skip_consumer defers the consumer until a full prior
+    """initial.policy skip_consumer defers the consumer until a full prior
     round exists, then the consumer sees the previous round's state."""
     import yaml
 
@@ -327,7 +327,7 @@ def test_state_feedback_skip_consumer_defers_until_history_exists(
 def test_state_feedback_ring_rebuilt_on_resume_from_persistence(
     tmp_path: Path,
 ) -> None:
-    """F2+: the round-state ring is reconstructed from persisted history when a
+    """The round-state ring is reconstructed from persisted history when a
     controller is created over an already-run (e.g. resumed) run, so lagged
     feedback still reads the completed prior rounds."""
     import yaml

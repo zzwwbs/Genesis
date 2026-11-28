@@ -91,7 +91,7 @@ def test_aggregated_and_capped_content_changes_envelope_hash() -> None:
 
 
 def test_compiler_merges_domain_availability_into_context_policies(tmp_path) -> None:
-    """Review finding 9: domain.availability reaches the compiled context policies."""
+    """domain.availability reaches the compiled context policies."""
     import json
 
     from genesis.compiler import StudyCompiler

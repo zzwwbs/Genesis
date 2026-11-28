@@ -1,9 +1,9 @@
-"""Each history event is deep-frozen once and reused (performance, slice 2).
+"""Each history event is deep-frozen once and reused (performance).
 
 ``ProcessInvocation.__post_init__`` deep-froze its whole ``event_history`` every
 time an invocation was built, and ``RunController._prepare_call`` builds two per
 call, so the freezing grew with the number of calls times the history length
-(2026-11-25 performance review, finding 2). These tests pin, through
+(2026-11-25 performance review). These tests pin, through
 ``RunController``, ``ProcessInvocation``, ``genesis.runtime._freeze`` (wrapped
 to count) and ``GenesisService``:
 

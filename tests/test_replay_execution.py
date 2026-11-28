@@ -131,7 +131,7 @@ def _outputs_for(artifacts: list[dict], process_id: str) -> dict:
 
 
 def test_full_rerun_reuses_recorded_invocations(tmp_path: Path, monkeypatch) -> None:
-    """Spec §5.1: FULL reuses recorded invocations; it is not a fresh draw."""
+    """FULL reuses recorded invocations; it is not a fresh draw."""
     service = _source_run(tmp_path, monkeypatch)
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", RaisingProvider)
     try:
@@ -156,7 +156,7 @@ def test_full_rerun_reuses_recorded_invocations(tmp_path: Path, monkeypatch) -> 
 
 
 def test_full_replay_rejects_overrides(tmp_path: Path, monkeypatch) -> None:
-    """§5.1: FULL replay does not accept factor overrides."""
+    """FULL replay does not accept factor overrides."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         with pytest.raises(ValueError, match="REPLAY_CONFIGURATION_INVALID"):
@@ -166,7 +166,7 @@ def test_full_replay_rejects_overrides(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_artifact_replay_is_retrieval_only(tmp_path: Path, monkeypatch) -> None:
-    """Spec §5.1: artifact replay retrieves retained artifacts, no child run."""
+    """Artifact replay retrieves retained artifacts, no child run."""
     service = _source_run(tmp_path, monkeypatch)
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", RaisingProvider)
     try:
@@ -242,7 +242,7 @@ def test_source_run_remains_unchanged_after_replays(tmp_path: Path, monkeypatch)
 
 
 def test_artifact_replay_keeps_per_invocation_outputs(tmp_path: Path, monkeypatch) -> None:
-    """Review finding 5: a repeating process replays each phase with its own output."""
+    """A repeating process replays each phase with its own output."""
     import json as _json
 
     class RepeatCountingProvider(FakeProvider):
@@ -389,7 +389,7 @@ def _phase_outputs(service: GenesisService, run_id: str, process_id: str) -> dic
 
 
 def test_partial_replay_phase_boundary_freezes_prefix(tmp_path: Path, monkeypatch) -> None:
-    """Review finding 5: partial replay by phase boundary freezes the prefix only."""
+    """Partial replay by phase boundary freezes the prefix only."""
     from genesis.replay import ReplayMode
 
     service = _repeat_source(tmp_path, monkeypatch)
@@ -436,7 +436,7 @@ def test_replay_rejects_unknown_event_boundary(tmp_path: Path, monkeypatch) -> N
 
 
 def test_selective_executor_selects_by_actor_parity() -> None:
-    """Finding 3: frozen records are chosen with actor parity, not phase alone."""
+    """Frozen records are chosen with actor parity, not phase alone."""
     from genesis.service import _SelectiveExecutor
 
     records = [
@@ -475,7 +475,7 @@ def test_selective_executor_selects_by_actor_parity() -> None:
 
 
 def test_process_selection_must_be_dependency_closed(tmp_path: Path, monkeypatch) -> None:
-    """F9: freezing a consumer without freezing its dependency is rejected."""
+    """Freezing a consumer without freezing its dependency is rejected."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         # In the replay study, embellish depends on compose (after: [compose]).
@@ -486,12 +486,12 @@ def test_process_selection_must_be_dependency_closed(tmp_path: Path, monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# F4 (effect): FULL replay substitutes semantic-evaluator executors too
+# FULL replay substitutes semantic-evaluator executors too
 # ---------------------------------------------------------------------------
 
 
 def test_full_replay_covers_semantic_evaluator(tmp_path: Path, monkeypatch) -> None:
-    """F4: a semantic-evaluator process is a recorded LLM invocation; FULL
+    """A semantic-evaluator process is a recorded LLM invocation; FULL
     replay must substitute it and make zero fresh provider calls."""
     import json as _json
 

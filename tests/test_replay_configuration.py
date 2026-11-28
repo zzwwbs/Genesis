@@ -200,7 +200,7 @@ def test_branch_with_no_effective_change_is_rejected(tmp_path, monkeypatch) -> N
 
 
 def test_branch_requires_confirmed_preview_token(tmp_path, monkeypatch) -> None:
-    """§5.4: execution requires explicit confirmation tied to the preview digest."""
+    """Execution requires explicit confirmation tied to the preview digest."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         preview = service.replay_preview(
@@ -233,7 +233,7 @@ def test_branch_requires_confirmed_preview_token(tmp_path, monkeypatch) -> None:
 
 
 def test_partial_and_branch_require_preview_confirmation(tmp_path, monkeypatch) -> None:
-    """§5.4: partial/branch replay needs a digest-bound preview confirmation."""
+    """Partial/branch replay needs a digest-bound preview confirmation."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         preview = service.replay_preview(
@@ -296,7 +296,7 @@ def test_replay_child_excluded_from_primary_experiment_aggregation(tmp_path, mon
 
 
 def test_replay_seed_identity_is_source_derived(tmp_path, monkeypatch) -> None:
-    """§2.2/RPL-T04: child run IDs never silently alter recorded randomness."""
+    """Child run IDs never silently alter recorded randomness (RPL-T04)."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         source_seeds = service.get_run("source-strict-3")["manifest"]["seeds"]
@@ -336,12 +336,12 @@ def test_duplicate_confirmed_request_creates_one_child(tmp_path, monkeypatch) ->
 
 
 # ---------------------------------------------------------------------------
-# F8 (effect): replay-of-replay and replay-of-source share the root seed
+# Replay-of-replay and replay-of-source share the root seed
 # ---------------------------------------------------------------------------
 
 
 def test_replay_of_replay_inherits_root_source_seed(tmp_path, monkeypatch) -> None:
-    """F8: replaying a replay derives randomness from the ROOT source, not the
+    """Replaying a replay derives randomness from the ROOT source, not the
     intermediate replay's id, so every child in a lineage shares the seed."""
     service = _source_run(tmp_path, monkeypatch)
     try:
@@ -369,12 +369,12 @@ def test_replay_of_replay_inherits_root_source_seed(tmp_path, monkeypatch) -> No
 
 
 # ---------------------------------------------------------------------------
-# F9 (effect): boundaries are validated for negative phases and closure
+# Boundaries are validated for negative phases and closure
 # ---------------------------------------------------------------------------
 
 
 def test_negative_phase_boundary_is_rejected(tmp_path, monkeypatch) -> None:
-    """F9: a negative phase boundary must fail, not claim a checkpoint."""
+    """A negative phase boundary must fail, not claim a checkpoint."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         with pytest.raises(ValueError, match="REPLAY_BOUNDARY_UNSUPPORTED"):
@@ -384,7 +384,7 @@ def test_negative_phase_boundary_is_rejected(tmp_path, monkeypatch) -> None:
 
 
 def test_process_selection_must_be_dependency_closed(tmp_path, monkeypatch) -> None:
-    """F9: freezing a consumer without its dependency must be rejected."""
+    """Freezing a consumer without its dependency must be rejected."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         # compose depends on form-strategy in the source study? Use the replay
@@ -397,7 +397,7 @@ def test_process_selection_must_be_dependency_closed(tmp_path, monkeypatch) -> N
 
 
 def test_phase_boundary_beyond_execution_is_rejected(tmp_path, monkeypatch) -> None:
-    """F9: a phase boundary with no retained checkpoint evidence is rejected,
+    """A phase boundary with no retained checkpoint evidence is rejected,
     even when non-negative."""
     service = _source_run(tmp_path, monkeypatch)
     try:
@@ -410,7 +410,7 @@ def test_phase_boundary_beyond_execution_is_rejected(tmp_path, monkeypatch) -> N
 
 
 def test_terminal_phase_boundary_reports_checkpoint_available(tmp_path, monkeypatch) -> None:
-    """F9: the terminal boundary (one past the last executed phase) is valid
+    """The terminal boundary (one past the last executed phase) is valid
     and reports a checkpoint when retained evidence exists."""
     service = _source_run(tmp_path, monkeypatch)
     try:
@@ -423,7 +423,7 @@ def test_terminal_phase_boundary_reports_checkpoint_available(tmp_path, monkeypa
 
 
 def test_overrides_rejected_for_partial_preview(tmp_path, monkeypatch) -> None:
-    """F10: partial replay refuses overrides at preview time."""
+    """Partial replay refuses overrides at preview time."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         with pytest.raises(ValueError, match="REPLAY_CONFIGURATION_INVALID"):
@@ -438,7 +438,7 @@ def test_overrides_rejected_for_partial_preview(tmp_path, monkeypatch) -> None:
 
 
 def test_overrides_rejected_for_partial_execution(tmp_path, monkeypatch) -> None:
-    """F10: partial replay refuses overrides at execution time."""
+    """Partial replay refuses overrides at execution time."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         with pytest.raises(ValueError, match="REPLAY_CONFIGURATION_INVALID"):
@@ -453,7 +453,7 @@ def test_overrides_rejected_for_partial_execution(tmp_path, monkeypatch) -> None
 
 
 def test_replay_preserves_source_experiment_seed(tmp_path, monkeypatch) -> None:
-    """F5: a replay child inherits the ROOT source's experiment id in its seed
+    """A replay child inherits the ROOT source's experiment id in its seed
     derivation, so the manifest seed equals the source's even when the child
     run record has no experiment id of its own."""
     service = _source_run(tmp_path, monkeypatch)
@@ -507,7 +507,7 @@ def test_replay_preserves_source_experiment_seed(tmp_path, monkeypatch) -> None:
         )
         child = service.get_run(replay["run_id"])
         assert child.get("experiment_id") is None
-        # F5: the replay child's seed equals the root-derived value (including
+        # The replay child's seed equals the root-derived value (including
         # the source experiment id), not a derivation with the child's own
         # (empty) experiment identity.
         assert child["manifest"]["seeds"]["conventional"] == expected_root_seed
@@ -516,7 +516,7 @@ def test_replay_preserves_source_experiment_seed(tmp_path, monkeypatch) -> None:
 
 
 def test_artifact_replay_rejects_intervention_arguments(tmp_path, monkeypatch) -> None:
-    """F10: artifact replay is retrieval-only; overrides/justification/boundary
+    """Artifact replay is retrieval-only; overrides/justification/boundary
     are rejected on the execution path, matching the preview."""
     service = _source_run(tmp_path, monkeypatch)
     try:
@@ -533,7 +533,7 @@ def test_artifact_replay_rejects_intervention_arguments(tmp_path, monkeypatch) -
 
 
 def test_phase_boundary_on_unexecuted_run_is_rejected(tmp_path, monkeypatch) -> None:
-    """F9: a run with no executed phases has no checkpoint at any boundary."""
+    """A run with no executed phases has no checkpoint at any boundary."""
     service = _source_run(tmp_path, monkeypatch)
     try:
         # create a second run in the same study that never executes

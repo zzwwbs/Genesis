@@ -136,10 +136,10 @@ from genesis.tracing import DEFAULT_DEPTH, DEFAULT_MAX_STEPS, build_chain, resol
 # One declared vocabulary, shared with the compiler's validation.
 _STATE_TYPES = STATE_VALUE_TYPES
 
-# 4622d76 (2026-11-21T13:07:22Z) changed how each invocation's seed is derived.
-# A manifest written before seed schemes were recorded carries no
-# ``seed_scheme``, so its own ``generated_at`` says which code drew its seeds
-# (plan d8). Compared as a parsed UTC time, never as a string.
+# At 2026-11-21T13:07:22Z the seed derivation changed. A manifest written before
+# seed schemes were recorded carries no ``seed_scheme``, so its own
+# ``generated_at`` says which code drew its seeds. Compared as a parsed UTC time,
+# never as a string.
 SEED_SCHEME_CUTOFF = datetime(2026, 11, 21, 13, 7, 22, tzinfo=UTC)
 
 
@@ -1090,7 +1090,7 @@ def _check_profile_drift(
     """Fail loudly when the runtime profile drifts from the compiled package (AW-10).
 
     Compares provider, model, endpoint (base URL/timeout), and the scientific
-    parameters that can affect execution (review finding 2).
+    parameters that can affect execution.
     """
     mismatches = []
     if str(configured.get("provider", "")) != str(compiled.get("provider", "")):
@@ -1249,7 +1249,7 @@ def _replayed_result(record: Mapping[str, Any], *, source_run_id: str, process_i
 
 class _SelectiveExecutor:
     """Partial-replay dispatcher: frozen invocations replay recorded outputs,
-    everything else executes through the live fallback executor (finding 5).
+    everything else executes through the live fallback executor.
 
     The frozen prefix is a research guarantee, so a divergence inside it is an
     error rather than a silent live invocation: an invocation inside the frozen
@@ -1475,14 +1475,56 @@ def _origin(url: Any) -> tuple[str, str, int | None]:
     return (parsed.scheme, (parsed.hostname or "").lower(), port)
 
 
+def _durability_refusal(path: Path, detail: str) -> str:
+    """The message a workspace gets when its settings file cannot select a mode."""
+    return f'DURABILITY_MODE_INVALID: {path}: {detail}; "durability" must be "durable" or "fast"'
+
+
+def _workspace_durability(workspace: Path) -> Literal["durable", "fast"]:
+    """Read the workspace's durability mode from ``.genesis/settings.json``.
+
+    The file is a JSON object whose ``"durability"`` is ``"durable"`` or
+    ``"fast"``; other keys are ignored, and a missing file or key is durable.
+    Anything else refuses the open rather than silently running durable: a
+    researcher who mistyped ``"fast"`` should be told, not left guessing. A
+    file that cannot be read is refused the same way.
+    """
+    path = workspace / ".genesis" / "settings.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "durable"
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(_durability_refusal(path, f"it cannot be read: {exc}")) from exc
+    try:
+        settings = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(_durability_refusal(path, f"it is not valid JSON: {exc}")) from exc
+    if not isinstance(settings, dict):
+        raise ValueError(
+            _durability_refusal(path, f"it is not a JSON object: {type(settings).__name__}")
+        )
+    if "durability" not in settings:
+        return "durable"
+    value = settings["durability"]
+    if value == "durable" or value == "fast":
+        return cast(Literal["durable", "fast"], value)
+    raise ValueError(_durability_refusal(path, f'"durability" is {value!r}'))
+
+
 class GenesisService:
     """Own a contained local workspace and all durable GENESIS mutations."""
 
     def __init__(self, workspace: str | Path):
         self.workspace = Path(workspace).expanduser().resolve()
+        # Read the mode before creating anything: a refused open leaves the
+        # workspace exactly as the researcher left it.
+        durability = _workspace_durability(self.workspace)
         self.initialize()
         internal = self.workspace / ".genesis"
-        self.persistence = PersistenceCoordinator(internal / "genesis.db", internal / "objects")
+        self.persistence = PersistenceCoordinator(
+            internal / "genesis.db", internal / "objects", durability=durability
+        )
         self._extensions: ExtensionRegistry | None = None
         self._extension_store = internal / "extensions.json"
         self._load_extensions()
@@ -1557,8 +1599,8 @@ class GenesisService:
         """Register a trusted workspace extension (AW-07).
 
         The integrity hash covers the held module code, not just the declared
-        entry-point name (finding 6), so implementation changes invalidate the
-        hash and are rejected on reload.
+        entry-point name, so implementation changes invalidate the hash and are
+        rejected on reload.
         """
         if self._extensions is None:
             self._extensions = ExtensionRegistry(genesis_version=__version__, schema_version="1.0")
@@ -1633,7 +1675,7 @@ class GenesisService:
 
         Registration records are re-verified: the recorded integrity hash must
         still match the module code, and the recorded compatibility ranges are
-        retained (finding 6).
+        retained.
         """
         if not self._extension_store.is_file():
             return
@@ -2445,7 +2487,7 @@ class GenesisService:
         (directory / "metadata.json").write_text(
             json.dumps(self._metadata_for_storage(updated), indent=2, sort_keys=True)
         )
-        # Later information may reopen earlier items (Section 6): re-evaluate rules.
+        # Later information may reopen earlier items: re-evaluate rules.
         persist_checklist(directory, checklist_record(directory))
         # Editing an approved package creates a new draft with parent lineage (LIFE-001).
         parents = self.persistence.list_package_versions(specification_id)
@@ -2936,7 +2978,7 @@ class GenesisService:
 
         Covers package identity, build/protocol hashes, data provenance, named
         random streams, model/prompt versions, and the resolved runtime profile
-        parameters (review finding 2). ``seed_scheme`` records which derivation
+        parameters. ``seed_scheme`` records which derivation
         the run's draws use: a new root starts on the current scheme, a new
         replay child records its lineage's scheme, and a manifest written
         without the key is read by its ``generated_at`` (see
@@ -3064,7 +3106,7 @@ class GenesisService:
                 }
         matching = protocol.get("matching", {})
         matching = matching if isinstance(matching, dict) else {}
-        # RPL/§2.2: a replay child derives randomness from the ROOT source identity,
+        # A replay child derives randomness from the ROOT source identity,
         # never from its own child run ID or from an intermediate replay in a
         # lineage, so recorded streams and runtime draws stay stable across
         # child IDs, replay-of-replay, imports and creation times.
@@ -3081,7 +3123,7 @@ class GenesisService:
             manifest["matching"] = dict(matching)
         streams = self.derive_manifest_seeds(randomness, manifest.get("random_streams"), matching)
         manifest["seeds"] = streams
-        # Effective execution identity (spec §2.2): one immutable manifest
+        # Effective execution identity: one immutable manifest
         # resolved before execution, with the package closure digest pinned at
         # compile time and a scientific configuration digest independent of the
         # local run ID.
@@ -3142,7 +3184,7 @@ class GenesisService:
 
     @staticmethod
     def _package_content_hash(directory: Path) -> str:
-        """Authoritative package digest (LIFE-002, review finding 1).
+        """Authoritative package digest (LIFE-002).
 
         Covers canonical YAML plus the execution-relevant assets that are not
         part of the top-level YAML: normalized prompts, schemas, and data
@@ -3245,7 +3287,7 @@ class GenesisService:
 
         A phase boundary freezes every invocation at phase < N. An event
         boundary freezes every invocation whose committed event precedes or is
-        the given source event (review finding 5).
+        the given source event.
         """
         if phase_boundary is None and event_boundary is None:
             return set()
@@ -3589,7 +3631,7 @@ class GenesisService:
         if run["status"] not in {"created", "paused", "running"}:
             raise ValueError(f"RUN_TRANSITION: cannot execute run in {run['status']} status")
         # Operational preflight happens before the state transition so a denied
-        # dispatch never leaves the run persisted as "running" (finding 7).
+        # dispatch never leaves the run persisted as "running".
         try:
             usage = shutil.disk_usage(self.workspace)
         except OSError:
@@ -3977,7 +4019,7 @@ class GenesisService:
                     )
         state_store = StateStore(state_schema, initial_state) if build_ref else None
         artifact_store = ArtifactStore(artifact_catalog) if build_ref else None
-        # F3/SCH-002: schema enforcement at the common output-commit boundary.
+        # SCH-002: schema enforcement at the common output-commit boundary.
         # Every declared artifact output is validated against its declared
         # schema before any state or artifact commit, regardless of executor
         # kind (generative, rule, computational, fallback, ...).
@@ -3994,7 +4036,7 @@ class GenesisService:
         if commit_catalog is not None:
             catalog = commit_catalog
 
-            # F1: the validator resolves the schema REF directly (from the
+            # The validator resolves the schema REF directly (from the
             # executing process's output declaration); no domain-artifact
             # indirection is involved.
             def output_schema_validator(schema_ref: str, value: Any) -> list[str]:
@@ -4018,7 +4060,7 @@ class GenesisService:
             cancel_event=cancel_event,
         )
         try:
-            # F5: randomness derives from the ROOT source's experiment,
+            # Randomness derives from the ROOT source's experiment,
             # condition and replication — never from a replay child's own
             # (possibly empty) experiment id or a derived branch condition id.
             # The intervention (effective) condition is still supplied as the
@@ -4941,7 +4983,7 @@ class GenesisService:
         overrides: dict[str, Any] | None = None,
         justification: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only replay preview (spec §5.4): no provider calls, no child run.
+        """Read-only replay preview: no provider calls, no child run.
 
         Returns the normalized boundary, inherited manifest facts, the applied
         factor diff for branch, evidence requirements, warnings, and a
@@ -5018,7 +5060,7 @@ class GenesisService:
             warnings.append("branch suffix regenerates with the source RNG stream identity")
         if event_boundary is not None:
             warnings.append("event boundary freezes every invocation committed before the event")
-        # F9: a phase boundary must lie within the phases actually executed by
+        # A phase boundary must lie within the phases actually executed by
         # the source run, and checkpoint availability depends on retained
         # recorded evidence for the prefix — not merely on a non-negative
         # integer being supplied.
@@ -5029,7 +5071,7 @@ class GenesisService:
             if phase_boundary < 0:
                 raise ValueError("REPLAY_BOUNDARY_UNSUPPORTED: phase boundary must be non-negative")
             executed_phases = {int(event.get("phase", 0)) for event in self.trace_run(run_id)}
-            # F9: a phase boundary requires actual source execution evidence.
+            # A phase boundary requires actual source execution evidence.
             # An empty trace (a run that never executed) has no checkpoint at
             # any phase, and beyond the last executed phase there is nothing.
             if not executed_phases:
@@ -5119,7 +5161,7 @@ class GenesisService:
 
         First release accepts only ``phase:N`` and ``event:ID`` boundaries
         plus a dependency-closed comma-separated process selection; any other
-        form fails as unsupported (spec §5.3). A negative phase boundary or a
+        form fails as unsupported. A negative phase boundary or a
         selection with an unsatisfied dependency is rejected rather than
         silently treated as a valid checkpoint.
         """
@@ -5146,7 +5188,7 @@ class GenesisService:
                         "REPLAY_BOUNDARY_UNSUPPORTED: unknown process selection: "
                         + ", ".join(sorted(unknown))
                     )
-                # F9: a process selection is only a valid prefix boundary when
+                # A process selection is only a valid prefix boundary when
                 # it is dependency-closed — every dependency of a frozen
                 # process must also be frozen.
                 for process_id, deps in (dependency_map or {}).items():
@@ -5266,7 +5308,7 @@ class GenesisService:
 
         A run's own frozen manifest wins: its ``seed_scheme`` when one was
         recorded, or, for a manifest written before schemes were recorded, the
-        side of ``SEED_SCHEME_CUTOFF`` its ``generated_at`` falls on (plan d8).
+        side of ``SEED_SCHEME_CUTOFF`` its ``generated_at`` falls on.
         A run that has no manifest yet has drawn nothing: a replay child takes
         the scheme resolved for its ``replay_of`` parent, walking further while
         a parent has no manifest, and a root starts on the current scheme.
@@ -5355,7 +5397,7 @@ class GenesisService:
             current = self.get_run(str(parent))
 
     def _root_source_run_id(self, run: Mapping[str, Any]) -> str:
-        """The original source run id for a replay lineage (F8/§2.2 fix).
+        """The original source run id for a replay lineage.
 
         Randomness must derive from the root source identity, never from an
         intermediate replay child, a derived branch identity, or the LOCAL id
@@ -5396,9 +5438,9 @@ class GenesisService:
     def _generative_process_ids(self, build_ref: str | Path) -> set[str]:
         """Process ids that invoke an LLM: generative AND semantic-evaluator.
 
-        F4: recorded-output retrieval and full-replay substitution must cover
+        Recorded-output retrieval and full-replay substitution must cover
         every LLM-invoking executor, not only ``mode == generative``.
-        F3: build refs may be workspace-relative (e.g. restored imports), so
+        Build refs may be workspace-relative (e.g. restored imports), so
         resolve against this workspace before reading the build files.
         """
         build_path = self.resolve_path(
@@ -5416,7 +5458,7 @@ class GenesisService:
     ) -> tuple[str, bool]:
         """Restore a verified executable build from a reproducibility bundle.
 
-        F3: when the bundle carries the executable build files, reconstruct
+        When the bundle carries the executable build files, reconstruct
         them under ``builds/``, write a fresh integrity manifest, register the
         build so replay/reexecution work, and return (build_ref, restored).
         When no executable files are present, import stays exploration-only.
@@ -5480,7 +5522,7 @@ class GenesisService:
         ):
             if (source_path / name).is_file():
                 (build_dir / name).write_bytes((source_path / name).read_bytes())
-        # F3: restore the run-pinned package closure bytes from the bundle's
+        # Restore the run-pinned package closure bytes from the bundle's
         # ``package/`` tree into ``closure/`` so the reconstructed build can be
         # re-exported in reproducibility mode (package_closure.json lists the
         # package-relative asset paths used by _write_bundle).
@@ -5505,7 +5547,7 @@ class GenesisService:
                 target = build_dir / "closure" / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source_asset.read_bytes())
-                # F2: empirical data assets must also land in the build's
+                # Empirical data assets must also land in the build's
                 # ``data/`` directory — the runtime reads them there when
                 # initialization.mode is "empirical" (data_source is
                 # relative to the build root, e.g. data/population.csv), and
@@ -5555,7 +5597,7 @@ class GenesisService:
         justification: str | None = None,
         preview_token: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a replay (Section 12.3, REP-003) under spec §5.1 semantics.
+        """Execute a replay (REP-003) under the semantics of its mode and boundary.
 
         FULL reuses the recorded invocations for the complete trajectory and
         fails if any required record is unavailable; it rejects overrides.
@@ -5577,9 +5619,9 @@ class GenesisService:
         if not build_ref:
             raise ValueError("REPLAY_SOURCE_MISSING: source run has no compiled build")
         if mode == ReplayMode.ARTIFACT:
-            # Spec §5.1: artifact replay is retrieval of retained artifacts,
+            # Artifact replay is retrieval of retained artifacts,
             # not a new simulation. No child run, no provider, no preview, and
-            # no intervention configuration (F10: overrides/justification are
+            # no intervention configuration (overrides/justification are
             # rejected on the execution path just as the preview does).
             if overrides:
                 raise ValueError(
@@ -5661,7 +5703,7 @@ class GenesisService:
         normalized_boundary, phase_boundary, event_boundary, frozen_processes = (
             self._normalize_boundary(mode, boundary, process_ids, dependency_map)
         )
-        # F9: a phase boundary beyond the source's executed phases must fail
+        # A phase boundary beyond the source's executed phases must fail
         # even on the execution path (preview and execution agree). The
         # terminal state (one past the last executed phase) is the final
         # valid boundary; anything further has no retained evidence.
@@ -5726,7 +5768,7 @@ class GenesisService:
                     "configuration; re-run replay_preview and confirm"
                 )
         inherited_replication = int(source.get("replication", 1))
-        # F4: recorded substitution must cover every executor that invokes an
+        # Recorded substitution must cover every executor that invokes an
         # LLM — generative AND semantic-evaluator — so FULL replay never makes
         # a fresh provider call for either.
         llm_ids = {
@@ -5749,7 +5791,7 @@ class GenesisService:
                     break
         executor_overrides: dict[str, Any] = {}
         if mode == ReplayMode.FULL:
-            # Spec §5.1: FULL reuses recorded invocations for the complete
+            # FULL reuses recorded invocations for the complete
             # trajectory and fails if required records are unavailable.
             missing = sorted(llm_ids - set(recorded))
             if missing:
@@ -5985,7 +6027,7 @@ class GenesisService:
     def _recorded_process_outputs(
         self, run_id: str, artifact_ids: tuple[str, ...]
     ) -> dict[str, Any]:
-        """Per-invocation recorded outputs keyed by process ID (review finding 5).
+        """Per-invocation recorded outputs keyed by process ID.
 
         Replay substitutions are keyed by the invocation coordinates
         (phase, attempt, actors) recorded with each committed artifact, so a
@@ -6289,7 +6331,7 @@ class GenesisService:
         # datasets, rows are materialized ONCE by the fixed operation registry
         # and exposed under the dataset ids; raw event rows are never enlarged
         # by derived rows, so an outcome counting events counts exactly the
-        # raw evidence (F4 fix: no double-counting). The legacy flat-row
+        # raw evidence without double-counting. The legacy flat-row
         # synthesis remains for packages that predate the datasets contract.
         dataset_rows: dict[str, list[dict[str, Any]]] = {}
         if outcome_plan.get("datasets"):
@@ -8422,7 +8464,7 @@ class GenesisService:
         Package files come exclusively from the run-pinned closure, not the
         editable package. The bundle is written to a fresh staging directory,
         verify the manifest, then atomically published, refusing to overwrite
-        an existing destination (spec §4.3).
+        an existing destination.
         """
         # An unknown spelling is refused rather than compared: the branches below
         # test equality, so "Reproducibility" took the exploration path while the
@@ -8444,7 +8486,7 @@ class GenesisService:
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        # F14 fix: the staging directory was atomically renamed to the final
+        # The staging directory was atomically renamed to the final
         # destination; remap the returned paths so they point at real files.
         return [
             destination / path.relative_to(staging)
@@ -8700,7 +8742,7 @@ class GenesisService:
             has_build = True
             processes = json.loads((build_path / "processes.json").read_text())
             if mode == ExportMode.REPRODUCIBILITY:
-                # F6: a reproducibility bundle must carry the verified
+                # A reproducibility bundle must carry the verified
                 # execution prerequisites, not just metadata. Capabilities
                 # that claim reexecution/replay are only true when these
                 # files are actually present in the bundle.
@@ -8853,7 +8895,7 @@ class GenesisService:
         manifest = run.get("manifest") or {}
         execution = manifest.get("execution") or {}
         scientific_digest = str(manifest.get("scientific_config_digest", ""))
-        # F6: capabilities must reflect what this *bundle actually contains*.
+        # Capabilities must reflect what this *bundle actually contains*.
         # Executable build files are only bundled in reproducibility mode;
         # recorded-output availability depends on retained artifacts, not on
         # whether processes were declared.
@@ -9074,9 +9116,9 @@ class GenesisService:
         separately let a ``each_completed_round`` dataset return one row per
         state commit on one path and one row per completed round on the other.
 
-        F8: each snapshot carries the protocol phase of the event that committed
+        Each snapshot carries the protocol phase of the event that committed
         it, so ``each_completed_round`` selects the final snapshot of a round
-        rather than one per process invocation. F4: a phase counts as a
+        rather than one per process invocation. A phase counts as a
         COMPLETED round only when nothing in it failed or was left active, and
         an interrupted frontier is not proof of completion.
         """
@@ -9242,7 +9284,7 @@ class GenesisService:
                 manifest = json.loads(integrity_path.read_text())
             except json.JSONDecodeError as exc:
                 raise ValueError("IMPORT_INTEGRITY: bundle integrity manifest is invalid") from exc
-            # F6: the legacy path must apply the same protections as the modern
+            # The legacy path must apply the same protections as the modern
             # bundle manifest — required-file coverage, contained relative
             # paths, actual member sizes and the size limit. An empty or
             # incomplete integrity manifest must not bypass these checks.
@@ -9278,7 +9320,7 @@ class GenesisService:
                 )
             if total > size_limit_bytes:
                 raise ValueError(f"IMPORT_SIZE: bundle exceeds {size_limit_bytes} bytes")
-        # F3: a bundle with NEITHER a modern bundle_manifest.json NOR the
+        # A bundle with NEITHER a modern bundle_manifest.json NOR the
         # legacy integrity.json offers no supported membership/integrity
         # contract to verify. Such a bundle is not a product of this exporter;
         # requiring a supported manifest closes the gap where removing both
@@ -9338,7 +9380,7 @@ class GenesisService:
                 run_payload_retention = None
         else:
             run_payload_retention = None
-        # F3: restore and register the verified executable build when the
+        # Restore and register the verified executable build when the
         # bundle carries one, so replay/reexecution capabilities are real.
         restored_build, build_restored = self._reconstruct_imported_build(
             source_path, bundle_manifest, target_id
@@ -9362,7 +9404,7 @@ class GenesisService:
                 if run_payload_retention is not None
                 else {}
             ),
-            # F1: replay reads these from the run row, not the manifest. The
+            # Replay reads these from the run row, not the manifest. The
             # pinned experimental configuration (condition, factors,
             # replication) is lifted here so a replayed import inherits the
             # source treatment instead of rebasing to base/1.
@@ -9454,7 +9496,7 @@ class GenesisService:
         Validates the canonical YAML, verifies an integrity manifest when one is
         present, enforces a total size limit, copies all asset directories
         (prompts, schemas, data, extensions), and reconstructs the full editable
-        form so guided edits never erase imported detail (finding 10).
+        form so guided edits never erase imported detail.
         """
         source_path = self.resolve_path(source)
         if not source_path.is_dir():
@@ -9546,7 +9588,7 @@ class GenesisService:
     def _form_from_package(
         loaded: dict[str, Any], source_path: Path, spec_id: str
     ) -> dict[str, Any]:
-        """Reconstruct the editable form from the canonical package (finding 10)."""
+        """Reconstruct the editable form from the canonical package."""
         study = loaded["study"]
         openness = loaded["openness"]
         theory = loaded["theory"]
@@ -9607,8 +9649,9 @@ class GenesisService:
         return schemas
 
     def doctor(self) -> dict[str, Any]:
-        """Operational diagnostics: versions, schema, WAL, object integrity (AW-20)."""
+        """Operational diagnostics: versions, schema, WAL, durability, object integrity (AW-20)."""
         checks: dict[str, Any] = {}
+        checks["durability"] = self.persistence.durability
         database = self.workspace / ".genesis/genesis.db"
         checks["database_present"] = database.is_file()
         checks["schema_current"] = (
@@ -9633,6 +9676,19 @@ class GenesisService:
                 if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                     integrity_failures += 1
             except OSError:
+                integrity_failures += 1
+        # Since schema 12 a payload under the store's limit lives in
+        # objects.content instead of a file (Issue #42). It is verified the same
+        # way: its bytes must hash to the digest and match the recorded size.
+        for digest, size, content in self.persistence.connection.execute(
+            "SELECT digest, size, content FROM objects WHERE content IS NOT NULL"
+        ):
+            inspected += 1
+            try:
+                data = bytes(content)
+                if len(data) != int(size) or hashlib.sha256(data).hexdigest() != digest:
+                    integrity_failures += 1
+            except (TypeError, ValueError):
                 integrity_failures += 1
         checks["objects_inspected"] = inspected
         checks["object_integrity_failures"] = integrity_failures

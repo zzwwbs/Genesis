@@ -140,7 +140,7 @@ def test_import_package_validates_and_registers_draft(tmp_path: Path) -> None:
 
 
 def test_import_reconstructs_full_editable_form(tmp_path: Path) -> None:
-    """Finding 10: imported detail survives guided-edit reconstruct/erase cycles."""
+    """Imported detail survives guided-edit reconstruct/erase cycles."""
     workspace = _prepared_workspace(tmp_path)
     service = GenesisService(workspace)
     try:
@@ -159,7 +159,7 @@ def test_import_reconstructs_full_editable_form(tmp_path: Path) -> None:
 
 
 def test_import_enforces_size_limit(tmp_path: Path) -> None:
-    """Finding 10: oversized packages are rejected."""
+    """Oversized packages are rejected."""
     import pytest
 
     workspace = tmp_path / "workspace"

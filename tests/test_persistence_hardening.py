@@ -228,13 +228,13 @@ def test_exact_populated_v0_schema_upgrades_to_strict_v2_without_data_loss(tmp_p
 
     persistence = coordinator(tmp_path)
 
-    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (11,)
+    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (12,)
     assert persistence.count("events") == 1
     assert persistence.count("states") == 1
     assert persistence.count("artifacts") == 1
     assert persistence.count("checkpoints") == 1
-    # Checkpoints are no longer written or read (spec 12.2 deferred), but a
-    # legacy row and the object it references survive the migration intact.
+    # Checkpoints are no longer written or read, but a legacy row and the
+    # object it references survive the migration intact.
     [(digest, expected)] = persistence.connection.execute(
         "SELECT payload_ref, integrity_hash FROM checkpoints WHERE checkpoint_id = 1"
     ).fetchall()
@@ -269,7 +269,7 @@ def test_populated_immediate_prior_seven_table_v0_upgrades_without_data_loss(tmp
 
     persistence = coordinator(tmp_path)
 
-    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (11,)
+    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (12,)
     assert persistence.connection.execute(
         "SELECT commit_hash FROM events WHERE event_id = ?", (event["event_id"],)
     ).fetchone() == ("c" * 64,)
@@ -281,8 +281,8 @@ def test_populated_immediate_prior_seven_table_v0_upgrades_without_data_loss(tmp
     ).fetchone() == (artifacts[0]["artifact_id"], artifacts[0]["run_id"])
     assert persistence.get_study(study["id"]) == study
     assert persistence.get_run(run["id"]) == run
-    # Checkpoints are no longer written or read (spec 12.2 deferred), but a
-    # legacy row and the object it references survive the migration intact.
+    # Checkpoints are no longer written or read, but a legacy row and the
+    # object it references survive the migration intact.
     [(digest, expected)] = persistence.connection.execute(
         "SELECT payload_ref, integrity_hash FROM checkpoints WHERE checkpoint_id = 1"
     ).fetchall()
@@ -555,7 +555,7 @@ def test_database_object_metadata_conflict_is_detected_across_live_coordinators(
 def test_database_schema_uses_explicit_current_user_version(tmp_path):
     persistence = coordinator(tmp_path)
 
-    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (11,)
+    assert persistence.connection.execute("PRAGMA user_version").fetchone() == (12,)
 
 
 def test_database_rejects_unsupported_future_schema_version(tmp_path):

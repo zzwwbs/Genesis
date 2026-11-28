@@ -1966,7 +1966,7 @@ def test_compilation_still_refuses_a_legacy_dialect(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# State-history scaling, Phase 1 (docs/plans/2026-09-09-...-specification.md)
+# State-history scaling, Phase 1
 # ---------------------------------------------------------------------------
 
 
@@ -3276,6 +3276,20 @@ def test_empirically_seeded_fields_are_flagged_at_compilation() -> None:
     assert _advise_empirical_envelope(bare, openness) == []
 
 
+def _lose_object(store, digest: str) -> None:
+    """Make a stored object unreadable, whichever form it is stored in.
+
+    Since schema 12 a small payload is held in ``objects.content`` and has no
+    file (Issue #42); its row cannot be deleted while a record names it, so its
+    bytes are damaged instead. A file object loses its file, as before.
+    """
+    path = store.object_store.root / digest[:2] / digest[2:]
+    if path.is_file():
+        path.unlink()
+        return
+    store.connection.execute("UPDATE objects SET content = ? WHERE digest = ?", (b"lost", digest))
+
+
 def test_a_purge_during_artifact_iteration_says_so(tmp_path) -> None:
     """Streaming releases the lock between rows; retention deletes artifacts.
 
@@ -3335,7 +3349,7 @@ def test_a_purge_during_artifact_iteration_says_so(tmp_path) -> None:
         (digest,) = store.connection.execute(
             "SELECT payload_ref FROM artifacts WHERE artifact_id = 'a3'"
         ).fetchone()
-        (tmp_path / "objects" / digest[:2] / digest[2:]).unlink()
+        _lose_object(store, digest)
         with pytest.raises(ValueError, match="integrity check failed"):
             list(walk)
     finally:
@@ -3489,7 +3503,7 @@ def test_answer_pool_profile_requires_a_pool_and_rejects_a_credential_shape(tmp_
         service.close()
 
 
-# ---- Codex review of 7cf400b: verified findings, fail-first ----------------
+# ---- Verified findings, fail-first ----------------------------------------
 
 
 def test_streamed_parquet_widens_types_instead_of_truncating(tmp_path) -> None:
@@ -3738,7 +3752,7 @@ def test_state_history_refuses_to_rebuild_on_a_missing_object(tmp_path) -> None:
         rows = store._state_rows("r")
         assert [form for _v, _r, form in rows][1:] == ["patch", "patch"]
         digest = rows[0][1]
-        (tmp_path / "objects" / digest[:2] / digest[2:]).unlink()
+        _lose_object(store, digest)
         with pytest.raises(ValueError):
             list(store.iter_state_history("r"))
     finally:

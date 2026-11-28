@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Versioned canonical hashing rules (spec §2.1): sorted manifest entries,
+# Versioned canonical hashing rules: sorted manifest entries,
 # UTF-8 JSON, deterministic key order and number representation, SHA-256 of
 # original asset bytes. Workspace location and timestamps are never identity
 # inputs, so relocating identical contents preserves the digest.
@@ -27,7 +27,7 @@ RNG_ALGORITHM_VERSION = "genesis-rng-v1"
 STREAM_SCHEME_VERSION = 1
 RUNTIME_CONTRACT_VERSION = 1
 
-# Assets that must never enter a package closure (spec §2.1): credentials and
+# Assets that must never enter a package closure: credentials and
 # API keys, and the workspace-internal metadata registry.
 _EXCLUDED_NAMES = {".credentials", ".credentials.yaml", ".credentials.yml", "credentials.json"}
 _CREDENTIAL_MARKERS = (
@@ -69,7 +69,7 @@ _ROOT_SPECIFICATION_FILES = frozenset(
         for suffix in ("yaml", "yml")
     }
 )
-# The asset types each package directory may contribute (spec §2.1). An
+# The asset types each package directory may contribute. An
 # allowlist, so a stray file -- an .env, a key, an editor cache -- cannot enter a
 # closure, and with it every build and export, merely by being in the tree.
 _ALLOWED_SUFFIXES = {
@@ -95,7 +95,7 @@ def _media_type(path: Path) -> str:
 
 
 def _exclusion_reason(relative: Path) -> str | None:
-    """Why a package file must stay out of the closure, or ``None`` (spec §2.1).
+    """Why a package file must stay out of the closure, or ``None``.
 
     Every path component is checked, not only the file name: a secret is just as
     much a secret inside ``prompts/.credentials/``.
@@ -115,7 +115,7 @@ def _exclusion_reason(relative: Path) -> str | None:
 
 
 def _is_excluded(relative: Path) -> bool:
-    """Exclude credential-like and unsupported files from the closure (spec §2.1)."""
+    """Exclude credential-like and unsupported files from the closure."""
     return _exclusion_reason(relative) is not None
 
 
@@ -358,7 +358,7 @@ class ExecutionManifest:
 
         Run IDs, import IDs, creation times, workspace locations and lineage
         (origin experiment) must not silently alter a configuration digest:
-        lineage is provenance, not effective configuration (spec §2.2).
+        lineage is provenance, not effective configuration.
         """
         payload = dict(self.to_dict())
         payload.pop("origin_experiment_id", None)

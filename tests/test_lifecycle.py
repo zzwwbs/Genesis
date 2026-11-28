@@ -92,7 +92,7 @@ def test_experiment_record_references_build_and_protocol(tmp_path: Path) -> None
         assert experiment["study_id"] == "lifecycle-study"
         assert experiment["build_ref"] == compiled["path"]
         assert len(experiment["protocol_hash"]) == 64
-        # Finding 4: the experiment carries the resolved build hash.
+        # The experiment carries the resolved build hash.
         row = service.persistence.connection.execute(
             "SELECT build_hash FROM experiments WHERE experiment_id = 'experiment-1'"
         ).fetchone()
@@ -137,7 +137,7 @@ def test_process_instance_rows_exist_per_invocation(tmp_path: Path) -> None:
 
 
 def test_orphaned_or_inconsistent_records_are_rejected(tmp_path: Path) -> None:
-    """Review finding 3: lifecycle hierarchy rejects orphans/inconsistency."""
+    """Lifecycle hierarchy rejects orphans/inconsistency."""
     import pytest
 
     service = GenesisService(tmp_path / "workspace")
@@ -177,7 +177,7 @@ def test_orphaned_or_inconsistent_records_are_rejected(tmp_path: Path) -> None:
                     }
                 ],
             )
-        # DB-level FKs reject direct orphaned writes (finding 4).
+        # DB-level FKs reject direct orphaned writes.
         import sqlite3
 
         with pytest.raises(sqlite3.IntegrityError):

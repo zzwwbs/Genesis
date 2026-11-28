@@ -57,21 +57,31 @@ def identical(left: Any, right: Any) -> bool:
     reconstructed record differs from the committed one in exactly the bytes its
     identity is digested from (STH-007, STH-011). Types must match as well as
     values.
+
+    A shared state snapshot holds tuples where the plain state holds lists and a
+    read-only ``dict`` subclass where it holds a ``dict``. Both serialize as the
+    same JSON, so each is compared as the plain container it was frozen from:
+    a sequence element by element with types, a mapping key by key.
     """
+    if isinstance(left, Mapping) or isinstance(right, Mapping):
+        if not (isinstance(left, Mapping) and isinstance(right, Mapping)):
+            return False
+        return left.keys() == right.keys() and all(
+            identical(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list | tuple) or isinstance(right, list | tuple):
+        if not (isinstance(left, list | tuple) and isinstance(right, list | tuple)):
+            return False
+        # A tuple is the frozen form of a list, so both compare as sequences.
+        return len(left) == len(right) and all(
+            identical(value, right[index]) for index, value in enumerate(left)
+        )
     if type(left) is not type(right):
         return False
     if isinstance(left, float):
         # ``-0.0 == 0.0`` too, but JSON writes ``-0.0`` and ``0.0``: the sign is
         # part of the committed bytes, so a transition between them is a change.
         return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            identical(value, right[key]) for key, value in left.items()
-        )
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            identical(value, right[index]) for index, value in enumerate(left)
-        )
     return bool(left == right)
 
 
@@ -87,7 +97,7 @@ def encode_patch(previous: Mapping[str, Any], current: Mapping[str, Any]) -> dic
 
     Recursion matters for event payloads, where the growing value sits inside a
     single top-level key (``context``): describing that key flatly replaces it
-    whole, measured at 1.5x against 6.9x recursive (STH-005, §7.1b).
+    whole, measured at 1.5x against 6.9x recursive (STH-005).
     """
     changed: dict[str, Any] = {}
     for key, value in current.items():

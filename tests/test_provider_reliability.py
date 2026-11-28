@@ -176,7 +176,7 @@ def test_skip_with_event_failure_policy(tmp_path: Path) -> None:
 
 
 def test_openai_adapter_decodes_json_completion_text() -> None:
-    """Review finding 6: the OpenAI-compatible adapter decodes JSON completions."""
+    """The OpenAI-compatible adapter decodes JSON completions."""
     import http.server
     import json as _json
     import os as _os
@@ -234,7 +234,7 @@ def test_openai_adapter_decodes_json_completion_text() -> None:
 def test_service_path_validates_generative_outputs_against_schema(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Review finding 6: the real service path repairs/fails on schema-invalid output."""
+    """The real service path repairs/fails on schema-invalid output."""
 
     from genesis.providers import ProviderRequest as PR
 
@@ -427,10 +427,10 @@ def test_pasted_api_key_is_sent_instead_of_environment(tmp_path: Path, monkeypat
             base_url=f"http://127.0.0.1:{server.server_port}/v1",
             model="m",
             api_key_env="GENESIS_PASTED_KEY",
-            api_key="sk-pasted-directly",
+            api_key="sk-local-pasted",
         )
         provider.generate(ProviderRequest(model="m", prompt="hello", parameters={}))
-        assert captured["authorization"] == "Bearer sk-pasted-directly"
+        assert captured["authorization"] == "Bearer sk-local-pasted"
     finally:
         server.shutdown()
         server.server_close()

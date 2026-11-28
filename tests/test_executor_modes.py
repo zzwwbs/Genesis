@@ -233,7 +233,7 @@ def test_extension_mode_fails_when_unregistered(tmp_path: Path) -> None:
 
 
 def test_extension_registry_survives_service_restart(tmp_path: Path) -> None:
-    """Finding 6: resolvable extensions reload after a service restart."""
+    """Resolvable extensions reload after a service restart."""
     import executor_functions
 
     from genesis.service import GenesisService
@@ -274,7 +274,7 @@ def opened_registry_factory(service) -> object:
 
 
 def test_extension_integrity_binds_to_module_code(tmp_path) -> None:
-    """Finding 6: integrity hashes module bytes; code edits block reload."""
+    """Integrity hashes module bytes; code edits block reload."""
     import hashlib
     import sys
 

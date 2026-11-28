@@ -1,4 +1,4 @@
-"""A commit reads only its run's rows from the last base on (performance, slice 1).
+"""A commit reads only its run's rows from the last base on (performance).
 
 Committing an event and its state chooses each record's storage form against
 its predecessor, and that choice needs only the rows of the run from its last

@@ -221,8 +221,7 @@ def _state_spellings(path: str) -> tuple[str, ...]:
 def _resolve_context_policies(domain: DomainSpec) -> list[dict[str, Any]]:
     """Merge ``domain.availability`` temporal conditions into context policies.
 
-    Review finding 9: the availability section was previously ignored; the
-    context engine reads ``available_when`` from policy definitions.
+    The context engine reads ``available_when`` from policy definitions.
     """
     availability_map: dict[str, Any] = {}
     for entry in domain.availability:
@@ -2039,7 +2038,7 @@ def _schema_catalog(source: Path) -> dict[str, Any]:
             value = yaml.safe_load(path.read_text())
         except yaml.YAMLError as exc:
             raise ValueError(f"SCHEMA_INVALID: schema {path.name} is not valid YAML/JSON") from exc
-        # F13: boolean schemas (true/false) are valid under the package dialect
+        # Boolean schemas (true/false) are valid under the package dialect
         # and must be accepted here, matching the runtime catalog validator.
         if not isinstance(value, (dict, bool)):
             raise ValueError(
@@ -2652,7 +2651,7 @@ class StudyCompiler:
     def _validate_theory(
         self, loaded: dict[str, Any]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Cross-layer consistency checks of Section 5.6 (XL-001..XL-005)."""
+        """Cross-layer consistency checks (XL-001..XL-005)."""
         openness = loaded["openness"]
         domain = loaded["domain"]
         theory = loaded["theory"]
@@ -3135,7 +3134,7 @@ class StudyCompiler:
             )
         # The build source hash covers every execution-relevant input: canonical
         # models (including extension namespaces), normalized prompts, parsed
-        # schemas, and empirical data digests (review finding 1).
+        # schemas, and empirical data digests.
         source_hash = hashlib.sha256(
             json.dumps(
                 {

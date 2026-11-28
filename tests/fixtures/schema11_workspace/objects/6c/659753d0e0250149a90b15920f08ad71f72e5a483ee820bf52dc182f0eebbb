@@ -1,0 +1,1 @@
+{"fields":{"event_id":{"op":"replace","value":"schema11-event-3"},"output":{"op":"patch","patch":{"fields":{"note":{"op":"replace","value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"round":{"op":"replace","value":3}}}},"phase":{"op":"replace","value":3}}}

@@ -1,6 +1,6 @@
 """The fixes in 4622d76 must not cost what they did not mean to change.
 
-Found by the 2026-11-21 review of that commit (docs/findings) and verified
+Found by the 2026-11-21 review of that commit and verified
 against the code:
 
 * loading a stored package dropped the keys the compiler refuses, and every

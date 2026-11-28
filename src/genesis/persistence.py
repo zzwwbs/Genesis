@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from genesis.errors import NotFoundError
@@ -31,9 +31,27 @@ from genesis.state_encoding import (
     should_write_base,
 )
 
-_SCHEMA_VERSION = 11
+_SCHEMA_VERSION = 12
+
+
+def _is_native_windows() -> bool:
+    """Whether this interpreter runs on native Windows.
+
+    One module-level name read by ``ObjectStore.put`` each time it runs, so a
+    test can replace it without changing ``os.name`` for the whole interpreter.
+    """
+    return os.name == "nt"
+
+
 # Runs whose tail records the chain cache keeps decoded (two tables each).
 _CHAIN_CACHE_LIMIT = 16
+# Payloads shorter than this are stored in ``objects.content``, inside the
+# transaction that names them, so a commit costs no file or directory fsync for
+# them. At or above it a payload stays a content-addressed file, synced before
+# that transaction commits. 64 KiB keeps ordinary event and state snapshots --
+# some kilobytes in a clickbait_mini run -- well inside the limit while leaving
+# bulk artifacts as files, which is where the speed is (plan decision d23).
+_INLINE_OBJECT_LIMIT = 64 * 1024
 _RUN_STATUSES = {"created", "running", "paused", "completed", "failed", "cancelled"}
 # A SHA-256 object digest as it appears inside stored JSON records.
 _DIGEST_PATTERN = re.compile(r"\b[0-9a-f]{64}\b")
@@ -109,8 +127,20 @@ class ObjectRef:
 
 
 class ObjectStore:
-    def __init__(self, root: str | Path):
+    """Content-addressed object files under ``root``.
+
+    ``sync`` (default ``True``) keeps the durable behaviour: ``put`` fsyncs a
+    new object's file before its atomic rename and, off native Windows, opens
+    and fsyncs the object's directory afterwards. ``sync=False`` is the fast
+    durability mode: it skips both fsyncs and the directory open, but still
+    writes through a temporary file in the object's directory and renames it
+    into place, so a process crash never leaves a partial object at its digest
+    path.
+    """
+
+    def __init__(self, root: str | Path, *, sync: bool = True):
         self.root = Path(root)
+        self.sync = sync
         self.root.mkdir(parents=True, exist_ok=True)
         self._metadata: dict[str, tuple[str, int]] = {}
 
@@ -141,13 +171,25 @@ class ObjectStore:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(payload)
                     stream.flush()
-                    os.fsync(stream.fileno())
+                    # The fast durability mode skips the file sync and the
+                    # directory open and sync below. The write and the atomic
+                    # rename stay: the rename is what keeps a process crash from
+                    # leaving a partial object at its digest path.
+                    if self.sync:
+                        os.fsync(stream.fileno())
                 os.replace(temporary, path)
-                directory = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                # Native Windows refuses to open a directory with ``os.open``,
+                # so the directory sync is skipped there alone. The file fsync
+                # above and the rename stay on every platform; the rename's
+                # durability on Windows rests on NTFS's metadata journal.
+                # Elsewhere the directory is opened and synced, and an error
+                # still propagates rather than being swallowed.
+                if self.sync and not _is_native_windows():
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
@@ -219,7 +261,14 @@ class ObjectStore:
 
 
 class PersistenceCoordinator:
-    def __init__(self, database: str | Path, objects: str | Path, *, read_only: bool = False):
+    def __init__(
+        self,
+        database: str | Path,
+        objects: str | Path,
+        *,
+        read_only: bool = False,
+        durability: Literal["durable", "fast"] = "durable",
+    ):
         """Open a workspace's database and object store.
 
         ``read_only`` opens the database with SQLite's own read-only flag and skips
@@ -227,7 +276,20 @@ class PersistenceCoordinator:
         what it inspects -- the evidence tools, which document themselves as
         reading only. The schema is still checked, so a workspace that would need
         migrating is reported rather than opened and silently rewritten.
+
+        ``durability`` selects the persistence mode, fixed when the coordinator
+        is constructed. ``"durable"`` (the default) fsyncs each new object's
+        file before its atomic rename and, off native Windows, fsyncs the
+        object's directory, and runs a writable connection at ``PRAGMA
+        synchronous=FULL``. ``"fast"`` skips those object fsyncs (and the
+        directory open) and runs it at ``PRAGMA synchronous=OFF``: a process
+        crash keeps every committed row and object, but an operating-system
+        crash or a power loss may lose or corrupt them. A read-only coordinator
+        sets no ``synchronous`` PRAGMA, whatever the mode.
         """
+        if durability not in {"durable", "fast"}:
+            raise ValueError(f"durability must be 'durable' or 'fast', not {durability!r}")
+        self.durability = durability
         self._lock = RLock()
         # Last reconstructed predecessor per (table, run). Choosing a storage
         # form needs the value the new record follows; rebuilding it from the
@@ -243,7 +305,7 @@ class PersistenceCoordinator:
         self._chain_cache: OrderedDict[tuple[str, str], tuple[tuple[int, str], dict[str, Any]]] = (
             OrderedDict()
         )
-        self.object_store = ObjectStore(objects)
+        self.object_store = ObjectStore(objects, sync=durability == "durable")
         if read_only:
             # SQLite's own read-only flag: a missing database is refused rather
             # than created, and no statement can write. The path is percent-encoded:
@@ -264,6 +326,12 @@ class PersistenceCoordinator:
         self._validate_schema()
         if not read_only:
             self.connection.execute("PRAGMA journal_mode=WAL")
+            # Set explicitly rather than relying on the SQLite build's default,
+            # and after WAL as SQLite requires of a synchronous-mode change. A
+            # read-only connection writes nothing and is left untouched.
+            self.connection.execute(
+                "PRAGMA synchronous=FULL" if durability == "durable" else "PRAGMA synchronous=OFF"
+            )
         for digest, media_type, size in self.connection.execute(
             "SELECT digest, media_type, size FROM objects"
         ):
@@ -359,6 +427,8 @@ class PersistenceCoordinator:
                     self._migration_10()
                 elif target == 11:
                     self._migration_11()
+                elif target == 12:
+                    self._migration_12()
                 self._validate_schema_version(target)
                 self.connection.execute(f"PRAGMA user_version = {target}")
                 self.connection.execute("COMMIT")
@@ -421,7 +491,7 @@ class PersistenceCoordinator:
                 artifact_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL,
                 payload_ref TEXT NOT NULL REFERENCES objects(digest)
             )""",
-            # Checkpoints are deferred (spec 12.2): the table is only migrated, never written.
+            # Checkpoints are not implemented: the table is only migrated, never written.
             """CREATE TABLE IF NOT EXISTS checkpoints (
                 checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                 payload_ref TEXT NOT NULL REFERENCES objects(digest), integrity_hash TEXT NOT NULL
@@ -558,7 +628,7 @@ class PersistenceCoordinator:
         )
 
     def _migration_4(self) -> None:
-        """Review finding 3/4: build records, idempotency, and lifecycle foreign keys."""
+        """Build records, idempotency, and lifecycle foreign keys."""
         self.connection.execute(
             """CREATE TABLE IF NOT EXISTS study_builds (
                 build_hash TEXT PRIMARY KEY NOT NULL,
@@ -579,12 +649,12 @@ class PersistenceCoordinator:
                 created_at TEXT NOT NULL
             )"""
         )
-        # Runs gain an optional relational experiment reference (finding 4).
+        # Runs gain an optional relational experiment reference.
         if "experiment_id" not in self._table_columns("runs"):
             self.connection.execute("ALTER TABLE runs ADD COLUMN experiment_id TEXT")
 
     def _migration_5(self) -> None:
-        """Finding 4 residual: experiments gain a relational build reference."""
+        """Experiments gain a relational build reference."""
         if "build_hash" not in self._table_columns("experiments"):
             self.connection.execute(
                 """ALTER TABLE experiments ADD COLUMN build_hash TEXT
@@ -592,7 +662,7 @@ class PersistenceCoordinator:
             )
 
     def _migration_6(self) -> None:
-        """Finding 4: rebuild runs and process_instances with lifecycle foreign keys.
+        """Rebuild runs and process_instances with lifecycle foreign keys.
 
         The migration runner wraps this call in one transaction.
         """
@@ -685,6 +755,16 @@ class PersistenceCoordinator:
             )"""
         )
 
+    def _migration_12(self) -> None:
+        """Objects may hold their payload inline in SQLite (d23).
+
+        Additive and idempotent: the column is nullable, so every existing row
+        keeps a NULL content and is read from its file exactly as before, and no
+        object file is moved or converted.
+        """
+        if "content" not in self._table_columns("objects"):
+            self.connection.execute("ALTER TABLE objects ADD COLUMN content BLOB")
+
     def _validate_schema(self) -> None:
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version != _SCHEMA_VERSION:
@@ -700,6 +780,7 @@ class PersistenceCoordinator:
                 "digest": ("TEXT", primary_key_not_null, 1),
                 "media_type": ("TEXT", 1, 0),
                 "size": ("INTEGER", 1, 0),
+                **({"content": ("BLOB", 0, 0)} if version >= 12 else {}),
             },
             "events": {
                 "event_id": ("TEXT", primary_key_not_null, 1),
@@ -905,10 +986,14 @@ class PersistenceCoordinator:
             raise ValueError("RUN_ID: artifact run IDs must match event and state run ID")
         event_bytes = self._event_bytes(event)
         commit_hash = self._commit_hash(event, state, artifacts)
-        artifact_refs = [
-            (a["artifact_id"], a["run_id"], self.object_store.put(a["payload"])) for a in artifacts
+        # A payload at or above the limit is a file, written and synced before
+        # the transaction that names it. A smaller one is written inside that
+        # transaction, into objects.content, so SQLite's one commit sync covers
+        # it and it costs no fsync of its own (d23). The row lookup happens
+        # before BEGIN here only to keep a large artifact's file ahead of it.
+        artifact_objects = [
+            (a["artifact_id"], a["run_id"], *self._prepare_object(a["payload"])) for a in artifacts
         ]
-        refs = [ref for _, _, ref in artifact_refs]
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             current = self.connection.execute(
@@ -960,16 +1045,19 @@ class PersistenceCoordinator:
             state_form, state_payload = self._encode_state_for_storage(
                 str(state["run_id"]), int(current), state["payload"]
             )
-            state_object = self.object_store.put(state_payload)
+            state_object, state_content = self._prepare_object(state_payload)
             # STH-010: the same reasoning applies to the event ledger — the
             # predecessor must be the event this commit actually follows.
             event_form, event_payload = self._encode_event_for_storage(
                 str(event["run_id"]), event_bytes
             )
-            event_object = self.object_store.put(event_payload, "application/json")
-            refs = [*refs, state_object, event_object]
-            for ref in refs:
-                self._record_object(ref)
+            event_object, event_content = self._prepare_object(event_payload, "application/json")
+            for ref, content in [
+                *((ref, content) for _id, _run, ref, content in artifact_objects),
+                (state_object, state_content),
+                (event_object, event_content),
+            ]:
+                self._record_object(ref, content)
             inserted_event = self.connection.execute(
                 """INSERT INTO events(
                        event_id, run_id, kind, payload_ref, event_hash, commit_hash, form
@@ -995,7 +1083,10 @@ class PersistenceCoordinator:
             self.connection.executemany(
                 """INSERT INTO artifacts(artifact_id, run_id, payload_ref)
                    VALUES (?, ?, ?)""",
-                [(artifact_id, run_id, ref.digest) for artifact_id, run_id, ref in artifact_refs],
+                [
+                    (artifact_id, run_id, ref.digest)
+                    for artifact_id, run_id, ref, _content in artifact_objects
+                ],
             )
             self.connection.execute("COMMIT")
             # The rows this commit wrote, known inside its own transaction. Read
@@ -1027,15 +1118,49 @@ class PersistenceCoordinator:
         if self.connection.in_transaction:
             self.connection.execute("ROLLBACK")
 
-    def _record_object(self, ref: ObjectRef) -> None:
+    def _prepare_object(
+        self, payload: bytes, media_type: str = "application/octet-stream"
+    ) -> tuple[ObjectRef, bytes | None]:
+        """Where a payload is stored, and its inline bytes when it goes inline.
+
+        An object already addressed by the payload's digest keeps the storage it
+        was recorded with and is added again as nothing; only a digest with no
+        row is written. A payload shorter than ``_INLINE_OBJECT_LIMIT`` is
+        returned with its bytes, for the caller to insert into
+        ``objects.content`` inside the commit's transaction. A longer one is
+        written as a file now -- its file and directory are fsynced by
+        ``ObjectStore.put`` -- and returned with no content, so it is durable
+        before the transaction that names it.
+        """
+        if not isinstance(payload, bytes):
+            raise ValueError("payload must be bytes")
+        digest = hashlib.sha256(payload).hexdigest()
+        existing = self.connection.execute(
+            "SELECT media_type, size FROM objects WHERE digest = ?", (digest,)
+        ).fetchone()
+        if existing is not None:
+            if (existing[0], int(existing[1])) != (media_type, len(payload)):
+                raise ValueError(f"object metadata conflicts with existing digest {digest}")
+            return ObjectRef(digest, media_type, len(payload)), None
+        if len(payload) < _INLINE_OBJECT_LIMIT:
+            return ObjectRef(digest, media_type, len(payload)), payload
+        return self.object_store.put(payload, media_type), None
+
+    def _record_object(self, ref: ObjectRef, content: bytes | None = None) -> None:
         existing = self.connection.execute(
             "SELECT media_type, size FROM objects WHERE digest = ?", (ref.digest,)
         ).fetchone()
         if existing is None:
-            self.connection.execute(
-                "INSERT INTO objects(digest, media_type, size) VALUES (?, ?, ?)",
-                (ref.digest, ref.media_type, ref.size),
-            )
+            if content is None:
+                self.connection.execute(
+                    "INSERT INTO objects(digest, media_type, size) VALUES (?, ?, ?)",
+                    (ref.digest, ref.media_type, ref.size),
+                )
+            else:
+                self.connection.execute(
+                    "INSERT INTO objects(digest, media_type, size, content) VALUES (?, ?, ?, ?)",
+                    (ref.digest, ref.media_type, ref.size, content),
+                )
         elif existing != (ref.media_type, ref.size):
             raise ValueError(f"object metadata conflicts with existing digest {ref.digest}")
 
@@ -1144,12 +1269,25 @@ class PersistenceCoordinator:
         )
 
     def _read_object(self, digest: str) -> bytes:
+        """An object's bytes, from ``objects.content`` or from its file.
+
+        Both forms are verified against the digest and size the row records, so
+        a damaged inline object fails exactly as a damaged file does. A row with
+        a NULL content is a file object, written by this version or by an older
+        one.
+        """
         metadata = self.connection.execute(
-            "SELECT media_type, size FROM objects WHERE digest = ?", (digest,)
+            "SELECT media_type, size, content FROM objects WHERE digest = ?", (digest,)
         ).fetchone()
         if metadata is None:
             raise ValueError(f"IDEMPOTENCY: referenced object {digest} is missing")
-        return self.object_store.get(ObjectRef(digest, metadata[0], metadata[1]))
+        media_type, size, content = metadata
+        if content is not None:
+            data = bytes(content)
+            if len(data) != int(size) or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError(f"integrity check failed for object {digest}")
+            return data
+        return self.object_store.get(ObjectRef(digest, media_type, int(size)))
 
     def create_study(self, study: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -2528,8 +2666,8 @@ class PersistenceCoordinator:
     def backup_to(self, destination: str | Path) -> Path:
         """Back up the database and the object store it refers to (M5).
 
-        The database is copied with SQLite's safe backup API; the payloads its
-        events, states and artifacts reference live in the object store, so those
+        The database is copied with SQLite's safe backup API, so a payload kept
+        inline in ``objects.content`` travels in it. The payloads recorded as
         files are copied beside it into ``<destination>.objects``. A database
         backup alone restores records whose evidence is missing. Restore by
         placing the two at ``.genesis/genesis.db`` and ``.genesis/objects``.

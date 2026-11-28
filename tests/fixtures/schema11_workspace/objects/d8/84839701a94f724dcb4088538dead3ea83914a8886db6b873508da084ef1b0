@@ -1,0 +1,1 @@
+{"fields":{"population":{"op":"patch","patch":{"fields":{"agent-3":{"op":"patch","patch":{"fields":{"score":{"op":"replace","value":6},"seen":{"items":["item-3"],"op":"append"}}}}}}},"round":{"op":"replace","value":3}}}

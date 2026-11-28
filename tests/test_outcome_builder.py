@@ -215,7 +215,7 @@ def test_state_and_lineage_sources_are_exposed(tmp_path) -> None:
 
 
 def test_service_enforces_declared_outcome_output_schema(tmp_path) -> None:
-    """Finding 9: outcome rows must satisfy declared output_schema."""
+    """Outcome rows must satisfy declared output_schema."""
     import pytest
 
     from genesis.service import GenesisService
@@ -299,7 +299,7 @@ def test_service_enforces_declared_outcome_output_schema(tmp_path) -> None:
 
 
 def test_outcome_join_is_expressible_in_specification(tmp_path) -> None:
-    """Finding 5: OutcomeSpec accepts join; the evaluator resolves joined sources."""
+    """OutcomeSpec accepts join; the evaluator resolves joined sources."""
     from genesis.service import GenesisService
 
     workspace = tmp_path / "workspace"
@@ -350,7 +350,7 @@ def test_outcome_join_is_expressible_in_specification(tmp_path) -> None:
 
 
 def test_outcome_consumes_declared_artifact_values(tmp_path) -> None:
-    """Finding 5: declared artifacts (payload.value) feed the artifacts source."""
+    """Declared artifacts (payload.value) feed the artifacts source."""
     from genesis.service import GenesisService
 
     workspace = tmp_path / "workspace"
@@ -503,7 +503,7 @@ def test_duckdb_aggregate_path_matches_engine(tmp_path, monkeypatch) -> None:
 
 
 def test_join_is_used_unconditionally_and_cardinality_is_exact(tmp_path) -> None:
-    """Finding 1: declared joins drive evaluation even when 'events' exists."""
+    """Declared joins drive evaluation even when 'events' exists."""
     from genesis.service import GenesisService
 
     workspace = tmp_path / "workspace"
@@ -560,7 +560,7 @@ def test_join_is_used_unconditionally_and_cardinality_is_exact(tmp_path) -> None
 
 
 def test_join_with_empty_right_side_produces_zero_rows(tmp_path) -> None:
-    """Finding 1: an inner join over an empty right side yields no rows."""
+    """An inner join over an empty right side yields no rows."""
     from genesis.service import GenesisService
 
     workspace = tmp_path / "workspace"

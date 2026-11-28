@@ -21,7 +21,7 @@ def _codes(plan) -> set[str]:
 
 
 def test_unbound_declarations_are_annotations_not_operational() -> None:
-    """Spec §6.3: old prose without an execution binding must not become executable."""
+    """Old prose without an execution binding must not become executable."""
     plan = compile_theory_execution(
         {
             "relations": [{"from": "a", "to": "b", "relation": "informs"}],
@@ -67,7 +67,7 @@ def test_precedence_binding_adds_schedule_edge() -> None:
 
 
 def test_feedback_context_state_binding_is_executable() -> None:
-    """F2+: a state-source feedback binding with an initial policy resolves
+    """A state-source feedback binding with an initial policy resolves
     into an executable plan (the runtime injects prior-round state)."""
     plan = compile_theory_execution(
         {
@@ -128,7 +128,7 @@ def test_feedback_context_state_binding_is_executable() -> None:
 
 
 def test_feedback_context_non_state_source_is_rejected() -> None:
-    """F2+: only prior-round state snapshots are executable; other sources
+    """Only prior-round state snapshots are executable; other sources
     (artifacts/events) stay annotations and fail loudly if executable."""
     plan = compile_theory_execution(
         {
@@ -316,7 +316,7 @@ def test_unknown_process_and_unsupported_kind_fail_visibly() -> None:
 
 
 def test_plan_is_versioned_and_serializable() -> None:
-    # F2+: executable state-feedback bindings serialize into the plan's
+    # Executable state-feedback bindings serialize into the plan's
     # feedback_bindings record (with slot, lag, initial policy).
     plan = compile_theory_execution(
         {
@@ -353,14 +353,14 @@ def test_plan_is_versioned_and_serializable() -> None:
 
 
 # ---------------------------------------------------------------------------
-# F2 (effect level): theory precedence must control actual scheduling order
+# Theory precedence must control actual scheduling order
 # ---------------------------------------------------------------------------
 
 
 def test_theory_precedence_edge_controls_runtime_schedule(
     tmp_path: Path,
 ) -> None:
-    """F2: theory precedence must change which process runs first."""
+    """Theory precedence must change which process runs first."""
     from genesis.compiler import StudyCompiler
     from genesis.runtime import (
         ContextEngine,
@@ -475,7 +475,7 @@ def _yaml_dump(value):
 
 
 def test_positive_lag_precedence_is_executable() -> None:
-    """F2+: a positive-lag precedence binding resolves into the plan (the
+    """A positive-lag precedence binding resolves into the plan (the
     scheduler enforces the delay natively), never silently dropped."""
     plan = compile_theory_execution(
         {

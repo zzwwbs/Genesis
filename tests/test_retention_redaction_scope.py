@@ -120,6 +120,8 @@ def test_the_purge_keeps_the_record_of_an_object_something_else_still_names(
             "SELECT COUNT(*) FROM objects WHERE digest = ?", (old_ref,)
         ).fetchone()[0]
         assert kept == 1
-        assert (store.object_store.root / old_ref[:2] / old_ref[2:]).is_file()
+        # Kept as the object it was stored as: a file, or inline in objects.content
+        # since schema 12 (Issue #42). Either way it still reads back and verifies.
+        assert store._read_object(old_ref) == payload
     finally:
         store.close()

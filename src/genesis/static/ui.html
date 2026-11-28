@@ -1359,7 +1359,7 @@
         const run = selectedRun();
         let preview_token;
         if (mode === 'partial' || mode === 'branch') {
-          // F7: fetch the preview first and REQUIRE an explicit Execute
+          // Fetch the preview first and REQUIRE an explicit Execute
           // confirmation. The researcher must inspect the effective
           // intervention and warnings before any execution happens.
           const previewBody = {mode, justification};

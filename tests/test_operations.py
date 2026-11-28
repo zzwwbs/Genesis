@@ -128,7 +128,7 @@ def test_retained_objects_survive_split_into_two_services(tmp_path: Path) -> Non
     service.close()
     reopened = GenesisService(tmp_path / "workspace")
     try:
-        assert reopened.persistence.schema_version() == 11
+        assert reopened.persistence.schema_version() == 12
         assert reopened.trace_run("ops-run")
     finally:
         reopened.close()
@@ -249,7 +249,7 @@ def test_retention_policy_purges_raw_responses_from_exports(tmp_path: Path) -> N
 
 
 def test_preflight_or_setup_failure_marks_run_failed(tmp_path: Path) -> None:
-    """Finding 7: setup failures after transition never leave the run 'running'."""
+    """Setup failures after transition never leave the run 'running'."""
     import pytest
 
     workspace = tmp_path / "workspace"

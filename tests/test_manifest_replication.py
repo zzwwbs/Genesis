@@ -127,7 +127,10 @@ def test_parallel_protocol_preserves_per_run_scheduling_semantics(tmp_path: Path
     service = GenesisService(workspace)
     try:
         sequential = service.execute_protocol("experiment-1", replications=2)
-        assert sequential["status"] == "completed"
+        assert sequential["status"] == "completed", (
+            f"protocol status {sequential['status']!r}; "
+            f"failures={sequential['failures']!r}; paused_runs={sequential['paused_runs']!r}"
+        )
         sequential_signatures = {
             run_id: [
                 (event.get("kind"), event.get("process_id"), event.get("phase"))
@@ -146,7 +149,10 @@ def test_parallel_protocol_preserves_per_run_scheduling_semantics(tmp_path: Path
         parallel = service.execute_protocol(
             "experiment-2", parallel=True, max_workers=4, replications=2
         )
-        assert parallel["status"] == "completed"
+        assert parallel["status"] == "completed", (
+            f"protocol status {parallel['status']!r}; "
+            f"failures={parallel['failures']!r}; paused_runs={parallel['paused_runs']!r}"
+        )
         assert len(parallel["runs"]) == len(sequential["runs"])
         for run_id in parallel["runs"]:
             events = service.trace_run(run_id)
@@ -180,7 +186,10 @@ def test_parallel_protocol_process_pool_preserves_semantics(tmp_path: Path) -> N
         result = service.execute_protocol(
             "experiment-3", parallel=True, max_workers=2, worker_kind="process", replications=2
         )
-        assert result["status"] == "completed"
+        assert result["status"] == "completed", (
+            f"protocol status {result['status']!r}; "
+            f"failures={result['failures']!r}; paused_runs={result['paused_runs']!r}"
+        )
         assert len(result["runs"]) == 4
         for trial_id in result["runs"]:
             run = service.get_run(trial_id)
@@ -219,7 +228,7 @@ def test_process_pool_rejects_executor_overrides(tmp_path: Path) -> None:
 
 
 def test_manifest_keeps_compile_time_package_version_for_old_builds(tmp_path: Path) -> None:
-    """Finding 1: executing an older build never adopts the latest package version."""
+    """Executing an older build never adopts the latest package version."""
     workspace = _setup(tmp_path)
     service = GenesisService(workspace)
     try:
@@ -245,7 +254,7 @@ def test_manifest_keeps_compile_time_package_version_for_old_builds(tmp_path: Pa
 def test_cli_style_run_without_study_id_still_records_package_identity(
     tmp_path: Path,
 ) -> None:
-    """Finding 1: CLI-created runs (build path only) freeze package identity."""
+    """CLI-created runs (build path only) freeze package identity."""
     workspace = _setup(tmp_path)
     service = GenesisService(workspace)
     try:

@@ -175,8 +175,9 @@ def test_dispatch_and_commit_order_are_recorded_and_persisted(tmp_path: Path) ->
     payload_ref = persistence.connection.execute(
         "SELECT payload_ref FROM events WHERE run_id = ?", ("run-1",)
     ).fetchone()[0]
-    event_path = persistence.object_store.root / payload_ref[:2] / payload_ref[2:]
-    event = json.loads(event_path.read_text())
+    # Read through the store: since schema 12 a small payload is held in
+    # objects.content rather than a file (Issue #42).
+    event = json.loads(persistence._read_object(payload_ref))
     assert event["dispatch_order"] == 1
     assert event["commit_order"] == 1
     persistence.close()
@@ -274,8 +275,9 @@ def test_executor_exception_is_persisted_as_failed_attempt(tmp_path: Path) -> No
     payload_ref = persistence.connection.execute(
         "SELECT payload_ref FROM events WHERE run_id = ?", ("run-1",)
     ).fetchone()[0]
-    path = persistence.object_store.root / payload_ref[:2] / payload_ref[2:]
-    event = json.loads(path.read_text())
+    # Read through the store: since schema 12 a small payload is held in
+    # objects.content rather than a file (Issue #42).
+    event = json.loads(persistence._read_object(payload_ref))
     assert event["kind"] == "process_failed"
     assert event["classification"] == "executor_exception"
     persistence.close()

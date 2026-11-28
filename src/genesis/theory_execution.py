@@ -4,7 +4,7 @@ Researchers approve explicit operational bindings; the compiler translates a
 small supported set and reports coverage. Nothing in this module interprets
 theory prose as executable mathematics: declarations without an explicit
 ``execution`` binding are classified as annotations and only recorded in the
-coverage report (spec §6.1, §6.3).
+coverage report.
 """
 
 from __future__ import annotations

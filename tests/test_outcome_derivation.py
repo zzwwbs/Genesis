@@ -278,12 +278,12 @@ def test_service_evaluates_outcomes_over_declared_datasets(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# F4 (effect): events counted exactly once, no derived-row double counting
+# Events counted exactly once, no derived-row double counting
 # ---------------------------------------------------------------------------
 
 
 def test_outcome_counts_raw_events_exactly_once(tmp_path: Path) -> None:
-    """F4: an outcome over events counts each raw event exactly once."""
+    """An outcome over events counts each raw event exactly once."""
     from genesis.service import GenesisService
 
     service = GenesisService(tmp_path / "workspace")
@@ -345,12 +345,12 @@ def test_outcome_counts_raw_events_exactly_once(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F5 (effect): state datasets receive dict-shaped snapshots and read the value
+# State datasets receive dict-shaped snapshots and read the value
 # ---------------------------------------------------------------------------
 
 
 def test_state_dataset_reads_final_snapshot_value(tmp_path: Path) -> None:
-    """F5: a final-state dataset must yield the last snapshot's field value."""
+    """A final-state dataset must yield the last snapshot's field value."""
     from genesis.service import GenesisService
 
     service = GenesisService(tmp_path / "workspace")
@@ -418,12 +418,12 @@ def test_state_dataset_reads_final_snapshot_value(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F12 (effect): conditional/with_field pass the Pydantic package model
+# conditional/with_field pass the Pydantic package model
 # ---------------------------------------------------------------------------
 
 
 def test_conditional_and_with_field_pass_the_model() -> None:
-    """F12: OutcomeDatasetField must accept the engine's condition/with_field."""
+    """OutcomeDatasetField must accept the engine's condition/with_field."""
     from genesis.specification.models import OutcomeDatasetField
 
     conditional = OutcomeDatasetField.model_validate(
@@ -449,12 +449,12 @@ def test_conditional_and_with_field_pass_the_model() -> None:
 
 
 # ---------------------------------------------------------------------------
-# F8 (effect): each_completed_round = final snapshot per round, not per commit
+# each_completed_round = final snapshot per round, not per commit
 # ---------------------------------------------------------------------------
 
 
 def test_each_completed_round_selects_final_snapshot_per_round() -> None:
-    """F8: multiple state commits within one phase yield one round observation."""
+    """Multiple state commits within one phase yield one round observation."""
     from genesis.outcome_plan import materialize_datasets
 
     state_rows = [
@@ -477,7 +477,7 @@ def test_each_completed_round_selects_final_snapshot_per_round() -> None:
 
 
 def test_each_completed_round_collapses_service_state_commits(tmp_path: Path) -> None:
-    """F8 (production wiring): two processes committing state in one phase must
+    """Two processes committing state in one phase must
     yield ONE round observation through the service, without injecting _round
     manually (regression: events must carry state_version)."""
     from genesis.runtime import ProcessResult
@@ -561,15 +561,15 @@ def test_each_completed_round_collapses_service_state_commits(tmp_path: Path) ->
         service.close()
 
 
-# F4 (effect): a phase with a failed/active/skipped process is not a
+# A phase with a failed/active/skipped process is not a
 # completed round and must not yield an observation.
 # ---------------------------------------------------------------------------
 
 
 def test_each_completed_round_drops_failed_phase_rows() -> None:
-    """F4: state snapshots tagged with the incomplete-round sentinel are
+    """State snapshots tagged with the incomplete-round sentinel are
     excluded from each_completed_round, so a failed/active phase contributes
-    no observation (spec: completed rounds only)."""
+    no observation."""
     from genesis.outcome_plan import _INCOMPLETE_ROUND, materialize_datasets
 
     state_rows = [
@@ -594,7 +594,7 @@ def test_each_completed_round_drops_failed_phase_rows() -> None:
 
 
 def test_each_completed_round_excludes_failed_phase_through_service(tmp_path: Path) -> None:
-    """F4 (production wiring): when a process fails in a phase, evaluate_outcomes
+    """When a process fails in a phase, evaluate_outcomes
     must not count that phase as a completed round."""
     from genesis.runtime import ProcessResult
     from genesis.service import GenesisService

@@ -25,7 +25,7 @@ from genesis.execution_manifest import has_symlink
 
 BUNDLE_VERSION = 1
 
-# The capability vocabulary (spec §4.2). Each is individually evaluated.
+# The capability vocabulary. Each is individually evaluated.
 CAPABILITY_ORDER = (
     "inspect",
     "read_outcome_snapshot",
@@ -66,7 +66,7 @@ def evaluate_capabilities(
     """Individually evaluate every capability with missing prerequisites.
 
     A bundle may support reexecution without exact recorded replay when
-    provider responses were not retained, and vice versa (spec §4.2).
+    provider responses were not retained, and vice versa.
     """
     capabilities: list[dict[str, Any]] = []
 
@@ -331,7 +331,7 @@ def _media_type(path: Path) -> str:
 
 
 def publish_bundle(staging: Path, destination: Path) -> None:
-    """Atomically publish a fully written bundle within one filesystem (spec §4.3).
+    """Atomically publish a fully written bundle within one filesystem.
 
     Refuses to overwrite an existing destination by default; never merges into
     an old directory and leaves stale files behind.

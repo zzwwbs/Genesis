@@ -241,6 +241,10 @@ def _expected_version(value: str | None) -> int:
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 _WILDCARD_HOSTS = {"0.0.0.0", "::"}
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# Sec-Fetch-Site values a browser uses for a request another site made, which it
+# protects from being set by a page. "same-site" is another origin on this machine.
+_OTHER_SITE_FETCH_SITES = {"cross-site", "same-site"}
 
 
 def _host_name(host_header: str) -> str:
@@ -278,15 +282,21 @@ def create_app(
         host = request.headers.get("host", "")
         if _host_name(host) not in allowed_hosts:
             return _error("FORBIDDEN_HOST", "request is not addressed to this machine", 421)
-        origin = request.headers.get("origin")
-        if (
-            origin is not None
-            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
-            and origin != f"{request.url.scheme}://{host}"
-        ):
-            return _error(
-                "FORBIDDEN_ORIGIN", "write requests must come from this server's own page", 403
-            )
+        if request.method in _WRITE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                if origin != f"{request.url.scheme}://{host}":
+                    return _error(
+                        "FORBIDDEN_ORIGIN",
+                        "write requests must come from this server's own page",
+                        403,
+                    )
+            elif (
+                request.headers.get("sec-fetch-site", "").strip().lower() in _OTHER_SITE_FETCH_SITES
+            ):
+                return _error(
+                    "FORBIDDEN_ORIGIN", "write requests must come from this server's own page", 403
+                )
         return await call_next(request)
 
     @app.middleware("http")

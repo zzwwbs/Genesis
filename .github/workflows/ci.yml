@@ -2,10 +2,24 @@ name: CI
 
 on:
   push:
+    branches: [main, dev]
+    tags: ['milestone/*']
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 jobs:
   test:
+    # The public repository runs on every push to main and its pull requests,
+    # which costs no Actions quota. The private development repository runs only
+    # when started by hand or when a `milestone/<id>` tag is pushed on the commit
+    # that completes a milestone: open-orch's local-check already checks every
+    # slice head and merge commit, and hosted runs of a private repository spend
+    # the account's shared quota.
+    if: >-
+      github.repository == 'zzwwbs/Genesis'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/milestone/'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

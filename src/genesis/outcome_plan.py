@@ -557,7 +557,7 @@ def materialize_datasets(
             # The service supplies state history as dict-shaped snapshots
             # (with a state_version key); tolerate legacy (version, snapshot)
             # tuple entries as well. Unpacking a dict as a tuple is a
-            # shape error, not a valid empty row (F5 fix).
+            # shape error, not a valid empty row.
             def _snapshot(entry: Any) -> Mapping[str, Any] | None:
                 if isinstance(entry, Mapping):
                     return entry
@@ -601,14 +601,14 @@ def materialize_datasets(
                 if chosen is not _NO_ROW and chosen is not None:
                     rows.append(chosen)
             elif snapshot == "each_completed_round":
-                # F8: keep the FINAL committed snapshot of each completed
+                # Keep the FINAL committed snapshot of each completed
                 # round, not one row per state commit (a phase may contain
                 # several process invocations). Rows annotated with a
                 # ``_round`` phase collapse to the last snapshot of that
                 # phase; unannotated rows are each treated as their own round.
                 # Rows marked with the ``_INCOMPLETE_ROUND`` sentinel come
                 # from a phase in which no round completed (a process failed,
-                # was left active, or was skipped) and are dropped (F4).
+                # was left active, or was skipped) and are dropped.
                 round_rows: dict[Any, dict[str, Any]] = {}
                 field = str(source.get("state") or "")
                 for entry in state_rows:

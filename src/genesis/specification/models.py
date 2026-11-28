@@ -375,7 +375,7 @@ class TheoryProcessMapping(StrictModel):
 
 
 class TheoryExecutionBinding(StrictModel):
-    """An explicit researcher-approved operational binding (spec §6.1).
+    """An explicit researcher-approved operational binding.
 
     Every executable declaration must name one supported kind; ``annotation``
     is the only nonexecutable classification and is reported in the theory
@@ -623,7 +623,7 @@ class ProtocolSpec(CanonicalArtifact):
 
 
 class OutcomeDatasetSource(StrictModel):
-    """Typed source of one named outcome dataset (spec §7.1).
+    """Typed source of one named outcome dataset.
 
     ``events`` reads a nested record list from a dotted path on committed
     events (e.g. ``state_delta.analytics``); ``artifacts`` reads retained

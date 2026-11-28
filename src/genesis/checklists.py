@@ -1,7 +1,7 @@
 """AW-02: persisted elicitation checklists and deterministic completion rules.
 
 Checklist items translate the three-layer research design decisions into
-explicit workflow state (Section 6 of the main specification). Statuses are
+explicit workflow state. Statuses are
 evaluated deterministically from the canonical package; the researcher may
 override statuses, and finalisation fails while required items are unresolved.
 """

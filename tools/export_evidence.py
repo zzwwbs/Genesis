@@ -34,15 +34,27 @@ RUN_ID = "pilot-large-gate-3"
 
 
 def objs(digest: str):
-    for cand in (
-        WORKSPACE / ".genesis" / "objects" / digest[:2] / digest[2:],
-        WORKSPACE / ".genesis" / "objects" / digest,
-    ):
+    """An object's JSON value, read the way the coordinator reads it.
+
+    Since schema 12 a payload under the object store's limit lives in
+    ``objects.content`` with no file, so a direct file read would silently lose
+    an artifact from a regenerated evidence pack (Issue #42). Reading through
+    ``PersistenceCoordinator`` resolves inline and file objects alike, verifying
+    each against its digest.
+    """
+    from genesis.persistence import PersistenceCoordinator
+
+    database = WORKSPACE / ".genesis" / "genesis.db"
+    if not database.is_file():
+        return None
+    try:
+        store = PersistenceCoordinator(database, WORKSPACE / ".genesis" / "objects", read_only=True)
         try:
-            return json.loads(cand.read_text())
-        except Exception:
-            continue
-    return None
+            return json.loads(store._read_object(digest))
+        finally:
+            store.close()
+    except Exception:
+        return None
 
 
 def _clear_owned_outputs() -> None:

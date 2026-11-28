@@ -186,7 +186,7 @@ def test_accept_draft_rejects_unknown_fields(tmp_path: Path) -> None:
 
 
 def test_specification_patch_is_typed_and_deterministically_validated() -> None:
-    """Finding 8: patches are model-validated; bad paths and empty ops fail."""
+    """Patches are model-validated; bad paths and empty ops fail."""
     import pytest
 
     from genesis.service import GenesisService, SpecificationPatch

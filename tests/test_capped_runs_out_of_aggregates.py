@@ -1,12 +1,14 @@
-"""A cell its event cap stopped is not a result (Issue #3, plan decision d6).
+"""A cell its event cap stopped is not a result.
 
-Found by the 2026-11-21 review of 4622d76: when a run stops on ``max_events``
-it is still moved to ``completed`` with ``stopped_by`` recorded on an execution,
-and a protocol's cross-run aggregates read it as a finished cell. Its numbers
-count what it managed before the cap, so they could read as a treatment effect.
+When a run stops on ``max_events`` it is still moved to ``completed`` with
+``stopped_by`` recorded on an execution, but its cell is left out of the
+protocol's cross-run aggregates and listed under ``capped_runs``. Its numbers
+count what it managed before the cap, so averaging them in would read as a
+treatment effect.
 
-These sit beside ``test_a_cell_that_failed_is_not_averaged_as_if_it_finished``
-in ``tests/test_results_say_what_the_run_did.py`` and use the same ``_service``.
+These complement ``test_a_cell_that_failed_is_not_averaged_as_if_it_finished``
+in ``tests/test_results_say_what_the_run_did.py`` and use the ``_service`` helper
+from ``tests/test_run_interruption.py``.
 """
 
 from __future__ import annotations
@@ -17,9 +19,8 @@ from typing import Any
 from genesis.service import GenesisService
 from tests.test_run_interruption import _service
 
-# A cell its event cap stopped (2026-11-21 review of 4622d76, plan decision d6):
-# the run is moved to completed, but its numbers count what it managed before
-# the cap, not what the study would have produced.
+# A cell its event cap stopped is still moved to completed, but its numbers count
+# only what it managed before the cap, so it is kept out of the aggregates.
 CELLS = ("run-policy-strict-1", "run-policy-lenient-1")
 
 

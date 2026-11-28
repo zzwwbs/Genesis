@@ -504,7 +504,7 @@ def test_third_theory_template_loads_without_python_changes(tmp_path: Path) -> N
 
 
 def test_compiled_processes_carry_theory_function(tmp_path: Path) -> None:
-    """Review finding 8: theory mappings surface on compiled process records."""
+    """Theory mappings surface on compiled process records."""
     import json
 
     source = _vsr_package(tmp_path)
@@ -517,7 +517,7 @@ def test_compiled_processes_carry_theory_function(tmp_path: Path) -> None:
 
 
 def test_generative_output_without_usable_schema_fails(tmp_path: Path) -> None:
-    """Finding 8: generative outputs require a usable schema file."""
+    """Generative outputs require a usable schema file."""
     theory = {
         **VSR_THEORY,
         "process_mappings": [{"process": "formulate-strategy", "theory_function": "variation"}],

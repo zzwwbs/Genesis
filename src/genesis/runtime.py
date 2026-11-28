@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import product
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from genesis.information_timing import (
     COMPOSABLE_OPS,
@@ -62,6 +62,46 @@ def _freeze(value: Any) -> Any:
     return value
 
 
+class _ReadOnlyState(dict[str, Any]):
+    """A state mapping that refuses every in-place change.
+
+    The shared state snapshot hands these out, and its lists are tuples, so a
+    reader meets a ``TypeError`` or ``AttributeError`` at every depth. It is a
+    ``dict`` subclass rather than a ``MappingProxyType`` because
+    ``json.dumps`` writes it exactly as it writes the plain state; a proxy is
+    not serializable and would change the recorded bytes.
+    """
+
+    def _readonly(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError("the shared state snapshot is read-only")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    __ior__ = _readonly
+    clear = _readonly
+    pop = _readonly
+    popitem = _readonly
+    setdefault = _readonly
+    update = _readonly
+
+
+def _freeze_state(value: Any) -> Any:
+    """Copy ``value`` once into the read-only containers of a shared snapshot.
+
+    Mappings become ``_ReadOnlyState``, lists and tuples become tuples, sets
+    become frozensets, and every leaf is deep-copied. The copy is independent
+    of the state it came from, so a later in-place change on that state cannot
+    reach a snapshot already handed out.
+    """
+    if isinstance(value, Mapping):
+        return _ReadOnlyState({key: _freeze_state(item) for key, item in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_state(item) for item in value)
+    if isinstance(value, set | frozenset):
+        return frozenset(_freeze_state(item) for item in value)
+    return copy.deepcopy(value)
+
+
 def _plain(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {k: _plain(v) for k, v in value.items()}
@@ -73,12 +113,15 @@ def _plain(value: Any) -> Any:
 class _FrozenEventHistory(tuple[Mapping[str, Any], ...]):
     """A history tuple whose entries the runtime has already deep-frozen.
 
-    Only ``RunController`` builds one, when it appends an event to its history
-    and when it hands a history to an invocation. ``ProcessInvocation`` reuses
-    these entries as they are, so an event is frozen once rather than once per
-    invocation. Anything else a caller passes -- plain dicts, lists, or its own
-    ``MappingProxyType`` -- is not this type and is deep-frozen entry by entry,
-    so a later change to a caller's objects cannot reach the invocation.
+    ``RunController`` builds one when it hands its history to an invocation and
+    when it opens a batch view, and appends already-frozen events to its own
+    history as they arrive. ``ProcessInvocation.__post_init__`` builds one when
+    it deep-freezes a history that is not already of this type.
+    ``ProcessInvocation`` reuses these entries as they are, so an event is
+    frozen once rather than once per invocation. Anything else a caller passes
+    -- plain dicts, lists, or its own ``MappingProxyType`` -- is not this type
+    and is deep-frozen entry by entry, so a later change to a caller's objects
+    cannot reach the invocation.
     """
 
 
@@ -312,9 +355,12 @@ def expand_actor_instances(
 def _evaluate_predicate(predicate: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
     if not isinstance(predicate, Mapping):
         raise ValueError("condition predicate must be a mapping")
-    actual = _resolve_path(state, str(predicate.get("path", "")))
+    # A shared snapshot holds tuples where the plain state holds lists, so the
+    # two values are thawed at the comparison rather than comparing a tuple to
+    # the plain list the declaration carries.
+    actual = _plain(_resolve_path(state, str(predicate.get("path", ""))))
     operator = predicate.get("op", "eq")
-    expected = predicate.get("value")
+    expected = _plain(predicate.get("value"))
     operations: dict[str, Callable[[Any, Any], bool]] = {
         "eq": lambda left, right: left == right,
         "ne": lambda left, right: left != right,
@@ -718,7 +764,10 @@ class ContextEngine:
             if not isinstance(predicate, Mapping):
                 raise ValueError("context availability predicate must be a mapping")
             namespace = _invocation_namespace(invocation)
-            namespace["events"] = _plain(invocation.event_history)
+            # The history entries are already deeply frozen and immutable, and
+            # a predicate thaws only the value it reads, so handing it over as
+            # is avoids copying the whole history on every availability check.
+            namespace["events"] = invocation.event_history
             # all/any/not are accepted everywhere else a predicate is written,
             # and the timing and measurement analyses already read them here;
             # evaluating only a bare predicate raised on a valid declaration.
@@ -1101,10 +1150,12 @@ def _cap_cardinality(value: Any, rule: Any) -> Any:
     """Deterministically truncate a list/dict to its declared cardinality cap.
 
     Whichever elements are kept, they are returned in source order: the cap
-    decides *which* an actor sees, never the order they see them in.
+    decides *which* an actor sees, never the order they see them in. A shared
+    snapshot holds a list field as a tuple, so a tuple is read as the list it
+    was frozen from and the kept entries are returned as a list.
     """
     limit, keep, by = _cap_rule(rule)
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         entries: list[Any] = list(value)
     elif isinstance(value, dict):
         entries = list(value.items())
@@ -1141,11 +1192,15 @@ def _cap_cardinality(value: Any, rule: Any) -> Any:
 
 
 def _aggregate_value(value: Any, rule: Any) -> Any:
-    """Reduce a collection to a scalar with a declared aggregation op."""
+    """Reduce a collection to a scalar with a declared aggregation op.
+
+    A shared snapshot holds a list field as a tuple, so a tuple is read as the
+    list it was frozen from.
+    """
     if not isinstance(rule, Mapping):
         raise ValueError("aggregate rule must be a mapping with an operation")
     op = rule.get("op", "count")
-    values = list(value) if isinstance(value, list) else list(value.values())
+    values = list(value) if isinstance(value, list | tuple) else list(value.values())
     if op == "count":
         return len(values)
     if op in {"sum", "mean"}:
@@ -1159,6 +1214,17 @@ def _aggregate_value(value: Any, rule: Any) -> Any:
 
 
 class StateStore:
+    """The run's typed state, versioned as its effects are applied.
+
+    ``apply`` records the next state version and ``restore`` returns to an
+    earlier snapshot and version after a failed commit. ``snapshot()`` returns
+    a plain, mutable ``dict`` the caller owns: changing it, at any depth, never
+    reaches the store. ``shared_snapshot()`` returns one shared, read-only view
+    of the state per state version. Repeated calls at the same version return
+    the same object, and neither a reader nor a later ``apply`` or ``restore``
+    can change a view already handed out.
+    """
+
     def __init__(
         self,
         schema: Mapping[str, type | tuple[type, ...]] | None = None,
@@ -1172,6 +1238,7 @@ class StateStore:
             if key not in self.schema or not self._type_ok(self.schema[key], value):
                 raise TypeError(f"invalid type for state field {key}")
         self.version = 0
+        self._shared_snapshot: Mapping[str, Any] | None = None
 
     @staticmethod
     def _type_ok(expected: type | tuple[type, ...], value: Any) -> bool:
@@ -1275,21 +1342,43 @@ class StateStore:
                 raise TypeError(f"invalid type for state field {key}")
         self._state.update(copy.deepcopy(dict(effects)))
         self.version += 1
+        self._shared_snapshot = None
         return self.version
 
     def snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(self._state)
 
+    def shared_snapshot(self) -> Mapping[str, Any]:
+        """The state's shared, read-only snapshot for the current version.
+
+        The first call at a state version copies the state once into read-only
+        containers; later calls at that version return the same object. The
+        store drops it on ``apply`` and ``restore``, so a snapshot already
+        handed out keeps the version it was made from and a new call sees the
+        new state.
+        """
+        if self._shared_snapshot is None:
+            self._shared_snapshot = _freeze_state(self._state)
+        return self._shared_snapshot
+
     def restore(self, snapshot: Mapping[str, Any], version: int) -> None:
-        """Restore a snapshot after an operation failed before durable commit."""
-        candidate = dict(snapshot)
+        """Restore a snapshot after an operation failed before durable commit.
+
+        A shared snapshot holds tuples where the state holds lists and a
+        read-only ``dict`` subclass where it holds a ``dict``; it is thawed to
+        the plain state it was frozen from before the schema check and before it
+        is stored, so the store holds plain lists and dicts again. The snapshot
+        handed in is not changed.
+        """
+        candidate = copy.deepcopy(_plain(snapshot))
         for key, value in candidate.items():
             if key not in self.schema or not self._type_ok(self.schema[key], value):
                 raise TypeError(f"invalid type for state field {key}")
         if version < 0:
             raise ValueError("state version must be non-negative")
-        self._state = copy.deepcopy(candidate)
+        self._state = candidate
         self.version = version
+        self._shared_snapshot = None
 
 
 class ArtifactStore:
@@ -1363,8 +1452,8 @@ class ArtifactStore:
     def _in_scope(self, metadata: Mapping[str, Any], phase: int | float | None) -> bool:
         """Whether a retained instance is still live at ``phase``.
 
-        ``lifecycle_scope`` declares how long an artifact persists (spec
-        §3.3: "how long they persist"). Without this, a round-scoped artifact
+        ``lifecycle_scope`` declares how long an artifact persists. Without
+        this, a round-scoped artifact
         accumulated every prior instance for the whole run, so by round N a
         consumer's authorized context carried all N-1 earlier rounds.
         """
@@ -1476,15 +1565,17 @@ def _invocation_namespace(invocation: ProcessInvocation) -> dict[str, Any]:
         )
     else:
         # No policy was applied (bare runtime use); fall back to the invocation.
+        # The event history is already deeply frozen, and a reader thaws only
+        # the value it resolves, so it is read in place rather than copied.
         inputs = _plain(invocation.inputs)
-        events = _plain(invocation.event_history)
+        events = invocation.event_history
         condition = _plain(invocation.condition)
     namespace = {
         "inputs": _plain(inputs),
         "context": plain_context,
         "actor": {"ids": list(invocation.actor_ids)},
         "condition": _plain(condition),
-        "events": _plain(events),
+        "events": events,
         "phase": invocation.phase,
         # The documented predicate grammar, the scheduler and the measurement
         # gate all spell the round `protocol.phase`; this namespace offered only
@@ -1769,7 +1860,7 @@ class StateTransitionExecutor:
             state = _check_id(str(operation.get("state", "")), "state")
             current = working[state] if state in working else namespaced_state.get(state)
             if "value_from" in operation:
-                value = _resolve_path(namespace, str(operation["value_from"]))
+                value = _plain(_resolve_path(namespace, str(operation["value_from"])))
             else:
                 value = _plain(operation.get("value"))
             if op == "set":
@@ -2312,6 +2403,19 @@ class _ActorTurn:
 
 
 class RunController:
+    """Run one experiment's processes against its stores.
+
+    A per-event reader reads the store's one shared, read-only snapshot,
+    ``shared_snapshot()``: the state before an attempt and the state after it,
+    the ready loop's scheduler state, the phase-start ring entry, an actor
+    queue's expansion, a batch view and a turn's context. The store freezes the
+    state once after each ``apply`` or ``restore``, so the readers of one event
+    see one object and the run copies its whole state at most once per commit.
+    ``snapshot()`` is kept for a caller that must own a mutable copy, such as
+    the once-per-run and once-per-resume readers; nothing on the per-event
+    path calls it.
+    """
+
     def __init__(
         self,
         scheduler: Scheduler,
@@ -2403,7 +2507,7 @@ class RunController:
         # Round-state ring for state-feedback bindings: snapshot the state at
         # the start of each phase, keyed by phase, so a consumer can read the
         # state as of ``lag`` completed rounds earlier.
-        self._round_state_at_phase: dict[int | float, dict[str, Any]] = {}
+        self._round_state_at_phase: dict[int | float, Mapping[str, Any]] = {}
         # (process, acting group) -> that group's own exchanges with that process.
         self._exchange_log: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
         # The processes some policy asks for exchanges of. Nothing is kept for
@@ -2519,7 +2623,7 @@ class RunController:
         consumed_inputs = self._consumed_input_records(call)
         # The authorised context hash is part of the event's cryptographic identity
         # and is always recorded; the trace policy governs whether the context
-        # content itself is retained (review finding 7).
+        # content itself is retained.
         record: dict[str, Any] = {
             "context_hash": call.context.content_hash if call.context is not None else None,
             "input_refs": sorted(consumed_inputs),
@@ -3270,7 +3374,7 @@ class RunController:
                 call,
                 view.state
                 if view is not None
-                else self.state_store.snapshot()
+                else self.state_store.shared_snapshot()
                 if self.state_store is not None
                 else (scope.state or {}),
             ),
@@ -3331,7 +3435,7 @@ class RunController:
         the controller's stores, so this equals the state before execution; it is
         also the right point once earlier turns commit while a call is running.
         """
-        state_before = self.state_store.snapshot() if self.state_store else None
+        state_before = self.state_store.shared_snapshot() if self.state_store else None
         state_version_before = self.state_store.version if self.state_store else 0
         artifact_before = (
             self.artifact_store.snapshot() if self.artifact_store is not None else None
@@ -3439,7 +3543,7 @@ class RunController:
             # The committed delta, which a resume replays: a value rewritten
             # unchanged is not a write, live or restored.
             written = (
-                self._state_delta(state_before, self.state_store.snapshot())
+                self._state_delta(state_before, self.state_store.shared_snapshot())
                 if state_applied and self.state_store
                 else {}
             )
@@ -3545,13 +3649,13 @@ class RunController:
 
     def _check_output_schemas(self, turn: _ActorTurn, result: ProcessResult) -> ProcessResult:
         """A succeeded result whose outputs break their declared schema, as a failure."""
-        # F3/SCH-002: every declared artifact output — including a
+        # SCH-002: every declared artifact output — including a
         # fallback — must satisfy its declared schema before any
         # state or artifact commit. This is the common
         # output-commit boundary, so all executors are covered.
         if result.status != "succeeded" or self.output_schema_validator is None:
             return result
-        # F1: the schema comes from the executing process's
+        # The schema comes from the executing process's
         # own output declaration (process.outputs[].schema_ref),
         # not from a separate domain-artifact id, so a
         # process-declared schema is always enforced.
@@ -3624,7 +3728,7 @@ class RunController:
                 "run_id": call.run_id,
                 "state_version": self._persisted_count + 1,
                 "payload": json.dumps(
-                    self.state_store.snapshot() if self.state_store else {},
+                    self.state_store.shared_snapshot() if self.state_store else {},
                     sort_keys=True,
                 ).encode(),
             },
@@ -3683,7 +3787,7 @@ class RunController:
                 "run_id": call.run_id,
                 "state_version": self._persisted_count + 1,
                 "payload": json.dumps(
-                    self.state_store.snapshot() if self.state_store else {},
+                    self.state_store.shared_snapshot() if self.state_store else {},
                     sort_keys=True,
                 ).encode(),
             },
@@ -3826,7 +3930,7 @@ class RunController:
             and "response" in storage_outputs
         ):
             storage_outputs["response"] = "<raw-response-not-recorded>"
-        state_after = self.state_store.snapshot() if self.state_store else None
+        state_after = self.state_store.shared_snapshot() if self.state_store else None
         state_delta = (
             self._state_delta(state_before, state_after)
             if self.state_store and state_after is not None
@@ -4483,7 +4587,11 @@ class RunController:
         recorded = self._recorded_view_version(batch_key, simultaneous=simultaneous)
         if recorded is None or recorded >= current:
             return _BatchView(
-                state=self.state_store.snapshot() if self.state_store else dict(scope.state or {}),
+                state=(
+                    self.state_store.shared_snapshot()
+                    if self.state_store
+                    else dict(scope.state or {})
+                ),
                 state_version=current,
                 event_history=_FrozenEventHistory(self._event_history),
                 artifact_ids=(
@@ -4578,7 +4686,7 @@ class RunController:
                 self.status = "cancelled"
             return list(self._executed)
 
-    def _record_phase_start_state(self, phase: int, snapshot_now: dict[str, Any]) -> None:
+    def _record_phase_start_state(self, phase: int, snapshot_now: Mapping[str, Any]) -> None:
         # Capture the state snapshot at the START of every phase for the
         # state-feedback ring (feedback lag N reads the ring at phase - N).
         # Resuming re-enters the interrupted phase with state that is
@@ -4609,7 +4717,7 @@ class RunController:
             return
         actor_groups = expand_actor_instances(
             process,
-            self.state_store.snapshot() if self.state_store is not None else (state or {}),
+            self.state_store.shared_snapshot() if self.state_store is not None else (state or {}),
         )
         timing_mode, timing_order = timing_of(process)
         if timing_order == "shuffled":
@@ -4743,7 +4851,9 @@ class RunController:
             # The state this phase starts from: the stop check below needs to know
             # what is ready, and the phase-start ring snapshot is the same state,
             # so it is captured once and read by both.
-            snapshot_now = self.state_store.snapshot() if self.state_store else dict(state or {})
+            snapshot_now = (
+                self.state_store.shared_snapshot() if self.state_store else dict(state or {})
+            )
             start_state = {
                 **snapshot_now,
                 "condition": condition,
@@ -4768,7 +4878,11 @@ class RunController:
             self._record_phase_start_state(phase, snapshot_now)
             while True:
                 scheduler_state = {
-                    **(self.state_store.snapshot() if self.state_store else dict(state or {})),
+                    **(
+                        self.state_store.shared_snapshot()
+                        if self.state_store
+                        else dict(state or {})
+                    ),
                     "condition": condition,
                     "protocol": {"phase": phase},
                 }

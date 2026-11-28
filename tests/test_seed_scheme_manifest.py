@@ -3,9 +3,9 @@
 4622d76 changed the fourth ``derive_seed`` argument from the joined actor ids
 (``"per-actor"``) to ``f"{actor_seed_id}@{phase}#{attempt}"``
 (``"per-round-attempt"``) and recorded nothing. A run first executed before it
-then drew new seeds when resumed or partially or branch replayed (finding 14 of
-the 2026-11-21 review). Plan d8: a manifest records ``seed_scheme``; one without
-it is read by its ``generated_at`` against 2026-11-21T13:07:22Z.
+then drew new seeds when resumed or partially or branch replayed (found by the
+2026-11-21 review). A manifest records ``seed_scheme``; one without it is read
+by its ``generated_at`` against 2026-11-21T13:07:22Z.
 
 An old run is made by wrapping ``service._build_run_manifest`` during its first
 execution so the stored manifest is exactly what code without this change wrote:

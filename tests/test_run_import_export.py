@@ -239,7 +239,7 @@ def test_outcomes_build_hash_fallback(tmp_path: Path) -> None:
 
 
 def test_import_preserves_condition_and_replication(tmp_path, monkeypatch) -> None:
-    """F1: importing a reproducibility bundle of a conditioned run must keep
+    """Importing a reproducibility bundle of a conditioned run must keep
     the condition (factors), condition_id and replication on the imported run
     and on its replay children, with the original seed preserved."""
     import importlib.util
@@ -289,7 +289,7 @@ def test_import_preserves_condition_and_replication(tmp_path, monkeypatch) -> No
 
 
 def test_import_rejects_bundle_without_any_manifest(tmp_path: Path) -> None:
-    """F3: a bundle directory that contains the required member files but
+    """A bundle directory that contains the required member files but
     NEITHER bundle_manifest.json NOR integrity.json must be rejected, instead
     of importing with a silently unverified / unsized manifest."""
     import json as _json

@@ -301,7 +301,7 @@ def test_web_ui_exposes_workspace_and_inspection_controls(tmp_path: Path) -> Non
 
 
 def test_web_ui_requires_explicit_replay_execute_confirmation(tmp_path: Path) -> None:
-    """F7: the browser replay flow must show the preview and require an
+    """The browser replay flow must show the preview and require an
     explicit Execute confirmation before submitting execution."""
     from fastapi.testclient import TestClient
 

@@ -148,7 +148,7 @@ def test_local_defs_and_references_resolve_within_package() -> None:
 
 
 def test_local_fragment_under_nested_id_scopes_to_the_subschema() -> None:
-    """F5: a subschema declaring its own ``$id`` is an embedded resource; a
+    """A subschema declaring its own ``$id`` is an embedded resource; a
     local fragment (``#/$defs/x``) inside it must resolve against that
     ``$id`` as the new document base, exactly like the Draft 2020-12
     validator — not against the enclosing schema's ``$defs``."""
@@ -172,7 +172,7 @@ def test_local_fragment_under_nested_id_scopes_to_the_subschema() -> None:
 
 
 def test_external_reference_is_rejected_at_construction() -> None:
-    # F13: an external/unresolvable reference must fail at catalog
+    # An external/unresolvable reference must fail at catalog
     # construction, before any model invocation, not only during validation.
     with pytest.raises(SchemaValidationError) as exc:
         _catalog({"escaped": {"$ref": "https://example.com/outside-schema"}})
@@ -421,30 +421,30 @@ def test_invalid_output_through_execution_does_not_mutate_state(
 
 
 # ---------------------------------------------------------------------------
-# F11 (effect): depth limits measure true nesting, not sibling count
+# Depth limits measure true nesting, not sibling count
 # ---------------------------------------------------------------------------
 
 
 def test_flat_schema_with_many_properties_is_not_deep() -> None:
-    """F11: sibling properties must not count as nesting depth."""
+    """Sibling properties must not count as nesting depth."""
     flat = {"type": "object", "properties": {f"p{i}": {"type": "string"} for i in range(60)}}
     catalog = PackageSchemaCatalog({"flat": flat})
     assert catalog.validate("flat", {f"p{i}": "x" for i in range(60)}) == []
 
 
 def test_flat_array_of_many_empty_objects_is_not_deep() -> None:
-    """F11: a list of many shallow siblings must not trip the depth limit."""
+    """A list of many shallow siblings must not trip the depth limit."""
     catalog = _catalog({"anything": {}})
     assert catalog.validate("anything", [{} for _ in range(90)]) == []
 
 
 # ---------------------------------------------------------------------------
-# F13 (effect): boolean schemas compile and unresolved refs fail early
+# Boolean schemas compile and unresolved refs fail early
 # ---------------------------------------------------------------------------
 
 
 def test_boolean_schema_compiles_into_build(tmp_path: Path) -> None:
-    """F13: a boolean schema asset must pass the compiler loader."""
+    """A boolean schema asset must pass the compiler loader."""
     from genesis.compiler import StudyCompiler
 
     source = tmp_path / "package"
@@ -479,12 +479,12 @@ def test_boolean_schema_compiles_into_build(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F1 (effect): process.outputs[].schema_ref is enforced at the commit boundary
+# process.outputs[].schema_ref is enforced at the commit boundary
 # ---------------------------------------------------------------------------
 
 
 def test_process_declared_output_schema_is_enforced(tmp_path: Path) -> None:
-    """F1: a schema declared on process.outputs[] is enforced even when the
+    """A schema declared on process.outputs[] is enforced even when the
     domain artifact catalog entry lacks a schema_ref."""
     from genesis.service import GenesisService
 
@@ -567,12 +567,12 @@ def test_process_declared_output_schema_is_enforced(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F11 (effect): reference preflight resolves fragments via the registry
+# Reference preflight resolves fragments via the registry
 # ---------------------------------------------------------------------------
 
 
 def test_package_scoped_fragment_reference_is_accepted() -> None:
-    """F11: b#/$defs/value resolves through the registry."""
+    """b#/$defs/value resolves through the registry."""
     catalog = PackageSchemaCatalog(
         {
             "b": {"$defs": {"value": {"type": "string"}}},
@@ -583,13 +583,13 @@ def test_package_scoped_fragment_reference_is_accepted() -> None:
 
 
 def test_missing_local_fragment_is_rejected_at_construction() -> None:
-    """F11: #/$defs/missing fails at catalog construction, not at validate."""
+    """#/$defs/missing fails at catalog construction, not at validate."""
     with pytest.raises(SchemaValidationError) as exc:
         _catalog({"a": {"$defs": {"ok": {"type": "integer"}}, "$ref": "#/$defs/missing"}})
     assert exc.value.code == SCHEMA_REFERENCE_INVALID
 
 
 def test_valid_local_fragment_is_accepted() -> None:
-    """F11: #/$defs/ok resolves within the document."""
+    """#/$defs/ok resolves within the document."""
     catalog = _catalog({"a": {"$defs": {"ok": {"type": "integer"}}, "$ref": "#/$defs/ok"}})
     assert catalog.validate("a", 7) == []

@@ -21,3 +21,20 @@ def computational_double(invocation) -> dict[str, object]:
 def extension_probe(invocation) -> dict[str, object]:
     """A declared workspace extension factory."""
     return {"extension": True, "value": 7}
+
+
+def open_workspace_durability(workspace: str) -> tuple[str, int]:
+    """Open ``GenesisService`` on ``workspace`` in this process; report its mode.
+
+    Used in a ``ProcessPoolExecutor`` worker, so it must stay a picklable,
+    module-level function. Returns the coordinator's durability and its
+    connection's ``PRAGMA synchronous``.
+    """
+    from genesis.service import GenesisService
+
+    service = GenesisService(workspace)
+    try:
+        synchronous = service.persistence.connection.execute("PRAGMA synchronous").fetchone()[0]
+        return str(service.persistence.durability), int(synchronous)
+    finally:
+        service.close()

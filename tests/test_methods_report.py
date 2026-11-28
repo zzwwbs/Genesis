@@ -1,4 +1,4 @@
-"""An exported bundle's ``methods.json`` says how its results were produced (OUTC-003, §15).
+"""An exported bundle's ``methods.json`` says how its results were produced (OUTC-003).
 
 It held only the run id and the engine name. Everything a methods section needs
 was already recorded -- the build, the condition and its factors, the seeds,
