@@ -18,9 +18,19 @@ TRANSIENT_HTTP_STATUSES = frozenset(
 # the retries -- as opposed to a request that is itself wrong (400, 404, 422).
 PAUSING_HTTP_STATUSES = frozenset({401, 402, 403}) | TRANSIENT_HTTP_STATUSES
 _PROVIDER_HTTP_STATUS = re.compile(r"^PROVIDER_HTTP: provider returned HTTP (\d{3})")
+# Gemini refuses a wrong key with HTTP 400 and puts the reason in
+# ``details[].reason``. Every other 400 is a fault in the request itself, so
+# only that field reclassifies the call: the same word in ``code``, ``type``,
+# ``status`` or the free-text ``message`` does not.
+_REJECTED_KEY_REASON = re.compile(r"\bdetails\.reason=API_KEY_INVALID\b")
 # The part of an error GENESIS composed itself, before the provider's own body:
-# "PROVIDER_HTTP: provider returned HTTP 402 after 3 retries: <body>".
-_OWN_WORDS = re.compile(r"^(PROVIDER_[A-Z_]+: [^:]*?(?: after \d+ retr(?:y|ies))?)(?::|$)")
+# "PROVIDER_HTTP: provider returned HTTP 402 after 3 retries: <body>". The
+# engine's own OUTPUT_VALIDATION_FAILED pause reason is composed the same way
+# and carries no reply text, so it survives whole.
+_OWN_WORDS = re.compile(
+    r"^((?:PROVIDER_[A-Z_]+|OUTPUT_VALIDATION_FAILED): [^:]*?"
+    r"(?: after \d+ retr(?:y|ies))?)(?::|$)"
+)
 
 
 def _own_words(message: str) -> str:
@@ -60,9 +70,10 @@ def provider_pause_reason(error: BaseException) -> dict[str, Any] | None:
     these as failures lost the run.
 
     The reason is persisted on the run and returned by the API, so it carries
-    only what GENESIS itself wrote. Truncating the provider's body bounded its
-    length, not its content, and a provider that echoes the offending request
-    echoes the prompt with it: a 402 body put the authorized context into
+    only what GENESIS itself wrote and the short codes GENESIS's own parser
+    kept, never the body. Truncating the provider's body bounded its length,
+    not its content, and a provider that echoes the offending request echoes
+    the prompt with it: a 402 body put the authorized context into
     ``executions[].paused_by``. The body stays on the chained exception, where
     the trace policy governs it.
     """
@@ -72,12 +83,17 @@ def provider_pause_reason(error: BaseException) -> dict[str, Any] | None:
     if message.startswith("PROVIDER_UNAVAILABLE"):
         return {"kind": "provider_unavailable", "status": None, "error": _own_words(message)}
     found = _PROVIDER_HTTP_STATUS.match(message)
-    if found and int(found.group(1)) in PAUSING_HTTP_STATUSES:
+    if found:
         status = int(found.group(1))
-        kind = {401: "provider_auth", 402: "provider_credit", 403: "provider_auth"}.get(
-            status, "provider_unavailable" if status != 429 else "provider_rate_limit"
-        )
-        return {"kind": kind, "status": status, "error": _own_words(message)}
+        if status in PAUSING_HTTP_STATUSES:
+            kind = {401: "provider_auth", 402: "provider_credit", 403: "provider_auth"}.get(
+                status, "provider_unavailable" if status != 429 else "provider_rate_limit"
+            )
+            return {"kind": kind, "status": status, "error": _own_words(message)}
+        if status == 400 and _REJECTED_KEY_REASON.search(message):
+            # A key the provider rejected is not a fault in the study, whatever
+            # status the provider chose for it (Gemini uses 400).
+            return {"kind": "provider_auth", "status": 400, "error": _own_words(message)}
     cause = error.__cause__
     if isinstance(cause, BaseException) and cause is not error:
         return provider_pause_reason(cause) if str(cause).startswith("PROVIDER_") else None

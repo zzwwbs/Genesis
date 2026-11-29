@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Unsupported value: 'messages[0].content' could not be processed: 'Rate the private study vignette 7731 from 1 to 7'",
+    "type": "invalid_request_error",
+    "param": "messages",
+    "code": "unsupported_value"
+  }
+}

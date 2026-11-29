@@ -5,13 +5,16 @@ import json
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 from genesis import __version__
+from genesis.errors import NotFoundError
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# A GENESIS domain error is raised as "CODE: message" with an UPPER_SNAKE code.
+_DOMAIN_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
 def warn_non_local_binding(host: str) -> bool:
@@ -55,17 +58,58 @@ def build_parser() -> argparse.ArgumentParser:
         "replay": "Replay a run",
         "outcomes": "Evaluate outcomes",
         "export": "Export local data",
-        "import": "Import local data",
+        "import": "Import a study package (see import-run for a run bundle)",
+        "import-run": "Import a run bundle copied inside the workspace",
         "doctor": "Check local service prerequisites",
-        "backup": "Back up the local database",
+        "backup": "Back up the whole local database and its object files",
         "gc": "Report unreferenced object files; remove them with --apply",
-        "integrity-check": "Verify a compiled build",
+        "integrity-check": "Verify a compiled build directory",
         "drop-unread": "Remove the declarations the compiler refuses from a stored specification",
     }.items():
-        command = subparsers.add_parser(name, help=help_text)
-        command.add_argument("path", nargs="?", default=".")
-        command.add_argument("--output", "-o", default=None)
-        command.add_argument("--run-id", default=None)
+        description = {
+            "backup": ("Copy the whole local database and the object files it references."),
+            "export": (
+                "Export one run's bundle (--run-id) or an experiment's tables (--experiment)."
+            ),
+            "integrity-check": "Verify a compiled build directory.",
+            "import-run": (
+                "Import an exported run bundle copied inside the workspace (API POST /runs/import)."
+            ),
+        }.get(name)
+        command = subparsers.add_parser(name, help=help_text, description=description)
+        if name == "integrity-check":
+            command.add_argument(
+                "path",
+                nargs="?",
+                default=".",
+                metavar="BUILD_DIR",
+                help="A compiled build directory: the --output directory of genesis compile",
+            )
+        else:
+            command.add_argument("path", nargs="?", default=".")
+        if name != "import-run":
+            # import-run imports a bundle the caller has already copied in; a
+            # destination would be meaningless and would suggest the opposite.
+            command.add_argument("--output", "-o", default=None)
+        if name != "backup":
+            # A backup copies the whole database; a run id would be ignored, so
+            # the parser refuses it rather than letting a caller believe the
+            # backup was of one run (plan decision d44).
+            run_id_help = {
+                "export": "Export one run's bundle",
+                "import-run": "Local id for the imported run (default: the bundle's own run id)",
+            }.get(name)
+            command.add_argument("--run-id", default=None, help=run_id_help)
+        if name == "import-run":
+            command.add_argument(
+                "--bundle",
+                default=None,
+                metavar="DIR",
+                help=(
+                    "A run bundle directory inside the workspace; copy it in first "
+                    "(a relative path is relative to the workspace)"
+                ),
+            )
         if name == "replay":
             # Parity with the API: the CLI can reach partial and branch replay,
             # not only whole-trajectory reuse.
@@ -111,8 +155,11 @@ def build_parser() -> argparse.ArgumentParser:
                 action="append",
                 default=None,
                 dest="max_concurrency",
-                metavar="N|PROFILE=N",
-                help="Concurrent model calls: N for every profile, or PROFILE=N (repeatable)",
+                metavar="N|LOCAL_PROFILE=N",
+                help=(
+                    "Concurrent model calls: N for every profile, or LOCAL_PROFILE=N "
+                    "(repeatable; the local profile id endpoint_ref names)"
+                ),
             )
         if name == "export":
             command.add_argument(
@@ -135,8 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _max_concurrency(values: list[str] | None) -> int | dict[str, int] | None:
-    """Parse ``--max-concurrency`` values; ranges and profiles are checked by the
-    service before the run is created (CON-003)."""
+    """Parse ``--max-concurrency`` values; ranges and local profile ids are checked
+    by the service before the run is created (CON-003)."""
     if not values:
         return None
     shared: int | None = None
@@ -210,9 +257,85 @@ def _remove_build(target: Path) -> None:
     shutil.rmtree(target, onexc=_writable)
 
 
+def _refusal_message(exc: Exception) -> str | None:
+    """Return the one-line refusal text, or None for a fault in GENESIS.
+
+    Mirrors the API's ``_service_error``: a ``NotFoundError`` is a missing
+    record, a non-``NotFoundError`` ``KeyError`` is an internal fault even when
+    its key looks like a code, and any other message whose first word before a
+    colon is an UPPER_SNAKE code is a refusal.
+    """
+    if isinstance(exc, NotFoundError):
+        message = str(exc)
+        if len(message) >= 2 and message[0] == message[-1] and message[0] in "\"'":
+            # KeyError's str() adds one pair of outer quotes; the message's own
+            # quotes are part of it.
+            message = message[1:-1]
+        code = message.split(":", 1)[0] if ":" in message else ""
+        if _DOMAIN_CODE.fullmatch(code):
+            return message
+        return f"NOT_FOUND: {message}"
+    if isinstance(exc, KeyError):
+        return None
+    message = str(exc)
+    code = message.split(":", 1)[0] if ":" in message else ""
+    return message if _DOMAIN_CODE.fullmatch(code) else None
+
+
+def _run_failed_message(service: Any, run_id: str, before: Mapping[str, Any]) -> str | None:
+    """Return the ``RUN_FAILED`` line for a run this command just failed.
+
+    The run record is the service's, already written: the CLI reports the latest
+    execution's ``process_failed`` reason. A run that was failed before the
+    command is not reported again, and a ``run_error`` keeps its traceback.
+    """
+    if before.get("status") == "failed":
+        return None
+    try:
+        run = service.get_run(run_id)
+    except Exception:  # noqa: BLE001 - the original failure is what is raised
+        return None
+    if run.get("status") != "failed":
+        return None
+    executions = run.get("executions") or []
+    failed_by = (executions[-1].get("failed_by") if executions else None) or {}
+    if failed_by.get("kind") != "process_failed":
+        return None
+    return (
+        f"RUN_FAILED: run '{run_id}' failed in process "
+        f"{failed_by.get('process_id')!r} at phase {failed_by.get('phase')}: "
+        f"{failed_by.get('error')}"
+    )
+
+
+def _exit_refused(message: str) -> None:
+    """Print a refusal's one line on stderr and exit 1."""
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """Invoke the GENESIS CLI."""
+    """Invoke the GENESIS CLI.
+
+    A GENESIS refusal -- the error kinds the API answers with 4xx -- is one
+    ``CODE: message`` on stderr and exit status 1, not a traceback. A
+    ``SystemExit`` from a command's own argument checks and an interrupted
+    command pass through untouched, and anything else is a fault in GENESIS
+    that keeps its traceback.
+    """
     args = build_parser().parse_args(argv)
+    try:
+        _dispatch(args)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        message = _refusal_message(exc)
+        if message is None:
+            raise
+        _exit_refused(message)
+
+
+def _dispatch(args: argparse.Namespace) -> None:
     if args.command == "version":
         print(__version__)
     elif args.command == "serve":
@@ -333,7 +456,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         service = GenesisService(args.path)
         try:
-            print(json.dumps(service.backup_run(args.run_id or "run-1", args.output)))
+            print(json.dumps(service.backup_database(args.output)))
         finally:
             service.close()
     elif args.command in {
@@ -370,15 +493,30 @@ def main(argv: Sequence[str] | None = None) -> None:
                     raise SystemExit(str(exc)) from None
                 if existing is None:
                     service.create_run(payload)
-                result = service.execute_run(run_id, max_concurrency=max_concurrency)
+                before = service.get_run(run_id)
+                try:
+                    result = service.execute_run(run_id, max_concurrency=max_concurrency)
+                except Exception:
+                    message = _run_failed_message(service, run_id, before)
+                    if message is not None:
+                        _exit_refused(message)
+                    raise
             elif args.command == "status":
                 result = service.get_run(run_id)
             elif args.command == "resume":
                 # Executes the run from where it stopped; it used to set the status
                 # to running and execute nothing.
-                result = service.resume_run(
-                    run_id, max_concurrency=_max_concurrency(getattr(args, "max_concurrency", None))
-                )
+                before = service.get_run(run_id)
+                try:
+                    result = service.resume_run(
+                        run_id,
+                        max_concurrency=_max_concurrency(getattr(args, "max_concurrency", None)),
+                    )
+                except Exception:
+                    message = _run_failed_message(service, run_id, before)
+                    if message is not None:
+                        _exit_refused(message)
+                    raise
             elif args.command in {"pause", "cancel"}:
                 current = service.get_run(run_id)
                 target_status = {"pause": "paused", "cancel": "cancelled"}[args.command]
@@ -395,6 +533,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif args.command == "export":
         if not args.output:
             raise SystemExit("export requires --output")
+        if not args.experiment and not args.run_id:
+            # The run id used to fall back to run-1, exporting a run the caller
+            # never named -- or failing with NOT_FOUND when no such run existed.
+            raise SystemExit("export requires --run-id or --experiment")
         from genesis.service import GenesisService
 
         service = GenesisService(args.path)
@@ -405,7 +547,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
                 if args.experiment
                 else service.export_run(
-                    args.run_id or "run-1",
+                    args.run_id,
                     args.output,
                     mode=str(getattr(args, "mode", "exploration")),
                 )
@@ -422,6 +564,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         try:
             result = service.import_package(args.output, specification_id=args.run_id)
             print(json.dumps({**result, "status": "imported"}))
+        finally:
+            service.close()
+    elif args.command == "import-run":
+        if not args.bundle:
+            raise SystemExit("import-run requires --bundle")
+        from genesis.service import GenesisService
+
+        service = GenesisService(args.path)
+        try:
+            print(json.dumps(service.import_run(args.bundle, args.run_id)))
         finally:
             service.close()
     else:

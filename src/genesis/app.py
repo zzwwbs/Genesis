@@ -323,6 +323,13 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "genesis"}
 
+    @app.get("/system/durability", tags=["system"])
+    def workspace_durability() -> dict[str, str]:
+        # The serving process's mode, fixed when it opened the workspace. Read
+        # from the coordinator rather than the settings file, and without
+        # doctor()'s object scan, so a page load stays cheap.
+        return {"durability": service.persistence.durability}
+
     @app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
     def ui() -> str:
         return Path(__file__).with_name("static").joinpath("ui.html").read_text()

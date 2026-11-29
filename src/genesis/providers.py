@@ -20,13 +20,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
+from genesis import __version__
 from genesis.errors import NotFoundError
 from genesis.provider_errors import (  # noqa: F401 - re-exported
     PAUSING_HTTP_STATUSES,
@@ -370,14 +371,27 @@ class ProviderExecutor:
         return validate_schema(self.output_schema or {}, value)
 
     def _estimated_cost(self, usage: Mapping[str, int]) -> float | None:
-        """Estimate cost from usage and configured per-1k-token prices (AW-18)."""
+        """Estimate cost from usage and configured per-1k-token prices (AW-18).
+
+        Output is priced as the larger of ``completion_tokens`` and
+        ``total_tokens - prompt_tokens``. That charges a provider which reports
+        hidden reasoning only in ``total_tokens`` (Gemini) for it, while a
+        provider that already counts reasoning inside ``completion_tokens``
+        (OpenAI) is not charged twice. A usage without ``total_tokens``, or one
+        whose ``total_tokens`` is no larger than ``prompt_tokens +
+        completion_tokens``, is priced from ``completion_tokens`` as before.
+        """
         price_in = self.parameters.get("price_per_1k_input")
         price_out = self.parameters.get("price_per_1k_output")
         if not isinstance(price_in, int | float) or not isinstance(price_out, int | float):
             return None
-        return int(usage.get("prompt_tokens", 0)) / 1000 * float(price_in) + int(
-            usage.get("completion_tokens", 0)
-        ) / 1000 * float(price_out)
+        prompt_tokens = int(usage.get("prompt_tokens", 0))
+        completion_tokens = int(usage.get("completion_tokens", 0))
+        total_tokens = usage.get("total_tokens")
+        output_tokens = completion_tokens
+        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
+            output_tokens = max(output_tokens, total_tokens - prompt_tokens)
+        return prompt_tokens / 1000 * float(price_in) + output_tokens / 1000 * float(price_out)
 
     @staticmethod
     def _total_usage(attempts: list[dict[str, Any]]) -> dict[str, int]:
@@ -670,6 +684,27 @@ class AnswerPoolProvider:
         )
 
 
+_FENCE_OPEN = re.compile(r"```[ \t]*(?:json[ \t]*)?", re.IGNORECASE)
+
+
+def _fenced_json_body(text: str) -> str | None:
+    """The body of a reply that is exactly one Markdown code fence, else ``None``.
+
+    A single fenced block is the whole reply: after stripping surrounding
+    whitespace, its first line is three backticks with an optional ``json``
+    info string (any case, spaces or tabs around it), its last line is exactly
+    three backticks, and no line between them opens another fence. Recognising
+    the fence here keeps ``text`` untouched for the caller to record as
+    received.
+    """
+    lines = text.strip().splitlines()
+    if len(lines) < 2 or not _FENCE_OPEN.fullmatch(lines[0]) or lines[-1] != "```":
+        return None
+    if any(line.startswith("```") for line in lines[1:-1]):
+        return None
+    return "\n".join(lines[1:-1])
+
+
 def _transient_connection_error(exc: BaseException) -> bool:
     """Whether a connection-level failure could succeed if simply repeated.
 
@@ -682,32 +717,60 @@ def _transient_connection_error(exc: BaseException) -> bool:
     return not isinstance(reason, ssl.SSLCertVerificationError)
 
 
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether a connection-level failure is a timeout.
+
+    ``socket.timeout`` is a ``TimeoutError`` on Python 3.12, and urllib wraps
+    it in a ``URLError``. The exception's text is never inspected: a message
+    that happens to say "timed out" is not evidence that it did.
+    """
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
 def _after_retries(retries: Sequence[Mapping[str, Any]]) -> str:
     return f" after {len(retries)} retries" if retries else ""
 
 
-_PROVIDER_ERROR_TOKEN = re.compile(r"^[a-z_]{1,64}$")
+_PROVIDER_ERROR_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+# A ``details[].reason`` token carries its field name so the pause classifier
+# can tell it from the same word in ``code``, ``type`` or ``status``.
+_REASON_TOKEN_PREFIX = "details.reason="
 
 
-def _provider_error_token(detail: str) -> str:
-    """A short ``error.code`` or ``error.type``, or nothing.
+def _provider_error_tokens(detail: str) -> list[str]:
+    """The short error codes of a response body, labelled with their field.
 
-    The response body often echoes the prompt. A token of this shape cannot.
-    The body is not logged anywhere else, so without the token a 400 reaches
-    the ledger as a bare status code.
+    The response body often echoes the prompt, so only values of a fixed shape
+    are kept, and only from ``code`` (when a string), ``type``, ``status`` and
+    ``details[].reason``. Every other field, including the free-text
+    ``message``, is dropped. Gemini's OpenAI-compatible endpoint wraps the error
+    in a one-element list; an object body is read as before.
     """
     try:
         body = json.loads(detail)
     except json.JSONDecodeError:
-        return ""
+        return []
+    if isinstance(body, list):
+        if len(body) != 1:
+            return []
+        body = body[0]
     error = body.get("error") if isinstance(body, dict) else None
     if not isinstance(error, dict):
-        return ""
-    for key in ("code", "type"):
-        token = error.get(key)
-        if isinstance(token, str) and _PROVIDER_ERROR_TOKEN.fullmatch(token):
-            return token
-    return ""
+        return []
+    tokens: list[str] = []
+    for key in ("code", "type", "status"):
+        value = error.get(key)
+        if isinstance(value, str) and _PROVIDER_ERROR_TOKEN.fullmatch(value):
+            tokens.append(value)
+    details = error.get("details")
+    if isinstance(details, list):
+        for entry in details:
+            if not isinstance(entry, dict):
+                continue
+            reason = entry.get("reason")
+            if isinstance(reason, str) and _PROVIDER_ERROR_TOKEN.fullmatch(reason):
+                tokens.append(f"{_REASON_TOKEN_PREFIX}{reason}")
+    return tokens
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -743,6 +806,8 @@ class OpenAICompatibleProvider:
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         backoff_base: float = BACKOFF_BASE_SECONDS,
         backoff_cap: float = BACKOFF_CAP_SECONDS,
+        added_parameters: Collection[str] = (),
+        parameter_fallbacks: Mapping[str, Any] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -751,6 +816,26 @@ class OpenAICompatibleProvider:
         self.timeout = timeout
         self.cancel_event = cancel_event
         self.max_retries = max(0, int(DEFAULT_MAX_RETRIES if max_retries is None else max_retries))
+        # The request parameters GENESIS added itself, rather than the package or
+        # profile declaring them. A 400 may drop these; an explicit setting is
+        # never touched. Fixed at construction, so the executor stays
+        # concurrent-safe.
+        self.added_parameters = frozenset(added_parameters)
+        # Fallback values, for a subset of ``added_parameters``, that replace a
+        # parameter instead of dropping it on the generic-400 retry (for example
+        # ``response_format`` degrading from ``json_schema`` to
+        # ``{"type": "json_object"}``). Only an added key may have one: a
+        # fallback must never touch an explicit setting. Copied at construction,
+        # like ``added_parameters``, so later changes to the caller's mapping
+        # cannot alter a request in flight.
+        self.parameter_fallbacks = deepcopy(dict(parameter_fallbacks or {}))
+        unknown_fallbacks = sorted(set(self.parameter_fallbacks) - self.added_parameters)
+        if unknown_fallbacks:
+            raise ValueError(
+                "PROVIDER_PARAMETERS: a parameter fallback was given for "
+                f"{', '.join(repr(key) for key in unknown_fallbacks)}, which is not in "
+                "added_parameters; only a parameter GENESIS added may have a fallback"
+            )
         self.backoff_base = float(backoff_base)
         self.backoff_cap = float(backoff_cap)
         # Unseeded on purpose: jitter decides only when a retry is sent.
@@ -904,6 +989,9 @@ class OpenAICompatibleProvider:
         degraded_parameters: list[str] = []
         retries: list[dict[str, Any]] = []
         attempts = 0
+        # The timeout wording is only for a call whose every attempt timed out;
+        # one answer from the provider, however bad, is not a timeout.
+        all_attempts_timed_out = True
         while True:
             body = json.dumps(payload, separators=(",", ":")).encode()
             http_request = urllib.request.Request(
@@ -914,11 +1002,15 @@ class OpenAICompatibleProvider:
                     "Accept": "application/json",
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
+                    # Cloudflare-fronted providers refuse urllib's default
+                    # Python-urllib/3.x signature with 403 error 1010.
+                    "User-Agent": f"GENESIS/{__version__}",
                 },
             )
             try:
                 raw, status = self._open_cancellable(http_request)
             except urllib.error.HTTPError as exc:
+                all_attempts_timed_out = False
                 try:
                     detail = exc.read().decode(errors="replace")[:2000]  # for parameter repair
                 except (OSError, http.client.HTTPException, ValueError):
@@ -953,10 +1045,32 @@ class OpenAICompatibleProvider:
                         payload = fixed
                         attempts += 1
                         continue
+                    # A provider that refuses the format GENESIS added -- Gemini
+                    # answers a json_schema it cannot serve with a bare 400 --
+                    # gets one retry without it. A parameter with a fallback is
+                    # sent with that value instead of dropped, so the retry is
+                    # exactly the body the caller would have sent with the
+                    # fallback. An explicit response_format, a call already
+                    # repaired above and every status but 400 are never touched
+                    # here.
+                    if exc.code == 400:
+                        removed = sorted(key for key in self.added_parameters if key in payload)
+                        if removed:
+                            retried = dict(payload)
+                            for key in removed:
+                                if key in self.parameter_fallbacks:
+                                    retried[key] = self.parameter_fallbacks[key]
+                                else:
+                                    retried.pop(key)
+                            payload = retried
+                            degraded_parameters = removed
+                            attempts += 1
+                            continue
                 # The body often echoes the prompt, and nothing logs that body.
-                # Keep only a short structured code, which cannot be a prompt.
-                token = _provider_error_token(detail)
-                coded = f" {token}" if token else ""
+                # Keep only the short codes of the named fields; the free-text
+                # message and every other field are dropped.
+                tokens = _provider_error_tokens(detail)
+                coded = f" {' '.join(tokens)}" if tokens else ""
                 raise ValueError(
                     f"PROVIDER_HTTP: provider returned HTTP {exc.code}{coded}"
                     f"{_after_retries(retries)}"
@@ -964,9 +1078,19 @@ class OpenAICompatibleProvider:
             # HTTPException covers responses broken mid-flight (IncompleteRead,
             # BadStatusLine), which are not OSErrors.
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                if not _is_timeout(exc):
+                    all_attempts_timed_out = False
                 if len(retries) < self.max_retries and _transient_connection_error(exc):
                     self._back_off(retries, status="unavailable", retry_after=None)
                     continue
+                if all_attempts_timed_out:
+                    # The retry count is written even when it is zero, and the
+                    # wording carries no colon before the exception text so
+                    # provider_pause_reason keeps all of it.
+                    raise ValueError(
+                        "PROVIDER_UNAVAILABLE: provider request timed out "
+                        f"(timeout {self.timeout:g} seconds) after {len(retries)} retries: {exc}"
+                    ) from exc
                 raise ValueError(
                     f"PROVIDER_UNAVAILABLE: provider request failed{_after_retries(retries)}: {exc}"
                 ) from exc
@@ -985,9 +1109,14 @@ class OpenAICompatibleProvider:
         if not isinstance(text, str):
             raise ValueError("PROVIDER_RESPONSE: completion content must be text")
         parsed: Any = text
-        if text.lstrip().startswith(("{", "[")):
+        # A reply that is exactly one fenced block is read from its body, while
+        # ``text`` below stays the reply as received. Anything else keeps the
+        # existing rule: parse only when the reply itself starts with JSON.
+        fenced = _fenced_json_body(text)
+        candidate = fenced.strip() if fenced is not None else text.lstrip()
+        if candidate.startswith(("{", "[")):
             try:
-                parsed = json.loads(text)
+                parsed = json.loads(candidate)
             except json.JSONDecodeError:
                 parsed = text  # plain-text completion; leave as-is
         usage = result.get("usage", {})

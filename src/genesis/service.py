@@ -25,7 +25,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from genesis import __version__
 from genesis.analysis import AnalysisEngine, AnalysisExporter, OutcomePlan
@@ -40,6 +40,7 @@ from genesis.compiler import (
     drop_unread,
 )
 from genesis.elicitation import (
+    AssistantEvaluation,
     ElicitationAssistant,
     ElicitationEngine,
     ElicitationSessionStore,
@@ -125,6 +126,7 @@ from genesis.runtime import (
     StateStore,
     StateTransitionExecutor,
     StochasticExecutor,
+    _invocation_id_for,
     derive_seed,
     expand_actor_instances,
     expand_protocol_conditions,
@@ -437,6 +439,15 @@ def _dataset_origin(source: Mapping[str, Any], build_path: Path) -> dict[str, An
     return {"label": kinds.pop() if len(kinds) == 1 else "mixed", "sources": sources}
 
 
+class _PauseTransitionFailed(RuntimeError):
+    """The pause was recorded in the execution, but its status transition failed.
+
+    The run is left ``running`` so a later resume can retry the transition; only
+    this exception, raised by the paused branch itself, may skip the ordinary
+    ``failed`` transition in ``_execute_claimed_run_body``.
+    """
+
+
 class _RunLease:
     """A run's execution lease, renewed on a background thread while it runs."""
 
@@ -741,8 +752,38 @@ def _diff_form_fields(current: dict[str, Any], proposal: dict[str, Any]) -> list
     return operations
 
 
+class _DispatchProgress:
+    """What a bounded dispatch saw, for classifying a failed pool (AW-13).
+
+    ``returned`` says that a submitted worker came back with a result, and
+    ``first_error`` holds the first exception a future carried. A pool failure
+    with neither a result nor a changed run record is the one a missing
+    ``__main__`` guard causes.
+    """
+
+    __slots__ = ("first_error", "returned")
+
+    def __init__(self) -> None:
+        self.returned = False
+        self.first_error: BaseException | None = None
+
+
+def _process_pool_failed(error: BaseException) -> RuntimeError:
+    """One GENESIS error for a process pool that died before any cell started."""
+    return RuntimeError(
+        "PROCESS_POOL_FAILED: the process pool failed before any protocol cell "
+        f"started ({type(error).__name__}: {error}); if execute_protocol was "
+        "called from a script, its top-level code may need to be under "
+        "if __name__ == '__main__':"
+    )
+
+
 def _dispatch_bounded(
-    pool: Any, worker: Any, trials: list[str], max_in_flight: int
+    pool: Any,
+    worker: Any,
+    trials: list[str],
+    max_in_flight: int,
+    progress: _DispatchProgress | None = None,
 ) -> list[tuple[bool, str]]:
     """Bounded result-queue dispatch (AW-13).
 
@@ -750,27 +791,46 @@ def _dispatch_bounded(
     the queue and are collected in submission order, giving both backpressure
     and a deterministic result order. Each result is (ok, diagnostic) so a
     failure is reported rather than reduced to a bare False.
+
+    ``progress``, when given, records whether a worker returned and the first
+    future exception, which is how the process path tells a pool that never
+    started a cell from one that broke after it had.
     """
     from concurrent.futures import FIRST_COMPLETED, Future, wait
 
     pending: dict[Future[tuple[bool, str]], int] = {}
     results: list[tuple[int, tuple[bool, str]]] = []
     next_index = 0
-    while next_index < len(trials) or pending:
-        while next_index < len(trials) and len(pending) < max(1, int(max_in_flight)):
-            pending[pool.submit(worker, trials[next_index])] = next_index
-            next_index += 1
-        done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
-        for future in done:
-            index = pending.pop(future)
-            error = future.exception()
-            if error is not None:
-                results.append((index, (False, f"{type(error).__name__}: {error}")))
-            else:
-                outcome = future.result()
-                results.append(
-                    (index, outcome if isinstance(outcome, tuple) else (bool(outcome), ""))
-                )
+    try:
+        while next_index < len(trials) or pending:
+            while next_index < len(trials) and len(pending) < max(1, int(max_in_flight)):
+                pending[pool.submit(worker, trials[next_index])] = next_index
+                next_index += 1
+            done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                error = future.exception()
+                if error is not None:
+                    if progress is not None and progress.first_error is None:
+                        progress.first_error = error
+                    results.append((index, (False, f"{type(error).__name__}: {error}")))
+                else:
+                    if progress is not None:
+                        progress.returned = True
+                    outcome = future.result()
+                    results.append(
+                        (index, outcome if isinstance(outcome, tuple) else (bool(outcome), ""))
+                    )
+    except Exception:
+        # A submit or wait failure leaves already-submitted futures behind. One
+        # that finished before the failure is a worker that returned, even if
+        # its result was never collected.
+        if progress is not None:
+            progress.returned = progress.returned or any(
+                future.done() and not future.cancelled() and future.exception() is None
+                for future in pending
+            )
+        raise
     results.sort(key=lambda item: item[0])
     return [outcome for _, outcome in results]
 
@@ -811,7 +871,7 @@ def _run_trial_worker(
     """
     service = GenesisService(workspace)
     try:
-        service.execute_run(trial_id, max_concurrency=max_concurrency)
+        service.execute_run(trial_id, max_concurrency=max_concurrency, _protocol_cell=True)
         status = str(service.get_run(trial_id)["status"])
         return (status == "completed", "" if status == "completed" else f"status={status}")
     except Exception as exc:
@@ -934,6 +994,17 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("PROPOSAL_INVALID: response JSON must be an object")
     return value
+
+
+def _degraded_parameters(response: Any) -> list[str]:
+    """The parameters a response's provider downgraded, if it records any."""
+    metadata = getattr(response, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return []
+    degraded = metadata.get("degraded_parameters")
+    if not isinstance(degraded, list | tuple):
+        return []
+    return [str(key) for key in degraded]
 
 
 def _joined_relation_name(left: str, right: str, on: str) -> str:
@@ -1921,20 +1992,33 @@ class GenesisService:
             stored["api_key"] = api_key
         return stored
 
-    def _runtime_profile(self, model_id: str, compiled: Mapping[str, Any]) -> dict[str, Any]:
-        """The local profile a compiled model runs on: its endpoint_ref, else its id.
+    @staticmethod
+    def _runtime_profile_id(model_id: str, compiled: Mapping[str, Any]) -> str:
+        """The id of the local profile a compiled model runs on.
 
         endpoint_ref is documented as a name resolved from local configuration;
         nothing resolved it, so a model bound to a named profile ran on whatever
-        profile shared its id. A name with no profile is refused rather than
-        falling back, since falling back is exactly what went unnoticed.
+        profile shared its id. This is the one rule: ``_runtime_profile``, the
+        concurrency lookup and the override check all take it.
         """
         named = str(compiled.get("endpoint_ref") or "")
         if not named or "://" in named:
-            return self._full_model_profile(model_id)
+            return model_id
+        return named
+
+    def _runtime_profile(self, model_id: str, compiled: Mapping[str, Any]) -> dict[str, Any]:
+        """The local profile a compiled model runs on: its endpoint_ref, else its id.
+
+        A name with no profile is refused rather than falling back, since falling
+        back is exactly what went unnoticed.
+        """
+        named = str(compiled.get("endpoint_ref") or "")
+        profile_id = self._runtime_profile_id(model_id, compiled)
         try:
-            return self._full_model_profile(named)
+            return self._full_model_profile(profile_id)
         except KeyError as exc:
+            if not named or "://" in named:
+                raise
             raise ValueError(
                 f"MODEL_PROFILE: model '{model_id}' is bound to endpoint_ref '{named}', "
                 "but no local model profile has that id"
@@ -3433,19 +3517,6 @@ class GenesisService:
             _check_profile_drift(
                 profile_id, configured, profile, str(resolved_build.get("build_hash", ""))
             )
-            provider: Any
-            if provider_kind == "answer-pool":
-                provider = self._answer_pool_provider(configured)
-            else:
-                provider = OpenAICompatibleProvider(
-                    base_url=str(configured["base_url"]),
-                    model=str(configured["model"]),
-                    api_key_env=str(configured["api_key_env"]),
-                    api_key=configured.get("api_key"),
-                    timeout=float(configured.get("timeout", 60)),
-                    cancel_event=cancel_event,
-                    max_retries=int(configured.get("max_retries", DEFAULT_MAX_RETRIES)),
-                )
             prompt_ref = process.get("prompt_ref")
             prompt_template = (
                 prompt_templates.get(prompt_ref, "{context}")
@@ -3465,6 +3536,7 @@ class GenesisService:
                 )
             output_schema = None
             output_schema_validator = None
+            output_schema_ref: str | None = None
             output_key = "response"
             # Outputs are properties of the compiled process, not the executor binding.
             compiled_outputs = process.get("outputs")
@@ -3490,6 +3562,7 @@ class GenesisService:
                     )
                 if isinstance(schema_ref, str) and schema_ref in schema_catalog:
                     output_schema = schema_catalog[schema_ref]
+                    output_schema_ref = schema_ref
                     if schema_catalog_validator is not None:
                         bound_schema_id = schema_ref
                         catalog_validator = schema_catalog_validator
@@ -3505,6 +3578,46 @@ class GenesisService:
                 raise ValueError(
                     "SEMANTIC_EVALUATOR_SCHEMA: semantic-evaluator requires "
                     "a declared output schema"
+                )
+            # Ask for the output schema only when the package model declares the
+            # capability and nothing in the merged parameters already says how to
+            # format the reply. An explicit response_format wins, and a profile
+            # that cannot take the format must not be sent it.
+            added_parameters: frozenset[str] = frozenset()
+            capabilities = profile.get("capabilities")
+            if (
+                mode in {"generative", "semantic-evaluator"}
+                and provider_kind == "openai-compatible"
+                and isinstance(capabilities, (list, tuple))
+                and "structured-output" in capabilities
+                and output_schema is not None
+                and output_schema_ref is not None
+                and "response_format" not in parameters
+            ):
+                parameters = {
+                    **parameters,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": output_schema_ref[:64],
+                            "schema": output_schema,
+                        },
+                    },
+                }
+                added_parameters = frozenset({"response_format"})
+            provider: Any
+            if provider_kind == "answer-pool":
+                provider = self._answer_pool_provider(configured)
+            else:
+                provider = OpenAICompatibleProvider(
+                    base_url=str(configured["base_url"]),
+                    model=str(configured["model"]),
+                    api_key_env=str(configured["api_key_env"]),
+                    api_key=configured.get("api_key"),
+                    timeout=float(configured.get("timeout", 60)),
+                    cancel_event=cancel_event,
+                    max_retries=int(configured.get("max_retries", DEFAULT_MAX_RETRIES)),
+                    added_parameters=added_parameters,
                 )
             executors[process["id"]] = ProviderExecutor(
                 provider,
@@ -3526,7 +3639,21 @@ class GenesisService:
         *,
         executor_overrides: Mapping[str, Any] | None = None,
         max_concurrency: int | Mapping[str, int] | None = None,
+        _attempt_grants: Mapping[str, int] | None = None,
+        _protocol_cell: bool = False,
     ) -> dict[str, Any]:
+        """Execute a run; ``_attempt_grants`` is full replay's internal limit grant.
+
+        ``_attempt_grants`` is keyword-only and private: it maps an invocation id
+        of THIS run to the extra attempt sets its source recorded, and only
+        ``replay_run`` in ``ReplayMode.FULL`` builds it. No route, CLI flag or
+        run-record field reads it.
+
+        ``_protocol_cell`` is keyword-only and private: only ``execute_protocol``'s
+        two dispatch paths pass it, so a refusal there marks the cell failed with
+        the reason. No route, CLI flag or run-record field reads it, which keeps a
+        single ``execute_run`` refusal leaving the run as it was.
+        """
         run = self.get_run(run_id)
         # A malformed override is refused before the run changes state -- even for
         # a completed run, which would otherwise ignore it -- so a typo never leaves
@@ -3549,7 +3676,11 @@ class GenesisService:
             lease.start()
             self._leases[run_id] = lease
             return self._execute_claimed_run(
-                run_id, executor_overrides=executor_overrides, max_concurrency=override
+                run_id,
+                executor_overrides=executor_overrides,
+                max_concurrency=override,
+                _attempt_grants=_attempt_grants,
+                _protocol_cell=_protocol_cell,
             )
         finally:
             if lease is not None:
@@ -3580,15 +3711,25 @@ class GenesisService:
         *,
         executor_overrides: Mapping[str, Any] | None,
         max_concurrency: int | dict[str, int] | None,
+        _attempt_grants: Mapping[str, int] | None = None,
+        _protocol_cell: bool = False,
     ) -> dict[str, Any]:
         """Execute a run this process has claimed, logging how it ended."""
         started = [False]
+        failure: dict[str, Any] = {}
+        # A protocol cell is marked failed by a refusal only when it was
+        # ``created`` when dispatched: a paused cell refused in preflight keeps
+        # its status and record. Read before the body, which never moves a
+        # run out of ``created`` before its preflight passes.
+        dispatched_status = self.get_run(run_id)["status"] if _protocol_cell else None
         try:
             result = self._execute_claimed_run_body(
                 run_id,
                 executor_overrides=executor_overrides,
                 max_concurrency=max_concurrency,
                 started=started,
+                failure=failure,
+                _attempt_grants=_attempt_grants,
             )
         except Exception as exc:
             # A lost lease leaves the run to the process that took it over.
@@ -3596,7 +3737,25 @@ class GenesisService:
                 event = "run_stopped"
             else:
                 event = "run_failed" if started[0] else "run_refused"
-            self._log_event(event, run_id=run_id, error=exc)
+            if event == "run_failed" and failure.get("kind"):
+                # A failed run says why: the record's kind, process, phase and
+                # error, and whether the reason reached the run record. Its
+                # error is GENESIS's own text, never the executor's exception.
+                self._log_event(
+                    event,
+                    run_id=run_id,
+                    **{key: failure.get(key) for key in ("kind", "process_id", "phase", "error")},
+                    failed_by_recorded=failure.get("failed_by_recorded", False),
+                )
+            elif event == "run_refused" and _protocol_cell:
+                # A refused protocol cell records why, so GET /runs/{id} no
+                # longer shows a run that looks as if it never ran. The write
+                # is the only one made here: a rejected or failed write leaves
+                # the cell exactly as it was.
+                cell_failed = self._mark_refused_cell(run_id, dispatched_status, exc)
+                self._log_event(event, run_id=run_id, error=exc, cell_failed=cell_failed)
+            else:
+                self._log_event(event, run_id=run_id, error=exc)
             raise
         if result["status"] == "paused":
             paused = ((self.get_run(run_id).get("executions") or [{}])[-1]).get("paused_by") or {}
@@ -3616,6 +3775,8 @@ class GenesisService:
         executor_overrides: Mapping[str, Any] | None,
         max_concurrency: int | dict[str, int] | None,
         started: list[bool],
+        failure: dict[str, Any] | None = None,
+        _attempt_grants: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         """Execute a run this process has claimed (see ``execute_run``).
 
@@ -3666,6 +3827,7 @@ class GenesisService:
             run = self.persistence.transition_run(run_id, "running", run["version"])
         started[0] = True
         self._log_event("run_started", run_id=run_id, resumed_from=resumed_from)
+        failure = failure if failure is not None else {}
         try:
             if run.get("manifest") is None:
                 run = self.persistence.attach_run_manifest(
@@ -3677,13 +3839,34 @@ class GenesisService:
                 executor_overrides=executor_overrides,
                 max_concurrency=max_concurrency,
                 resumed_from=resumed_from if resumed_from != "created" else None,
+                failure=failure,
+                _attempt_grants=_attempt_grants,
             )
         except Exception as exc:
             latest = self.get_run(run_id)
             # A lost lease means another process holds the run: its status is that
             # process's to set, and marking it failed would end a run still going.
-            if latest["status"] == "running" and not str(exc).startswith("RUN_LEASE_LOST"):
-                self.persistence.transition_run(run_id, "failed", latest["version"])
+            # A pause whose own status transition failed has already recorded why
+            # in this segment's execution; leaving the run running lets a resume
+            # retry the transition instead of turning a resumable pause into a
+            # failed run. A failure the dispatch already recorded is not recorded
+            # twice, and a rejected transition is never retried with a re-read
+            # version.
+            if (
+                latest["status"] == "running"
+                and not isinstance(exc, _PauseTransitionFailed)
+                and not str(exc).startswith("RUN_LEASE_LOST")
+                and not failure.get("_handled")
+            ):
+                failure["_handled"] = True
+                self._record_started_run_failure(
+                    run_id,
+                    latest,
+                    exc,
+                    controller=None,
+                    failure=failure,
+                    append_segment=not failure.get("_execution_recorded", False),
+                )
             raise
 
     def _check_build_unchanged(self, run: Mapping[str, Any]) -> None:
@@ -3805,46 +3988,66 @@ class GenesisService:
     def _check_override_profiles(self, run: Mapping[str, Any], override: Mapping[str, int]) -> None:
         """Refuse a per-profile override that could not affect the run.
 
-        A profile the build does not declare is a mistake; one it declares but no
-        process uses would be accepted, recorded and silently have no effect.
+        A key is read only as a local profile id: the id ``_runtime_profile``
+        resolves each compiled model the run's processes call to. A key that is a
+        used model's compiled id, bound to a profile with another id, is refused
+        with that profile id, because the compiled-model and local-profile
+        namespaces are independent and only the profile id means anything here.
         """
         build_ref = run.get("build") or run.get("build_path")
-        declared: set[str] = set()
-        used: set[str] = set()
+        compiled_ids: dict[str, str] = {}
         if build_ref:
             build_path = self.resolve_path(build_ref)
+            compiled: dict[str, Mapping[str, Any]] = {}
             profiles_path = build_path / "model_profiles.json"
             if profiles_path.is_file():
-                declared = {
-                    str(profile.get("id"))
+                compiled = {
+                    str(profile["id"]): profile
                     for profile in json.loads(profiles_path.read_text())
-                    if isinstance(profile, dict)
+                    if isinstance(profile, dict) and profile.get("id")
                 }
             processes_path = build_path / "processes.json"
             if processes_path.is_file():
                 for process in json.loads(processes_path.read_text()):
                     binding = process.get("executor") if isinstance(process, dict) else None
-                    if isinstance(binding, dict) and isinstance(binding.get("model_profile"), str):
-                        used.add(binding["model_profile"])
-        unknown = sorted(set(override) - declared)
-        if unknown:
+                    model_id = binding.get("model_profile") if isinstance(binding, dict) else None
+                    if isinstance(model_id, str) and model_id in compiled:
+                        compiled_ids[model_id] = self._runtime_profile_id(
+                            model_id, compiled[model_id]
+                        )
+        used_profiles = set(compiled_ids.values())
+        stray = sorted(set(override) - used_profiles)
+        if not stray:
+            return
+        obsolete = [key for key in stray if key in compiled_ids]
+        if obsolete:
+            details = ", ".join(f"'{key}' -> '{compiled_ids[key]}'" for key in obsolete)
             raise ValueError(
-                "MAX_CONCURRENCY: override names model profiles this run's build does not "
-                f"declare: {', '.join(unknown)}"
+                "MAX_CONCURRENCY: override key(s) name compiled model ids, not the local "
+                f"model profile ids a process calls: {details}; use the profile id instead"
             )
-        unused = sorted(set(override) - used)
-        if unused:
-            raise ValueError(
-                "MAX_CONCURRENCY: override names model profiles no process in this run's "
-                f"build uses, so it would have no effect: {', '.join(unused)}"
-            )
+        raise ValueError(
+            "MAX_CONCURRENCY: override names local model profiles no process in this "
+            f"run's build uses, so it would have no effect: {', '.join(stray)}"
+        )
 
     def _effective_concurrency(
-        self, profile_ids: Iterable[str], override: int | Mapping[str, int] | None
+        self,
+        model_profiles: Mapping[str, Mapping[str, Any]],
+        override: int | Mapping[str, int] | None,
     ) -> dict[str, dict[str, Any]]:
-        """The concurrency each model profile runs at in this execution, and why."""
+        """The concurrency each local model profile runs at in this execution, and why.
+
+        The limit, the override and the record are keyed by the local profile id
+        ``_runtime_profile_id`` resolves each compiled model to, so a model bound
+        through ``endpoint_ref`` runs at its profile's limit rather than at 1.
+        """
         resolved: dict[str, dict[str, Any]] = {}
-        for profile_id in sorted(profile_ids):
+        for model_id in sorted(model_profiles):
+            profile_id = self._runtime_profile_id(str(model_id), model_profiles[model_id])
+            if profile_id in resolved:
+                # Two compiled models bound to one profile give one entry.
+                continue
             if isinstance(override, int):
                 resolved[profile_id] = {"max_concurrency": override, "source": "override"}
                 continue
@@ -3857,6 +4060,8 @@ class GenesisService:
             try:
                 configured = self._full_model_profile(profile_id)
             except KeyError:
+                # An unresolvable profile is the preflight's to refuse; a model
+                # no process calls must not make concurrency resolution raise.
                 continue
             resolved[profile_id] = {
                 "max_concurrency": int(configured.get("max_concurrency", 1)),
@@ -3872,6 +4077,8 @@ class GenesisService:
         executor_overrides: Mapping[str, Any] | None = None,
         max_concurrency: int | Mapping[str, int] | None = None,
         resumed_from: str | None = None,
+        failure: dict[str, Any] | None = None,
+        _attempt_grants: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         """Dispatch a claimed run's processes under its recorded seed scheme.
 
@@ -3883,6 +4090,7 @@ class GenesisService:
         run draws its old seeds and a run started now draws current ones.
         """
         cancel_event = threading.Event()
+        failure = failure if failure is not None else {}
 
         def _status_provider() -> str:
             lease = self._leases.get(run_id)
@@ -4010,10 +4218,14 @@ class GenesisService:
                 },
             )
             execution_recorded = True
+            failure["_execution_recorded"] = True
             for process in processes:
                 binding = process.get("executor")
-                profile_id = binding.get("model_profile") if isinstance(binding, Mapping) else None
-                if isinstance(profile_id, str) and profile_id in model_concurrency:
+                model_id = binding.get("model_profile") if isinstance(binding, Mapping) else None
+                if not isinstance(model_id, str) or model_id not in model_profiles:
+                    continue
+                profile_id = self._runtime_profile_id(model_id, model_profiles[model_id])
+                if profile_id in model_concurrency:
                     concurrency_by_process[str(process["id"])] = int(
                         model_concurrency[profile_id]["max_concurrency"]
                     )
@@ -4058,6 +4270,7 @@ class GenesisService:
             output_schema_validator=output_schema_validator,
             max_concurrency=concurrency_by_process,
             cancel_event=cancel_event,
+            attempt_grants=_attempt_grants,
         )
         try:
             # Randomness derives from the ROOT source's experiment,
@@ -4095,12 +4308,20 @@ class GenesisService:
                 condition=dict(run.get("condition", {"id": run.get("condition_id", "base")})),
                 matching=dict(protocol.get("matching", {})) if build_ref else {},
             )
-        except Exception:
+        except Exception as exc:
             if execution_recorded:
                 self._record_execution_outcome(run_id, controller)
             latest = self.get_run(run_id)
+            failure["_handled"] = True
             if latest["status"] == "running":
-                self.persistence.transition_run(run_id, "failed", latest["version"])
+                self._record_started_run_failure(
+                    run_id,
+                    latest,
+                    exc,
+                    controller=controller,
+                    failure=failure,
+                    append_segment=not execution_recorded,
+                )
             raise
         # A run cut short by its event cap must say so even when nothing else
         # about the execution was worth recording.
@@ -4138,7 +4359,16 @@ class GenesisService:
         if controller.status == "paused":
             if latest["status"] == "paused":
                 return latest
-            return self.persistence.transition_run(run_id, "paused", latest["version"])
+            try:
+                return self.persistence.transition_run(run_id, "paused", latest["version"])
+            except Exception as exc:  # noqa: BLE001 - re-raised as the pause marker
+                # Only this branch may leave the run running: its pause is
+                # already in this segment's execution, and a resume retries the
+                # transition. Every other dispatch failure still fails the run.
+                raise _PauseTransitionFailed(
+                    f"RUN_PAUSE_NOT_RECORDED: run '{run_id}' paused, but its status "
+                    f"transition failed: {exc}"
+                ) from exc
         return self.persistence.transition_run(run_id, "completed", latest["version"])
 
     def _record_execution_outcome(self, run_id: str, controller: Any) -> None:
@@ -4177,6 +4407,138 @@ class GenesisService:
             # failing to write it must neither mask the run's own error nor turn
             # a completed or paused run into a failed one.
             return
+
+    def _mark_refused_cell(
+        self, run_id: str, dispatched_status: str | None, exc: BaseException
+    ) -> bool:
+        """Mark a protocol cell refused before it started as failed, with why.
+
+        Returns whether the write succeeded. Only a cell that was ``created``
+        when dispatched is marked: a paused cell refused in preflight keeps its
+        status and record. ``RUN_ALREADY_EXECUTING`` and ``OPERATIONS_BLOCKED``
+        are conditions of the machine, not of the cell, so they leave it alone
+        too. The single ``fail_run`` call is the only write: a write another
+        writer rejects, or one that raises, leaves the cell as it was, and no
+        plain ``created -> failed`` transition is attempted without the reason.
+        """
+        if dispatched_status != "created":
+            return False
+        if str(exc).startswith(("RUN_ALREADY_EXECUTING", "OPERATIONS_BLOCKED")):
+            return False
+        try:
+            latest = self.get_run(run_id)
+            if latest["status"] != "created":
+                return False
+            self.persistence.fail_run(
+                run_id,
+                int(latest["version"]),
+                self._failed_by(None, exc, refused=True),
+                append_segment=True,
+            )
+        except Exception:  # noqa: BLE001 - the refusal itself is what is raised
+            return False
+        return True
+
+    def _record_started_run_failure(
+        self,
+        run_id: str,
+        latest: Mapping[str, Any],
+        exc: BaseException,
+        *,
+        controller: Any,
+        failure: dict[str, Any],
+        append_segment: bool,
+    ) -> None:
+        """Write why a started run failed, in the same transaction as the status.
+
+        A rejected transition is another writer's decision: nothing is written,
+        the version is not re-read, and no fallback runs. Any other failure of
+        the combined write settles the run with the plain transition at the
+        version read, so a run is never left ``running`` because its reason
+        could not be recorded. The caller's original error is always preserved.
+        """
+        reason = self._failed_by(controller, exc)
+        failure.update(
+            {
+                "kind": reason["kind"],
+                "process_id": reason["process_id"],
+                "phase": reason["phase"],
+                "error": reason["error"],
+                "failed_by_recorded": False,
+            }
+        )
+        try:
+            self.persistence.fail_run(
+                run_id, int(latest["version"]), reason, append_segment=append_segment
+            )
+            failure["failed_by_recorded"] = True
+            return
+        except Exception as recording:  # noqa: BLE001 - the original error wins
+            if str(recording).startswith(("EXPECTED_VERSION", "RUN_TRANSITION")):
+                return
+        try:
+            self.persistence.transition_run(run_id, "failed", int(latest["version"]))
+        except Exception:  # noqa: BLE001 - the run keeps what another writer left
+            return
+
+    def _failed_by(
+        self, controller: Any, exc: BaseException, *, refused: bool = False
+    ) -> dict[str, Any]:
+        """The reason GENESIS records for a run it moves to ``failed``.
+
+        The process fields come from the attempt the controller says failed;
+        ``run_error`` covers a failure the controller did not tie to an attempt,
+        and ``refused`` a protocol cell ``execute_run`` refused before it
+        started. The error is GENESIS's own text: a provider's body is dropped, a
+        schema failure names its count and event instead of quoting the output,
+        and every other error is the recorded one, cut to 300 characters.
+        """
+        at = datetime.now(UTC).isoformat()
+        source = getattr(controller, "failure_reason", None) if controller is not None else None
+        if not refused and isinstance(source, Mapping) and source.get("kind") == "process_failed":
+            return {
+                "kind": "process_failed",
+                "process_id": source.get("process_id"),
+                "actors": list(source.get("actors") or []),
+                "phase": source.get("phase"),
+                "invocation_id": source.get("invocation_id"),
+                "attempt": source.get("attempt"),
+                "event_id": source.get("event_id"),
+                "error": self._failed_by_error(source),
+                "at": at,
+            }
+        error = str(exc)
+        if error.startswith("PROVIDER_"):
+            error = _own_words(error)
+        return {
+            "kind": "refused" if refused else "run_error",
+            "process_id": None,
+            "actors": None,
+            "phase": None,
+            "invocation_id": None,
+            "attempt": None,
+            "event_id": None,
+            "error": error[:300],
+            "at": at,
+        }
+
+    @staticmethod
+    def _failed_by_error(source: Mapping[str, Any]) -> str:
+        raw = str(source.get("error") or "")
+        code = str(source.get("code") or "")
+        if raw.startswith("PROVIDER_"):
+            return _own_words(raw)
+        if code == "OUTPUT_VALIDATION_FAILED" or raw.startswith("OUTPUT_VALIDATION_FAILED"):
+            attempt = int(source.get("attempt") or 0)
+            limit = int(source.get("attempt_limit") or attempt)
+            count = int(source.get("validation_errors") or 0)
+            event_id = str(source.get("event_id") or "")
+            detail = f"{count} validation error{'s' if count != 1 else ''}"
+            return (
+                f"OUTPUT_VALIDATION_FAILED: {detail} on attempt {attempt} of {limit}; "
+                f"the details are in event {event_id}"
+            )[:300]
+        return raw[:300]
 
     def _record_process_instances(self, run_id: str, controller: Any) -> None:
         """Persist ProcessInstance rows derivable from dispatch/commit logs (AW-15)."""
@@ -4538,6 +4900,7 @@ class GenesisService:
                     trial_id,
                     executor_overrides=executor_overrides,
                     max_concurrency=max_concurrency,
+                    _protocol_cell=True,
                 )
                 run = self.get_run(trial_id)
                 status = str(run["status"])
@@ -4564,8 +4927,35 @@ class GenesisService:
                 worker = partial(
                     _run_trial_worker, str(self.workspace), max_concurrency=max_concurrency
                 )
-                with ProcessPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-                    outcomes = _dispatch_bounded(pool, worker, trial_ids, max_workers)
+                from concurrent.futures.process import BrokenProcessPool
+
+                progress = _DispatchProgress()
+                # A run may already exist, completed, paused or failed, when the
+                # protocol dispatches it (the ALREADY_EXISTS path). Only a status
+                # that changed during this dispatch is a cell that started.
+                status_at_dispatch = {
+                    trial_id: str(self.get_run(trial_id).get("status")) for trial_id in trial_ids
+                }
+
+                def cells_untouched() -> bool:
+                    return all(
+                        str(self.get_run(trial_id).get("status")) == status_at_dispatch[trial_id]
+                        for trial_id in trial_ids
+                    )
+
+                try:
+                    with ProcessPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+                        outcomes = _dispatch_bounded(pool, worker, trial_ids, max_workers, progress)
+                except Exception as exc:
+                    if progress.returned or not cells_untouched():
+                        raise
+                    raise _process_pool_failed(exc) from exc
+                if (
+                    not progress.returned
+                    and isinstance(progress.first_error, BrokenProcessPool)
+                    and cells_untouched()
+                ):
+                    raise _process_pool_failed(progress.first_error) from progress.first_error
             else:
                 with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as thread_pool:
                     outcomes = _dispatch_bounded(thread_pool, dispatch_one, trial_ids, max_workers)
@@ -5944,6 +6334,12 @@ class GenesisService:
                 break
             retry += 1
             replay_run_id = f"{run_id}-replay-{child_key}-retry{retry}"
+        # Only FULL reproduces the whole recorded trajectory from recordings.
+        # PARTIAL and BRANCH re-execute their suffix live, so a source marker in
+        # the frozen prefix says nothing about their own limit.
+        attempt_grants = (
+            self._replay_attempt_grants(run_id, replay_run_id) if mode == ReplayMode.FULL else {}
+        )
         try:
             self.create_run(
                 {
@@ -5990,7 +6386,11 @@ class GenesisService:
                     existing.get("status") == "created"
                     and not self.persistence.event_marker(replay_run_id)[0]
                 ):
-                    self.execute_run(replay_run_id, executor_overrides=executor_overrides)
+                    self.execute_run(
+                        replay_run_id,
+                        executor_overrides=executor_overrides,
+                        _attempt_grants=attempt_grants or None,
+                    )
                 return {
                     "run_id": replay_run_id,
                     "source_run_id": run_id,
@@ -6007,7 +6407,11 @@ class GenesisService:
                     },
                 }
             raise
-        self.execute_run(replay_run_id, executor_overrides=executor_overrides)
+        self.execute_run(
+            replay_run_id,
+            executor_overrides=executor_overrides,
+            _attempt_grants=attempt_grants or None,
+        )
         return {
             "run_id": replay_run_id,
             "source_run_id": run_id,
@@ -6059,6 +6463,66 @@ class GenesisService:
                 entry.update(committed)
             recorded.setdefault(process_id, []).append(entry)
         return recorded
+
+    def _replay_attempt_grants(self, run_id: str, child_run_id: str) -> dict[str, int]:
+        """The lineage's attempt grants, keyed by the replay child's invocation ids.
+
+        An invocation that exhausted its attempts on invalid output committed
+        one ``process_failed`` row carrying ``metadata.exhausted ==
+        "output_invalid"`` per pause, and each pause granted it ``max_attempts``
+        more attempts on resume. A failed attempt commits no artifact, so a full
+        replay fails those attempts with ``REPLAY_RECORD_MISSING`` and then must
+        be allowed as far as the source got.
+
+        A replay child is a new run whose ledger has no marker of its own, so
+        replaying that child must find the allowance the root earned. The count
+        is therefore read along the whole chain of ``full`` replay links, from
+        the source back through its ancestors: a full replay child was itself
+        granted whatever its own lineage earned. The walk follows ``replay_of``
+        only while a visited run is a FULL replay; a partial, branch or artifact
+        child re-executes its suffix live, so its own markers are all it can
+        claim. A cyclic lineage is refused, and a missing ancestor ends the walk,
+        as for ``_resolve_seed_scheme``. Only committed rows are read; the child
+        writes no marker, and ``RunController._attempt_limit`` remains the one
+        rule that reads the result.
+        """
+        counts: dict[tuple[str, tuple[str, ...], int | float], int] = {}
+        current_id = run_id
+        seen: set[str] = set()
+        while True:
+            if current_id in seen:
+                raise ValueError("REPLAY_LINEAGE_INVALID: cyclic attempt-grant lineage")
+            seen.add(current_id)
+            try:
+                current = self.get_run(current_id)
+            except NotFoundError:
+                # An imported ancestor's record is not in this workspace: the
+                # walk stops at it, as the seed-scheme walk does.
+                break
+            for event in self.trace_run(current_id, evidence=False):
+                if event.get("kind") != "process_failed":
+                    continue
+                if (event.get("metadata") or {}).get("exhausted") != "output_invalid":
+                    continue
+                process_id = str(event.get("process_id") or "")
+                if not process_id:
+                    continue
+                # The same coordinates the child's controller spells into its
+                # invocation id, read from the row, never parsed out of an id.
+                key = (
+                    process_id,
+                    tuple(str(actor) for actor in event.get("actors") or ()),
+                    event.get("phase", 0),
+                )
+                counts[key] = counts.get(key, 0) + 1
+            parent = str(current.get("replay_of") or "")
+            if not parent or current.get("replay_mode") != ReplayMode.FULL.value:
+                break
+            current_id = parent
+        return {
+            _invocation_id_for(child_run_id, process_id, actors, phase): count
+            for (process_id, actors, phase), count in counts.items()
+        }
 
     def _committed_effects(self, run_id: str) -> dict[tuple[str, int], dict[str, Any]]:
         """The consequences each recorded invocation actually committed.
@@ -6862,6 +7326,11 @@ class GenesisService:
                 f"MODEL_PROFILE: answer-pool profile '{profile_id}' cannot act as the "
                 "assistant; choose an openai-compatible profile"
             )
+        configured = profile.get("parameters")
+        # Only a format GENESIS adds may be downgraded on a 400. An explicit
+        # response_format is the profile's own setting, so the provider is told
+        # about neither the added key nor a fallback for it.
+        adds_format = not (isinstance(configured, Mapping) and "response_format" in configured)
         return OpenAICompatibleProvider(
             base_url=str(profile["base_url"]),
             model=str(profile["model"]),
@@ -6869,6 +7338,17 @@ class GenesisService:
             api_key=profile.get("api_key"),
             timeout=float(profile.get("timeout", 60)),
             max_retries=int(profile.get("max_retries", DEFAULT_MAX_RETRIES)),
+            **cast(
+                dict[str, Any],
+                (
+                    {
+                        "added_parameters": {"response_format"},
+                        "parameter_fallbacks": {"response_format": {"type": "json_object"}},
+                    }
+                    if adds_format
+                    else {}
+                ),
+            ),
         )
 
     def _approved_upstream_projections(self, session: Any) -> dict[str, str]:
@@ -7168,6 +7648,7 @@ class GenesisService:
                 profile=profile,
                 prompt=request,
                 schema=_workflow_schema("assistant-evaluation.schema.json"),
+                response_model=AssistantEvaluation,
                 validator=_validate_evaluation,
             )
         except _ElicitationOutputFailure as exc:
@@ -7334,6 +7815,7 @@ class GenesisService:
                 profile=profile,
                 prompt=request,
                 schema=_workflow_schema("specification-patch.schema.json"),
+                response_model=ElicitationSpecificationPatch,
                 validator=_validate_patch,
             )
         except _ElicitationOutputFailure as exc:
@@ -7356,6 +7838,7 @@ class GenesisService:
     def _structured_elicitation_parameters(
         provider: Any,
         configured: Mapping[str, Any],
+        response_model: type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         parameters = dict(configured)
         try:
@@ -7363,10 +7846,20 @@ class GenesisService:
         except (AttributeError, TypeError, ValueError):
             capabilities = None
         if capabilities is not None and bool(getattr(capabilities, "structured_output", False)):
-            parameters.setdefault(
-                "response_format",
-                {"type": "json_object"},
+            # json_object only asks for JSON; the response model's schema also
+            # carries the enums and types the reply is validated against.
+            added = (
+                {"type": "json_object"}
+                if response_model is None
+                else {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": response_model.__name__,
+                        "schema": response_model.model_json_schema(),
+                    },
+                }
             )
+            parameters.setdefault("response_format", added)
         return parameters
 
     def _generate_validated_elicitation_output(
@@ -7377,11 +7870,12 @@ class GenesisService:
         prompt: str,
         schema: dict[str, Any],
         validator: Callable[[str], Any],
+        response_model: type[BaseModel] | None = None,
         max_repairs: int = 2,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """Generate typed output with at most two deterministic repair calls."""
         parameters = self._structured_elicitation_parameters(
-            provider, profile.get("parameters", {})
+            provider, profile.get("parameters", {}), response_model
         )
         attempts: list[dict[str, Any]] = []
         current_prompt = prompt
@@ -7408,6 +7902,7 @@ class GenesisService:
                     f"ASSISTANT_UNAVAILABLE: model call failed: {exc}", attempts
                 ) from exc
             text = response.text if hasattr(response, "text") else str(response)
+            degraded = _degraded_parameters(response)
             try:
                 validated = validator(text)
             except (ValueError, ValidationError) as exc:
@@ -7418,6 +7913,7 @@ class GenesisService:
                         "status": "invalid",
                         "request_id": getattr(response, "request_id", None),
                         "error": last_error[:1000],
+                        **({"degraded_parameters": degraded} if degraded else {}),
                     }
                 )
                 if attempt_number > max_repairs:
@@ -7438,6 +7934,7 @@ class GenesisService:
                     "attempt": attempt_number,
                     "status": "valid",
                     "request_id": getattr(response, "request_id", None),
+                    **({"degraded_parameters": degraded} if degraded else {}),
                 }
             )
             return validated, response, attempts
@@ -9266,7 +9763,18 @@ class GenesisService:
         import hashlib
         import sqlite3
 
-        source_path = self.resolve_path(source)
+        try:
+            source_path = self.resolve_path(source)
+        except ValueError as exc:
+            # Import is the one path operation whose caller can fix a containment
+            # refusal by moving the bundle; saying so here keeps the API and CLI
+            # message the same without changing resolve_path for export.
+            if not str(exc).startswith("WORKSPACE_CONTAINMENT:"):
+                raise
+            raise ValueError(
+                f"WORKSPACE_CONTAINMENT: path escapes workspace: {source}. "
+                "Copy the bundle into the workspace and import it from there."
+            ) from None
         if not source_path.is_dir():
             raise ValueError("IMPORT_SOURCE: source must be a bundle directory")
         for required in ("run_manifest.json", "events.json", "artifacts.json"):
@@ -9752,9 +10260,13 @@ class GenesisService:
             "checks": checks,
         }
 
-    def backup_run(self, run_id: str, destination: str | Path) -> dict[str, Any]:
-        """Back up the entire local database and the object files it references (M5)."""
-        self.get_run(run_id)
+    def backup_database(self, destination: str | Path) -> dict[str, Any]:
+        """Back up the entire local database and the object files it references (M5).
+
+        A backup is of the whole workspace, never of one run, so there is no run
+        id: the database and every object file its records reference travel
+        together, as ``persistence.backup_to`` writes them.
+        """
         target = self.resolve_path(destination)
         path = self.persistence.backup_to(target)
         return {

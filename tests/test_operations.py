@@ -49,7 +49,7 @@ def test_backup_produces_restorable_sqlite_copy(tmp_path: Path) -> None:
     service = _workspace_with_run(tmp_path)
     try:
         target = service.workspace / "exports" / "backup.db"
-        result = service.backup_run("ops-run", target)
+        result = service.backup_database(target)
         assert result["status"] == "backed-up"
         assert target.is_file()
         connection = sqlite3.connect(target)

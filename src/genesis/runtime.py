@@ -205,6 +205,25 @@ def expand_protocol_conditions(protocol: Mapping[str, Any]) -> list[dict[str, An
     return conditions
 
 
+def _unreadable_reply_detail(message: str) -> str:
+    """What kind of unreadable reply a ``PROVIDER_RESPONSE:`` error names.
+
+    The provider's messages are GENESIS's own fixed words, but only the known
+    kinds are repeated so no provider- or reply-supplied text can reach
+    ``paused_by`` or the operational log through a future message.
+    """
+    lowered = message.lower()
+    if "invalid json" in lowered:
+        return "the reply is not JSON"
+    if "no chat completion choice" in lowered:
+        return "the reply has no completion choice"
+    if "must be text" in lowered:
+        return "the reply content is not text"
+    if "exceeded" in lowered:
+        return "the reply is over the size cap"
+    return "the reply could not be read"
+
+
 class _ReportedProcessFailure(RuntimeError):
     """Internal marker preventing a declared failed result being recorded twice."""
 
@@ -2389,6 +2408,19 @@ def _declared_order(process: Mapping[str, Any]) -> tuple[tuple[str, ...], ...] |
         return None
 
 
+def _invocation_id_for(
+    run_id: str, process_id: str, actor_ids: tuple[str, ...], phase: int | float
+) -> str:
+    """The id every attempt of one process turn shares.
+
+    Kept in one place so a caller that must name an invocation before the
+    controller builds its turn -- a full replay granting the source's attempt
+    limits -- spells it exactly as ``RunController._invocation_id`` does.
+    """
+    actor_suffix = f"-{'-'.join(actor_ids)}" if actor_ids else ""
+    return f"{run_id}-{process_id}{actor_suffix}-{phase}"
+
+
 @dataclass(frozen=True)
 class _ActorTurn:
     """One actor group's turn in one process and phase."""
@@ -2429,6 +2461,7 @@ class RunController:
         output_schema_validator: Callable[[str, Any], list[str]] | None = None,
         max_concurrency: Mapping[str, int] | None = None,
         cancel_event: Any | None = None,
+        attempt_grants: Mapping[str, int] | None = None,
     ):
         self.scheduler, self.registry, self.context_engine = scheduler, registry, context_engine
         # Per process: how many calls of one batch may run at once (CON-011).
@@ -2446,6 +2479,11 @@ class RunController:
         self.budget_exhausted = False
         # Why the run paused itself, when a provider could not serve a call.
         self.pause_reason: dict[str, Any] | None = None
+        # What the controller knows about the attempt whose last failure ended
+        # the run, in the way pause_reason records a pause. The service turns it
+        # into the execution segment's failed_by; a failure not tied to an
+        # attempt leaves it None and the service records run_error.
+        self.failure_reason: dict[str, Any] | None = None
         # Set when another process took the run over mid-execution.
         self.lease_lost = False
         # The last declared phase of this run, for stopped_with_work_remaining.
@@ -2457,6 +2495,16 @@ class RunController:
         # Invocation id -> the highest attempt already committed, so a resumed
         # run continues after it instead of re-emitting a committed attempt id.
         self._committed_attempts: dict[str, int] = {}
+        # Invocation id -> how many of its committed rows carry the
+        # ``exhausted == "output_invalid"`` marker. Each one granted a further
+        # ``max_attempts`` attempts when the run resumed, so the limit is
+        # rebuilt from the ledger, like the cursor above, and a restart agrees.
+        # A full replay also starts from the source's counts, keyed by the
+        # child's own invocation ids: the source's markers are the limit the
+        # child reaches its recorded success under, and the child writes none.
+        self._exhausted_marks: dict[str, int] = {
+            str(invocation): int(count) for invocation, count in (attempt_grants or {}).items()
+        }
         # Invocation id -> the (process, actors) turn it belongs to, so two
         # different turns that spell the same id are refused, not merged.
         self._invocation_owners: dict[str, tuple[str, tuple[str, ...]]] = {}
@@ -2916,6 +2964,16 @@ class RunController:
                 self._committed_attempts[invocation] = max(
                     self._committed_attempts.get(invocation, 0), attempt
                 )
+            if (
+                invocation
+                and event.get("kind") == "process_failed"
+                and (event.get("metadata") or {}).get("exhausted") == "output_invalid"
+            ):
+                # A pause granted this invocation another set of attempts, and
+                # the marker is what makes a resume, a restart and a second
+                # exhaustion agree on how many are left. No marker -- every
+                # ledger written before this change -- keeps the bare limit.
+                self._exhausted_marks[invocation] = self._exhausted_marks.get(invocation, 0) + 1
             # Owners come from the ledger too, so a turn resumed after a pause
             # cannot inherit an id a different turn committed before it.
             if invocation and event.get("process_id") is not None:
@@ -3192,8 +3250,9 @@ class RunController:
         and was never prepared -- so the collision went unrefused and the turn
         was silently skipped.
         """
-        actor_suffix = f"-{'-'.join(turn.actor_ids)}" if turn.actor_ids else ""
-        invocation_id = f"{scope.run_id}-{turn.process_id}{actor_suffix}-{turn.phase}"
+        invocation_id = _invocation_id_for(
+            scope.run_id, turn.process_id, turn.actor_ids, turn.phase
+        )
         self._claim_invocation_id(invocation_id, turn.process_id, turn.actor_ids)
         return invocation_id
 
@@ -3236,24 +3295,42 @@ class RunController:
     def _next_attempt_or_fail(self, scope: _RunScope, turn: _ActorTurn) -> int:
         """This turn's next attempt, refusing a turn whose retries are spent.
 
-        A ledger that already carries a terminal ``process_failed`` at
-        ``max_attempts`` -- a run stopped between that commit and its terminal
+        A ledger that already carries a terminal ``process_failed`` at the
+        invocation's limit -- a run stopped between that commit and its terminal
         transition, or a replay of a failed run -- leaves no attempt to make. The
         serial path ran none at all and let the invocation vanish while the run
         reported completed; the concurrent path executed an attempt beyond the
         declared policy. Both now end the run, as the uninterrupted run that
         recorded that failure did.
+
+        The limit is the declared ``max_attempts`` once per committed
+        ``exhausted == "output_invalid"`` marker, so the retries a resume grants
+        are read from the same ledger events as the attempt cursor.
         """
         invocation_id = self._invocation_id(scope, turn)
         attempt = self._next_attempt(invocation_id)
-        if attempt > turn.max_attempts:
+        limit = self._attempt_limit(invocation_id, turn.max_attempts)
+        if attempt > limit:
             self.status = "failed"
             raise _ReportedProcessFailure(
                 f"process {turn.process_id} has no attempt left for invocation "
-                f"'{invocation_id}': {turn.max_attempts} were declared and the ledger "
+                f"'{invocation_id}': {limit} were available and the ledger "
                 "already records a terminal failure at the last of them"
             )
         return attempt
+
+    def _attempt_limit(self, invocation_id: str, max_attempts: int) -> int:
+        """How many attempts an invocation may make, from its committed markers.
+
+        Each pause on invalid output commits one marked row and grants one more
+        set of attempts. The count comes from the ledger, so an in-process
+        resume, a resume after a restart and a second exhaustion all agree; a
+        ledger with no marker keeps the declared limit exactly.
+        """
+        return int(max_attempts) * (1 + self._exhausted_marks.get(str(invocation_id), 0))
+
+    def _turn_attempt_limit(self, scope: _RunScope, turn: _ActorTurn) -> int:
+        return self._attempt_limit(self._invocation_id(scope, turn), turn.max_attempts)
 
     def _record_committed_attempt(self, invocation_id: str, attempt: int) -> None:
         self._committed_attempts[str(invocation_id)] = max(
@@ -3446,10 +3523,12 @@ class RunController:
         failure_persisted = False
         executor_returned = False
         failure_recorded = False
+        failure: dict[str, Any] = {}
         try:
             # The failure policy is what happens once the attempts are spent,
             # however the last one failed; earlier attempts are recorded and retried.
-            last_attempt = attempt == turn.max_attempts
+            attempt_limit = self._attempt_limit(call.invocation_id, turn.max_attempts)
+            last_attempt = attempt >= attempt_limit
             if isinstance(outcome, _ExecutorRaised):
                 result = ProcessResult(
                     status="failed",
@@ -3489,28 +3568,58 @@ class RunController:
                         )
                     result = self._check_output_schemas(turn, result)
             if result.status == "failed":
-                self.failures.append(
-                    {
-                        "invocation_id": call.invocation_id,
-                        "attempt": attempt,
-                        "error": str(
+                failure = {
+                    "invocation_id": call.invocation_id,
+                    "attempt": attempt,
+                    "error": str(
+                        result.metadata.get("error", result.metadata.get("code", "process failed"))
+                    ),
+                    "classification": result.metadata.get("code", "executor_defect"),
+                }
+                self.failures.append(failure)
+                failure_recorded = True
+                # Only the row that spends the last attempt of an exhausted
+                # model process carries the marker, and only that row pauses the
+                # run. Both are decided here, before the row is committed, so
+                # the pause and the attempt limit derive from the same event.
+                pausing = self._exhausted_result_pause(
+                    turn, call, result, attempt, attempt_limit, policy_applied
+                )
+                metadata = result.metadata
+                if pausing is not None:
+                    metadata = {**result.metadata, "exhausted": "output_invalid"}
+                if self.persistence:
+                    persistence_attempted = True
+                    order = self._commit_marker_row(
+                        turn,
+                        call,
+                        dispatch_order,
+                        attempt,
+                        "process_failed",
+                        result,
+                        metadata=metadata,
+                    )
+                    self._note_marker_committed(turn, call, attempt, order, "failed")
+                    failure_persisted = True
+                self.results.append(result)
+                if pausing is not None:
+                    raise _ProviderPause(pausing)
+                if last_attempt:
+                    self.status = "failed"
+                    errors = result.metadata.get("validation_errors")
+                    self.failure_reason = self._process_failure_reason(
+                        turn,
+                        call,
+                        attempt,
+                        attempt_limit,
+                        error=str(
                             result.metadata.get(
                                 "error", result.metadata.get("code", "process failed")
                             )
                         ),
-                        "classification": result.metadata.get("code", "executor_defect"),
-                    }
-                )
-                failure_recorded = True
-                if self.persistence:
-                    persistence_attempted = True
-                    order = self._commit_marker_row(
-                        turn, call, dispatch_order, attempt, "process_failed", result
+                        code=str(result.metadata.get("code", "executor_defect")),
+                        validation_errors=len(errors) if isinstance(errors, list | tuple) else 0,
                     )
-                    self._note_marker_committed(turn, call, attempt, order, "failed")
-                self.results.append(result)
-                if attempt == turn.max_attempts:
-                    self.status = "failed"
                     raise _ReportedProcessFailure(f"process {turn.process_id} failed")
                 return False
             if result.status == "skipped":
@@ -3549,6 +3658,10 @@ class RunController:
             )
             self._publish_commit(turn, call, attempt, result, written, state_applied)
             return True
+        except _ProviderPause:
+            # The pause this attempt committed its marker for; the commit is
+            # durable and must not be undone by the generic failure handler.
+            raise
         except _ReportedProcessFailure:
             raise
         except Exception as exc:
@@ -3582,6 +3695,12 @@ class RunController:
                     failure["classification"] = "executor_exception"
                 self.failures.append(failure)
                 failure_recorded = True
+            # An unreadable model reply is the other invalid output: it raises
+            # before a result exists, so the marker and the pause are decided
+            # before the failed row is committed, exactly as for a result.
+            pausing = self._exhausted_exception_pause(
+                turn, call, exc, attempt, attempt_limit, executor_returned
+            )
             if not persistence_attempted and self.persistence:
                 failed_commit_order = len(self.commit_log) + 1
                 classification = "executor_exception" if not executor_returned else "invalid_output"
@@ -3595,6 +3714,7 @@ class RunController:
                         failed_commit_order,
                         classification,
                         exc,
+                        metadata=({"exhausted": "output_invalid"} if pausing is not None else None),
                     )
                 except Exception:
                     self.status = "failed"
@@ -3613,8 +3733,23 @@ class RunController:
                         "status": "failed",
                     }
                 )
-            if attempt == turn.max_attempts:
+            if pausing is not None and (failure_persisted or not self.persistence):
+                raise _ProviderPause(pausing) from exc
+            if attempt >= attempt_limit:
                 self.status = "failed"
+                if failure_persisted or not self.persistence:
+                    # Only an attempt whose process_failed row reached the ledger
+                    # has an event to name and a process to blame. A commit that
+                    # failed here is GENESIS's own persistence error, so no
+                    # process refusal is reported: the run error names it.
+                    self.failure_reason = self._process_failure_reason(
+                        turn,
+                        call,
+                        attempt,
+                        attempt_limit,
+                        error=str(failure.get("error", str(exc))),
+                        code=str(failure.get("classification", "executor_exception")),
+                    )
                 raise
             if persistence_attempted and not persistence_committed and not failure_persisted:
                 self.status = "failed"
@@ -3701,9 +3836,13 @@ class RunController:
         attempt: int,
         kind: str,
         result: ProcessResult,
+        *,
+        metadata: Mapping[str, Any] | None = None,
     ) -> int:
         """Commit a failed or skipped attempt's row, which carries no state or artifacts.
 
+        ``metadata`` replaces the result's own when given, so only the pausing
+        row of an exhausted invocation can carry the ``exhausted`` marker.
         Returns the commit order it was recorded under.
         """
         commit_order = len(self.commit_log) + 1
@@ -3719,7 +3858,9 @@ class RunController:
                 "attempt": attempt,
                 "dispatch_order": dispatch_order,
                 "commit_order": commit_order,
-                "metadata": _event_safe_metadata(result.metadata),
+                "metadata": _event_safe_metadata(
+                    metadata if metadata is not None else result.metadata
+                ),
                 **self._trace_meta(turn.process, call),
                 "state_version": self._persisted_count + 1,
                 "state_delta": {},
@@ -3763,26 +3904,35 @@ class RunController:
         commit_order: int,
         classification: str,
         exc: Exception,
+        *,
+        metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        """Commit the failed row for an attempt that raised before anything was persisted."""
+        """Commit the failed row for an attempt that raised before anything was persisted.
+
+        ``metadata`` is written only when given, so the marker reaches the row
+        that paused the run and no other.
+        """
+        event = {
+            "event_id": f"{call.invocation_id}-attempt-{attempt}",
+            "invocation_id": call.invocation_id,
+            "run_id": call.run_id,
+            "kind": "process_failed",
+            "process_id": turn.process_id,
+            "actors": list(call.actor_ids),
+            "phase": turn.phase,
+            "attempt": attempt,
+            "dispatch_order": dispatch_order,
+            "commit_order": commit_order,
+            "classification": classification,
+            "error": str(exc),
+            **self._trace_meta(turn.process, call),
+            "state_version": self._persisted_count + 1,
+            "state_delta": {},
+        }
+        if metadata is not None:
+            event["metadata"] = _event_safe_metadata(metadata)
         self.persistence.commit_process_result(  # type: ignore[union-attr]
-            {
-                "event_id": f"{call.invocation_id}-attempt-{attempt}",
-                "invocation_id": call.invocation_id,
-                "run_id": call.run_id,
-                "kind": "process_failed",
-                "process_id": turn.process_id,
-                "actors": list(call.actor_ids),
-                "phase": turn.phase,
-                "attempt": attempt,
-                "dispatch_order": dispatch_order,
-                "commit_order": commit_order,
-                "classification": classification,
-                "error": str(exc),
-                **self._trace_meta(turn.process, call),
-                "state_version": self._persisted_count + 1,
-                "state_delta": {},
-            },
+            event,
             {
                 "run_id": call.run_id,
                 "state_version": self._persisted_count + 1,
@@ -4075,6 +4225,142 @@ class RunController:
                 "error": "the call was stopped by the researcher",
             }
         return pause
+
+    @staticmethod
+    def _failure_policy(turn: _ActorTurn) -> str:
+        retry_policy = turn.process.get("retry_policy", {})
+        retry_policy = retry_policy if isinstance(retry_policy, Mapping) else {}
+        return str(retry_policy.get("failure_policy", "fail_run"))
+
+    def _exhausted_result_pause(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        result: ProcessResult,
+        attempt: int,
+        attempt_limit: int,
+        policy_applied: bool,
+    ) -> dict[str, Any] | None:
+        """Why an exhausted invalid model output pauses instead of failing the run.
+
+        Only a model-mode process on its last available attempt, under the
+        default ``fail_run`` policy, whose output broke its declared schema. A
+        fallback the policy already installed is study code, so its own schema
+        failure still fails the run.
+        """
+        if (
+            attempt < attempt_limit
+            or policy_applied
+            or executor_mode(turn.process) not in MODEL_CALL_MODES
+            or self._failure_policy(turn) != "fail_run"
+            or result.status != "failed"
+            or result.metadata.get("code") != "OUTPUT_VALIDATION_FAILED"
+        ):
+            return None
+        errors = result.metadata.get("validation_errors")
+        count = len(errors) if isinstance(errors, list | tuple) else 0
+        detail = f"{count} validation error{'s' if count != 1 else ''}"
+        return self._output_invalid_reason(
+            turn, call, attempt, attempt_limit, "OUTPUT_VALIDATION_FAILED", detail
+        )
+
+    def _exhausted_exception_pause(
+        self,
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        exc: Exception,
+        attempt: int,
+        attempt_limit: int,
+        executor_returned: bool,
+    ) -> dict[str, Any] | None:
+        """Why an unreadable model reply on the last attempt pauses the run.
+
+        ``PROVIDER_RESPONSE:`` means the reply could not be read -- invalid
+        JSON, no completion choice, non-text content or over the size cap. Those
+        are invalid output, not study code, so they pause like a schema failure
+        when the model process has no attempt left.
+        """
+        if (
+            executor_returned
+            or attempt < attempt_limit
+            or executor_mode(turn.process) not in MODEL_CALL_MODES
+            or self._failure_policy(turn) != "fail_run"
+        ):
+            return None
+        message = str(exc)
+        if not message.startswith("PROVIDER_RESPONSE:"):
+            return None
+        return self._output_invalid_reason(
+            turn,
+            call,
+            attempt,
+            attempt_limit,
+            "PROVIDER_RESPONSE",
+            _unreadable_reply_detail(message),
+        )
+
+    @staticmethod
+    def _output_invalid_reason(
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        attempt: int,
+        attempt_limit: int,
+        code: str,
+        detail: str,
+    ) -> dict[str, Any]:
+        """The pause reason in GENESIS's own words, never the model's reply.
+
+        Schema messages quote the reply, so only the code, the error count, the
+        attempt and limit, and the event that holds the messages are written
+        here. ``paused_by`` is returned by the API and logged, so the reply
+        itself stays on the event's ``metadata.validation_errors``.
+        """
+        event_id = f"{call.invocation_id}-attempt-{attempt}"
+        error = (
+            f"{code}: {detail} on attempt {attempt} of {attempt_limit}; "
+            f"the details are in event {event_id}"
+        )
+        return {
+            "kind": "output_invalid",
+            "status": None,
+            "process_id": turn.process_id,
+            "phase": turn.phase,
+            "actors": list(call.actor_ids),
+            "invocation_id": call.invocation_id,
+            "attempt": attempt,
+            "event_id": event_id,
+            "error": error[:300],
+        }
+
+    @staticmethod
+    def _process_failure_reason(
+        turn: _ActorTurn,
+        call: ProcessInvocation,
+        attempt: int,
+        attempt_limit: int,
+        *,
+        error: str,
+        code: str,
+        validation_errors: int = 0,
+    ) -> dict[str, Any]:
+        """What the controller knows about the attempt whose failure ended the run.
+
+        The error is the attempt's own recorded error. The service composes the
+        text it persists from it, so a provider body never reaches the record.
+        """
+        return {
+            "kind": "process_failed",
+            "process_id": turn.process_id,
+            "actors": list(call.actor_ids),
+            "phase": turn.phase,
+            "invocation_id": call.invocation_id,
+            "attempt": attempt,
+            "event_id": f"{call.invocation_id}-attempt-{attempt}",
+            "error": error,
+            "code": code,
+            "validation_errors": validation_errors,
+            "attempt_limit": attempt_limit,
+        }
 
     def _activation_order(
         self,
@@ -4433,12 +4719,13 @@ class RunController:
         ran and what the ledger records cannot disagree.
         """
         attempt = int(call.attempt)
+        attempt_limit = self._turn_attempt_limit(scope, turn)
         while True:
             dispatch_order = self._log_dispatch(turn, call, attempt)
             if self._commit_attempt(turn, call, dispatch_order, attempt, outcome):
                 return
             attempt += 1
-            if attempt > turn.max_attempts:
+            if attempt > attempt_limit:
                 return
             call = self._prepare_call(scope, turn, attempt)
             outcome = self._execute_call(turn, call)
@@ -4769,8 +5056,9 @@ class RunController:
         # Refused outright when the ledger already spent every attempt:
         # the range below would be empty and the invocation would vanish.
         first_attempt = self._next_attempt_or_fail(scope, turn)
+        attempt_limit = self._turn_attempt_limit(scope, turn)
         try:
-            for attempt in range(first_attempt, turn.max_attempts + 1):
+            for attempt in range(first_attempt, attempt_limit + 1):
                 call = self._prepare_call(scope, turn, attempt)
                 dispatch_order = self._log_dispatch(turn, call, attempt)
                 outcome = self._execute_call(turn, call)

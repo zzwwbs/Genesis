@@ -365,7 +365,7 @@ def test_a_backup_restores_with_the_objects_its_records_reference(compiled, tmp_
     service, _workspace = compiled
     service.execute_run("run-a")
     events = service.trace_run("run-a")
-    result = service.backup_run("run-a", "backups/genesis.db")
+    result = service.backup_database("backups/genesis.db")
     restored = tmp_path / "restored"
     (restored / ".genesis").mkdir(parents=True)
     shutil.copy(result["path"], restored / ".genesis" / "genesis.db")

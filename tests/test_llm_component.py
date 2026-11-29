@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+import genesis
 from genesis import providers
 from genesis.app import create_app
 from genesis.providers import OpenAICompatibleProvider, ProviderRequest, ProviderResponse
@@ -76,6 +77,7 @@ def test_openai_compatible_provider_formats_request_and_normalizes_response(
             "Accept": "application/json",
             "Authorization": "Bearer secret-value",
             "Content-type": "application/json",
+            "User-agent": f"GENESIS/{genesis.__version__}",
         },
         "body": {
             "messages": [{"content": "Say hello", "role": "user"}],

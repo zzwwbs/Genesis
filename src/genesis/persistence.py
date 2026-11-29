@@ -2004,6 +2004,73 @@ class PersistenceCoordinator:
                 self._rollback()
                 raise
 
+    def fail_run(
+        self,
+        run_id: str,
+        expected_version: int,
+        failed_by: Mapping[str, Any],
+        *,
+        append_segment: bool,
+    ) -> dict[str, Any]:
+        """Move a started run to ``failed`` and record why, in one transaction.
+
+        The reason belongs on the execution segment of the attempt that failed.
+        When that attempt recorded no segment -- a study with no model profiles,
+        or a failure before the segment is appended -- a new one is appended
+        holding the reason. A segment written by an earlier attempt is never
+        changed.
+
+        The version check is the same one ``transition_run`` makes: a writer
+        that changed the run since the handler read it wins, and nothing here is
+        written or retried.
+        """
+        with self._lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.connection.execute(
+                    "SELECT status, version, payload_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(run_id)
+                status, version, payload_json = row
+                if version != expected_version:
+                    raise ValueError(
+                        f"EXPECTED_VERSION: expected {expected_version}, found {version}"
+                    )
+                if "failed" not in _RUN_TRANSITIONS[status]:
+                    raise ValueError(f"RUN_TRANSITION: cannot transition from {status} to failed")
+                record: dict[str, Any] = json.loads(payload_json)
+                executions = record.get("executions")
+                if executions is None:
+                    executions = []
+                elif not isinstance(executions, list):
+                    raise ValueError("RUN_EXECUTIONS: executions must be a list")
+                reason = deepcopy(dict(failed_by))
+                if append_segment or not executions:
+                    executions.append(
+                        {
+                            "started_at": str(reason.get("at") or datetime.now(UTC).isoformat()),
+                            "failed_by": reason,
+                        }
+                    )
+                else:
+                    executions[-1]["failed_by"] = reason
+                record["executions"] = executions
+                record["status"] = "failed"
+                record["version"] = version + 1
+                cursor = self.connection.execute(
+                    """UPDATE runs SET status = ?, version = ?, payload_json = ?
+                       WHERE run_id = ? AND version = ?""",
+                    ("failed", version + 1, self._encode_record(record), run_id, version),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("EXPECTED_VERSION: run was modified concurrently")
+                self.connection.execute("COMMIT")
+                return deepcopy(record)
+            except Exception:
+                self._rollback()
+                raise
+
     def _transition_run(self, run_id: str, target: str, expected_version: int) -> dict[str, Any]:
         if target not in _RUN_STATUSES:
             raise ValueError(f"RUN_TRANSITION: unknown target status '{target}'")

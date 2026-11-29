@@ -1,0 +1,7 @@
+[{
+  "error": {
+    "code": 400,
+    "message": "Invalid JSON payload received. Unknown name \"response_schema\" at 'generation_config': Cannot find field. Request contents: 'Rate the private study vignette 7731 from 1 to 7'",
+    "status": "INVALID_ARGUMENT"
+  }
+}]

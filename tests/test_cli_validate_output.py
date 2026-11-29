@@ -17,24 +17,36 @@ from genesis.cli import main
 FIXTURE = Path(__file__).parent / "fixtures" / "specification"
 
 
-def test_an_existing_output_directory_survives_a_refused_compile(tmp_path: Path) -> None:
+def test_an_existing_output_directory_survives_a_refused_compile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     existing = tmp_path / "notes"
     existing.mkdir()
     (existing / "notes.txt").write_text("keep me")
-    with pytest.raises(Exception, match="BUILD_EXISTS"):
+    with pytest.raises(SystemExit) as exited:
         main(["validate", str(FIXTURE), "--output", str(existing)])
+    assert exited.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("BUILD_EXISTS") and "Traceback" not in err
     assert (existing / "notes.txt").read_text() == "keep me"
 
 
-def test_an_existing_output_directory_survives_a_failed_validation(tmp_path: Path) -> None:
+def test_an_existing_output_directory_survives_a_failed_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     broken = tmp_path / "pkg"
     shutil.copytree(FIXTURE, broken)
     (broken / "study.yaml").write_text("not: [valid")
     existing = tmp_path / "notes"
     existing.mkdir()
     (existing / "notes.txt").write_text("keep me")
-    with pytest.raises(ValueError):
+    # The broken YAML raises a coded ValueError ("SCHEMA_INVALID:study: ..."),
+    # so it is a refusal: exit 1 with the code on stderr.
+    with pytest.raises(SystemExit) as exited:
         main(["validate", str(broken), "--output", str(existing)])
+    assert exited.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("SCHEMA_INVALID:") and "Traceback" not in err
     assert (existing / "notes.txt").read_text() == "keep me"
 
 

@@ -66,8 +66,11 @@ def test_export_writes_a_run_bundle_and_an_experiment(
     exported = _printed(capsys, "export", ws, "--run-id", "done", "-o", "exports/done")
     assert exported["status"] == "exported"
     assert (workspace / "exports" / "done" / "methods.json").is_file()
-    with pytest.raises(ValueError, match="EXPORT_EXPERIMENT_EMPTY"):
+    with pytest.raises(SystemExit) as exited:
         main(["export", ws, "--experiment", "nothing", "-o", "exports/x"])
+    assert exited.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("EXPORT_EXPERIMENT_EMPTY") and "Traceback" not in err
 
 
 @pytest.mark.parametrize("command", ["export", "import", "backup", "compile"])
@@ -80,7 +83,7 @@ def test_maintenance_commands_report(workspace: Path, capsys: pytest.CaptureFixt
     ws = str(workspace)
     assert isinstance(_printed(capsys, "doctor", ws), dict)
     assert isinstance(_printed(capsys, "gc", ws), dict)
-    backup = _printed(capsys, "backup", ws, "--run-id", "done", "-o", "backups/done")
+    backup = _printed(capsys, "backup", ws, "-o", "backups/done")
     assert backup
     assert _printed(capsys, "integrity-check", str(workspace / "builds" / "tables")) == {
         "valid": True
