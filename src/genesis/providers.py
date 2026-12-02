@@ -37,6 +37,9 @@ from genesis.provider_errors import (  # noqa: F401 - re-exported
 from genesis.runtime import ProcessInvocation, ProcessResult, _plain
 from genesis.schema_validation import SchemaDiagnostic
 from genesis.schema_validation import validate_schema as _authoritative_validate_schema
+from genesis.schema_validation import (
+    validate_schema_details as _authoritative_validate_schema_details,
+)
 
 # Failures worth retrying: the request was well-formed but the provider could not
 # serve it now. Anything else in 4xx describes the request itself, so repeating
@@ -356,19 +359,29 @@ class ProviderExecutor:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise ValueError("PROVIDER_CANCELLED: provider call cancelled before execution")
 
-    def _schema_messages(self, value: Any) -> list[str]:
-        """Human-readable validation messages for repair prompts and metadata.
+    def _schema_validation(self, value: Any) -> tuple[list[str], list[str]]:
+        """Messages for the repair prompt, and their text-free form for records.
 
-        Uses the authoritative catalog-backed validator when one is bound
-        (SCH-002: the same resolver and dialect as compilation), otherwise the
-        standalone Draft 2020-12 validator for a directly supplied schema.
+        The prompt keeps the validator's own wording, which may quote the reply
+        because the model that wrote it is the audience. The record must not:
+        it outlives the purge of reply bodies, so it is composed from the
+        schema, the keyword and a location whose reply-chosen segments are
+        masked (#133).
         """
         if self.output_schema_validator is not None:
-            return [
-                f"{diagnostic.instance_pointer or 'root'}: {diagnostic.message}"
-                for diagnostic in self.output_schema_validator(value)
-            ]
-        return validate_schema(self.output_schema or {}, value)
+            diagnostics = self.output_schema_validator(value)
+            return (
+                [
+                    f"{diagnostic.instance_pointer or 'root'}: {diagnostic.message}"
+                    for diagnostic in diagnostics
+                ],
+                [
+                    diagnostic.recorded_message
+                    for diagnostic in diagnostics
+                    if diagnostic.recorded_message
+                ],
+            )
+        return _authoritative_validate_schema_details(self.output_schema or {}, value)
 
     def _estimated_cost(self, usage: Mapping[str, int]) -> float | None:
         """Estimate cost from usage and configured per-1k-token prices (AW-18).
@@ -409,11 +422,17 @@ class ProviderExecutor:
         return total
 
     @staticmethod
-    def _attempt_record(response: ProviderResponse, prompt_hash: str) -> dict[str, Any]:
+    def _attempt_record(
+        response: ProviderResponse,
+        prompt_hash: str,
+        validation_errors: list[str] | None = None,
+    ) -> dict[str, Any]:
         """What one provider call cost and returned, including its retries.
 
         Transient failures the provider retried internally are part of what the
         attempt spent, so they are kept with it rather than dropped (CON-001).
+        A refused reply also keeps its text-free validation messages, so the
+        cause of a repair can be read after the reply bodies are purged (#133).
         """
         record: dict[str, Any] = {
             "request_id": response.request_id,
@@ -425,6 +444,8 @@ class ProviderExecutor:
         retries = response.metadata.get("retries")
         if retries:
             record["retries"] = [dict(item) for item in retries]
+        if validation_errors:
+            record["validation_errors"] = list(validation_errors)
         return record
 
     def _outputs(self, value: Any) -> dict[str, Any]:
@@ -465,11 +486,16 @@ class ProviderExecutor:
         # repair sends a DIFFERENT prompt, so one prompt hash and the last
         # response's usage describe neither what was actually sent nor what was
         # actually spent.
-        provider_attempts = [self._attempt_record(response, prompt_hash)]
-        latency_ms = (time.perf_counter() - started) * 1000
         value = response.parsed if response.parsed is not None else response.text
+        errors: list[str] = []
+        recorded_errors: list[str] = []
         if self.output_schema is not None:
-            errors = self._schema_messages(value)
+            errors, recorded_errors = self._schema_validation(value)
+        provider_attempts = [
+            self._attempt_record(response, prompt_hash, recorded_errors if errors else None)
+        ]
+        latency_ms = (time.perf_counter() - started) * 1000
+        if self.output_schema is not None:
             repairs = 0
             while errors and repairs < self.max_repairs:
                 self._raise_if_cancelled()
@@ -489,12 +515,18 @@ class ProviderExecutor:
                     process_id=getattr(invocation, "process_id", None),
                 )
                 response = self.provider.generate(request)
+                value = response.parsed if response.parsed is not None else response.text
+                errors, recorded_errors = self._schema_validation(value)
                 # The same digest scheme as the first attempt, so every attempt's
                 # recorded hash identifies what was actually sent, system
                 # message included.
-                provider_attempts.append(self._attempt_record(response, request.content_digest()))
-                value = response.parsed if response.parsed is not None else response.text
-                errors = self._schema_messages(value)
+                provider_attempts.append(
+                    self._attempt_record(
+                        response,
+                        request.content_digest(),
+                        recorded_errors if errors else None,
+                    )
+                )
                 # The accepted response came from the repair, so the invocation's
                 # prompt hash must identify that request, not the discarded one.
                 prompt_hash = request.content_digest()

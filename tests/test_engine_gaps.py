@@ -2404,6 +2404,59 @@ def test_a_state_nothing_writes_is_reported(tmp_path: Path) -> None:
     assert [w["path"] for w in unwritten] == ["domain.states.orphaned"]
 
 
+def test_a_state_with_initial_data_is_reported_as_fixed_not_unseeded(tmp_path: Path) -> None:
+    """Inline initial data is seeded, so the warning must not call it unseeded."""
+    source = _write_package(
+        tmp_path,
+        {
+            "openness": {
+                "processes": [
+                    {
+                        "id": "act",
+                        "executor": {"mode": "deterministic"},
+                        "context_policy": "ctx",
+                        "trigger": {"phase": 0, "repeat": True},
+                        "state_effects": [{"field": "written", "op": "append"}],
+                    }
+                ]
+            },
+            "domain": {
+                "states": [
+                    {"id": "written", "value_type": "array", "initial": []},
+                    {
+                        "id": "accounts",
+                        "value_type": "object",
+                        "initial": {"accounts": []},
+                    },
+                    {"id": "items", "value_type": "array", "initial": []},
+                    {"id": "orphaned", "value_type": "array"},
+                ],
+                "visibility": [{"id": "ctx", "allow": ["written"]}],
+            },
+        },
+        "unwritten-initial-study",
+    )
+    warnings = _warnings_for(source, tmp_path / "build")
+    unwritten = {
+        w["path"]: w["message"] for w in warnings if w.get("code") == "STATE_NEVER_WRITTEN"
+    }
+    assert set(unwritten) == {
+        "domain.states.accounts",
+        "domain.states.items",
+        "domain.states.orphaned",
+    }
+    for state_id in ("accounts", "items"):
+        message = unwritten[f"domain.states.{state_id}"]
+        assert "keeps its declared initial value for the whole run" in message
+        assert "right for fixed data and wrong if a process was meant to write it" in message
+        assert "initialization does not seed" not in message
+    assert unwritten["domain.states.orphaned"] == (
+        "state 'orphaned' is declared but no process effect writes it and "
+        "initialization does not seed it; anything reading it, including a "
+        "theory feedback sourced from it, gets its initial value forever"
+    )
+
+
 def test_a_deterministic_executor_declaring_a_function_is_refused(tmp_path: Path) -> None:
     """The mode ignores it, so the declaration reads as implementation and is not."""
     from genesis.compiler import StudyCompiler, ValidationIssue

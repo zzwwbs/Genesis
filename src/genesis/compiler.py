@@ -9,7 +9,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,10 @@ from .measurement import measurement_diagnostics
 from .providers import split_prompt_roles
 from .runtime import (
     STATE_VALUE_TYPES,
+    _actor_record_entry,
+    _actor_record_ids,
+    _actor_record_values,
+    _ActorRecordError,
     _cap_rule,
     _project_rule,
     _resolve_path,
@@ -31,6 +35,7 @@ from .runtime import (
 )
 from .schema_validation import PackageSchemaCatalog, SchemaValidationError
 from .specification.models import (
+    SUPPORTED_MODEL_PROVIDERS,
     ActorSelector,
     DomainSpec,
     ModelsSpec,
@@ -460,9 +465,25 @@ def _validate_context_scope(domain: DomainSpec) -> list[dict[str, str]]:
     Every entry carries a code. The compiler builds its validation records by
     code, and an entry without one crashed it with a KeyError instead of being
     reported -- so no malformed declaration was ever actually refused.
+
+    A scope's ``in`` may hold an ``actor_record`` entry, which the runtime
+    resolves from a population state (CTX-002). The entry's shape is checked by
+    the runtime's own function, so compile and run accept the same entries and
+    refuse the others as ``CONTEXT_SCOPE_INVALID`` with the runtime's reason.
+    The population it names is then checked as far as compile can: an
+    undeclared state is ``CONTEXT_SCOPE_STATE_UNKNOWN``; a path into the
+    empirical envelope that is not its ``rows`` is ``CONTEXT_SCOPE_INVALID``;
+    an inline ``initial`` that cannot be a record list is refused with
+    ``CONTEXT_SCOPE_INVALID``, ``CONTEXT_SCOPE_FIELD_UNKNOWN`` or
+    ``CONTEXT_SCOPE_LIST_UNKNOWN``. A population a process or a file supplies
+    is checked when context is assembled, not here.
     """
     errors: list[dict[str, str]] = []
-    state_ids = {str(state.id) for state in domain.states}
+    states = {str(state.id): state for state in domain.states}
+    state_ids = set(states)
+    state_initials = {state_id: state.initial for state_id, state in states.items()}
+    empirical = str(getattr(domain.initialization, "mode", "") or "") == "empirical"
+    seeded = str(getattr(domain.initialization, "state_field", "") or "") if empirical else ""
 
     def fail(code: str, path: str, message: str) -> None:
         errors.append({"code": code, "severity": "error", "path": path, "message": message})
@@ -546,6 +567,8 @@ def _validate_context_scope(domain: DomainSpec) -> list[dict[str, str]]:
                 continue
             if isinstance(selectors, str):
                 selectors = [selectors]
+            elif isinstance(selectors, Mapping):
+                selectors = [selectors]
             if not isinstance(selectors, list | tuple) or not selectors:
                 fail(
                     "CONTEXT_SCOPE_INVALID",
@@ -554,6 +577,12 @@ def _validate_context_scope(domain: DomainSpec) -> list[dict[str, str]]:
                 )
                 continue
             for selector in selectors:
+                if isinstance(selector, Mapping):
+                    for code, reason in _actor_record_scope_errors(
+                        selector, state_initials, seeded
+                    ):
+                        fail(code, where, reason)
+                    continue
                 problem = _selector_problem(selector, state_ids)
                 if problem:
                     fail("CONTEXT_SCOPE_INVALID", where, problem)
@@ -662,7 +691,7 @@ def _validate_input_producers(
 
 
 def _advise_unwritten_states(domain: DomainSpec, openness: OpennessSpec) -> list[dict[str, Any]]:
-    """Flag a declared state nothing writes and initialization does not seed."""
+    """Flag a declared state nothing writes, naming fixed initial data apart."""
     written = {
         str(effect.get("field"))
         for process in openness.processes
@@ -675,16 +704,24 @@ def _advise_unwritten_states(domain: DomainSpec, openness: OpennessSpec) -> list
         state_id = str(state.id)
         if state_id in written or state_id == seeded:
             continue
+        if state.initial is not None:
+            message = (
+                f"state '{state_id}' is declared with an initial value and no process effect "
+                "writes it; it keeps its declared initial value for the whole run, which is "
+                "right for fixed data and wrong if a process was meant to write it"
+            )
+        else:
+            message = (
+                f"state '{state_id}' is declared but no process effect writes it and "
+                "initialization does not seed it; anything reading it, including a "
+                "theory feedback sourced from it, gets its initial value forever"
+            )
         advisories.append(
             {
                 "code": "STATE_NEVER_WRITTEN",
                 "severity": "warning",
                 "path": f"domain.states.{state_id}",
-                "message": (
-                    f"state '{state_id}' is declared but no process effect writes it and "
-                    "initialization does not seed it; anything reading it, including a "
-                    "theory feedback sourced from it, gets its initial value forever"
-                ),
+                "message": message,
             }
         )
     return advisories
@@ -1317,6 +1354,31 @@ def _phase_lists(predicate: Any) -> list[list[Any]]:
     return []
 
 
+def _advise_unsupported_model_providers(models: ModelsSpec) -> list[dict[str, Any]]:
+    """Warn about every package model whose provider a run would refuse.
+
+    ``_build_executors`` refuses a provider it has no adapter for, but only when
+    a run starts; the guided draft and a hand-written ``models.yaml`` were
+    therefore silent until then. The check reads only the package and uses the
+    run's own list, so it never reports a provider the run accepts.
+    """
+    supported = ", ".join(sorted(SUPPORTED_MODEL_PROVIDERS))
+    return [
+        {
+            "code": "MODEL_PROVIDER_UNSUPPORTED",
+            "severity": "warning",
+            "path": f"/models/{model.id}/provider",
+            "message": (
+                f"model '{model.id}' names provider '{model.provider}', which GENESIS "
+                "has no adapter for; a run would refuse it with MODEL_PROVIDER. "
+                f"Supported providers are {supported}."
+            ),
+        }
+        for model in models.models
+        if model.provider not in SUPPORTED_MODEL_PROVIDERS
+    ]
+
+
 def _advise_rounds_without_repeat(openness: OpennessSpec) -> list[dict[str, Any]]:
     """Warn when a trigger lists several rounds but is not declared to repeat.
 
@@ -1829,6 +1891,99 @@ def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
     return errors
 
 
+def _string_values(value: Any) -> Iterator[str]:
+    """Every string in a nested mapping or sequence, including list entries."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _string_values(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from _string_values(item)
+
+
+def _availability_rule_paths(rule: Any) -> Iterator[str]:
+    """The paths an availability rule reads, inline or under ``predicate``.
+
+    ``_predicate_paths`` does not unwrap ``predicate``, and the runtime accepts
+    both spellings, so a rule written the nested way would read as no read.
+    """
+    if not isinstance(rule, Mapping):
+        return
+    nested = rule.get("predicate")
+    source = nested if isinstance(nested, Mapping) else rule
+    yield from _predicate_paths(source)
+
+
+def _validate_factors_read(loaded: dict[str, Any]) -> list[dict[str, str]]:
+    """Refuse each declared factor that nothing in the package reads.
+
+    A factor's level reaches the engine only as ``condition.factors.<id>``. If
+    the package never names that path at a site the engine evaluates -- a
+    trigger, a measurement use, an availability rule, a visibility ``allow``
+    entry or an executor parameter -- every cell of the design runs the same
+    study, and the treatment silently never arrives. The check is syntactic: a
+    factor read only inside a computational executor's code is named in that
+    executor's parameters, which is the spelling the message offers.
+    """
+    protocol = loaded["protocol"]
+    factors = [str(factor.id) for factor in protocol.factors]
+    if not factors or protocol.conditions:
+        # Explicit conditions declare no treatment to check, and a protocol
+        # declaring both is already refused with PROTOCOL_CONDITIONS_AMBIGUOUS.
+        return []
+    read: set[str] = set()
+
+    def _collect(predicate: Any) -> None:
+        read.update(str(path) for path in _predicate_paths(predicate))
+
+    for process in loaded["openness"].processes:
+        trigger = process.trigger if isinstance(process.trigger, dict) else {}
+        if trigger.get("type") == "condition":
+            _collect(trigger.get("predicate"))
+        for use in process.measurement_use:
+            _collect(use.when)
+        # A rule's `when`, a state transition's operations and a computational
+        # executor's own declaration all live in the free-form parameters.
+        read.update(_string_values(getattr(process.executor, "parameters", None) or {}))
+    domain = loaded["domain"]
+    for policy in domain.visibility:
+        read.update(str(path) for path in policy.allow or ())
+        for rule in (policy.available_when or {}).values():
+            read.update(_availability_rule_paths(rule))
+    for entry in domain.availability:
+        read.update(_availability_rule_paths(entry.available_when))
+
+    def _reads(path: str, factor: str) -> bool:
+        if path in {"condition", "condition.factors"}:
+            return True
+        named = f"condition.factors.{factor}"
+        return path == named or path.startswith(f"{named}.")
+
+    errors: list[dict[str, str]] = []
+    for factor in factors:
+        if any(_reads(path, factor) for path in read):
+            continue
+        errors.append(
+            {
+                "code": "FACTOR_UNREAD",
+                "severity": "error",
+                "dependency_section": "protocol",
+                "path": "/protocol/factors",
+                "message": (
+                    f"factor '{factor}' is declared, but no trigger predicate, measurement "
+                    "use, availability rule, visibility allow entry or executor parameter "
+                    "reads it, so every cell of the design would run the same study; read it "
+                    f"as condition.factors.{factor} at one of those sites, or name it in the "
+                    "executor's parameters (a factor read only in study code is named there, "
+                    f"for example reads_condition: [condition.factors.{factor}])"
+                ),
+            }
+        )
+    return errors
+
+
 def _validate_context_exchanges(domain: DomainSpec, openness: OpennessSpec) -> list[dict[str, str]]:
     """Refuse an exchanges path that names no process, or names one unusably.
 
@@ -1891,6 +2046,98 @@ def _advise_unbounded_exchanges(domain: DomainSpec) -> list[dict[str, Any]]:
                 }
             )
     return advisories
+
+
+def _actor_record_scope_errors(
+    entry: Mapping[str, Any], state_initials: Mapping[str, Any], seeded: str
+) -> list[tuple[str, str]]:
+    """Why an ``actor_record`` entry cannot work, as (code, message) pairs.
+
+    The entry's shape is checked by the runtime's ``_actor_record_entry``, so a
+    mapping the runtime refuses is refused here with the same reason. What only
+    compile knows decides the rest: the named state must be declared (or be the
+    empirical ``state_field``), the empirical envelope is only a population at
+    ``state.<seeded>.rows``, and an inline ``initial`` is resolved and checked
+    against the runtime's population rules for every record -- the compiler
+    cannot know which records will act.
+
+    Four codes apply: ``CONTEXT_SCOPE_INVALID`` for a malformed entry, a value
+    that is not a record list or a record that cannot identify its list;
+    ``CONTEXT_SCOPE_STATE_UNKNOWN`` for a state no declaration or empirical
+    seed provides; ``CONTEXT_SCOPE_FIELD_UNKNOWN`` for a record without its id
+    field; and ``CONTEXT_SCOPE_LIST_UNKNOWN`` for a list field that is absent
+    from every record or is not a list. An entry that resolves to nothing in
+    ``initial``, an ``initial`` of ``None`` and an empty list are not refused,
+    because a process may write the population before the scope is read.
+    """
+    try:
+        actor_record, path, list_field, id_field = _actor_record_entry(entry)
+    except _ActorRecordError as exc:
+        return [(exc.code, exc.message)]
+    named, _, rest = path.partition(".")
+    if named == seeded:
+        # The empirical load replaces the state with the {origin, data_source,
+        # rows} envelope, so only .rows names a list the runtime can read.
+        if rest.partition(".")[0] != "rows":
+            return [
+                (
+                    "CONTEXT_SCOPE_INVALID",
+                    f"actor_record '{actor_record}' names the empirically seeded state "
+                    f"'{named}', which holds only {', '.join(sorted(EMPIRICAL_ENVELOPE))}; "
+                    f"the records are under 'state.{named}.rows'",
+                )
+            ]
+        return []
+    if named not in state_initials:
+        known = ", ".join(sorted({*state_initials, seeded} - {""})) or "none"
+        return [
+            (
+                "CONTEXT_SCOPE_STATE_UNKNOWN",
+                f"actor_record '{actor_record}' starts from '{named}', which is not a "
+                f"declared state (declared: {known}); name the state that holds the records",
+            )
+        ]
+    initial = state_initials[named]
+    if initial is None:
+        return []
+    try:
+        population = initial if not rest else _resolve_path(initial, rest)
+    except ValueError as exc:
+        return [("CONTEXT_SCOPE_INVALID", f"actor_record '{actor_record}': {exc}")]
+    if population is None:
+        return []
+    if not isinstance(population, list | tuple):
+        return [
+            (
+                "CONTEXT_SCOPE_INVALID",
+                f"actor_record '{actor_record}' must resolve to a list of records, "
+                f"not {type(population).__name__}",
+            )
+        ]
+    try:
+        _actor_record_ids(population, actor_record=actor_record, id_field=id_field)
+    except _ActorRecordError as exc:
+        return [(exc.code, exc.message)]
+    if population and not any(list_field in record for record in population):
+        return [
+            (
+                "CONTEXT_SCOPE_LIST_UNKNOWN",
+                f"actor_record '{actor_record}' names a population in which no record "
+                f"has a '{list_field}' field",
+            )
+        ]
+    for record in population:
+        identity = str(record[id_field])
+        try:
+            _actor_record_values(
+                record,
+                actor_record=actor_record,
+                list_field=list_field,
+                identity=identity,
+            )
+        except _ActorRecordError as exc:
+            return [(exc.code, exc.message)]
+    return []
 
 
 def _selector_problem(selector: Any, state_ids: set[str]) -> str | None:
@@ -2866,6 +3113,7 @@ class StudyCompiler:
                         }
                     )
         errors.extend(_validate_condition_factors(loaded))
+        errors.extend(_validate_factors_read(loaded))
         errors.extend(_validate_input_producers(domain, openness, warnings))
         errors.extend(_validate_actor_sources(domain, openness, warnings))
         errors.extend(_validate_triggers(openness))
@@ -2876,6 +3124,7 @@ class StudyCompiler:
         errors.extend(_validate_run_length(loaded["protocol"], warnings))
         errors.extend(_validate_engine_fields(openness, self.source))
         warnings.extend(_advise_rounds_without_repeat(openness))
+        warnings.extend(_advise_unsupported_model_providers(loaded["models"]))
         warnings.extend(_advise_reads_many_writes_one(openness, self.source))
         errors.extend(_validate_dependencies(openness))
         warnings.extend(_advise_inert_deterministic_processes(openness))

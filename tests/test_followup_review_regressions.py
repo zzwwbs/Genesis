@@ -53,7 +53,10 @@ def _study(service):
             "processes": [
                 {
                     "id": "tick",
-                    "executor": {"mode": "deterministic"},
+                    "executor": {
+                        "mode": "deterministic",
+                        "parameters": {"reads_condition": ["condition.factors.policy"]},
+                    },
                     "retry_policy": {"max_attempts": 2},
                     "context_policy": "public",
                 }

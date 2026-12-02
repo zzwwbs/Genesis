@@ -61,11 +61,12 @@ def _run(script: str) -> None:
     assert "ok" in result.stdout
 
 
-def test_run_control_offers_running_paused_waiting_and_failed_runs_in_order() -> None:
+def test_run_control_offers_running_paused_created_and_failed_runs_in_order() -> None:
     _run(
         r"""
 request = async (url) => {
   calls.push(url);
+  if (url === '/experiments') return [];
   if (url === '/runs') return [
     {id:'running-run', status:'running'},
     {id:'completed-run', status:'completed'},
@@ -74,6 +75,7 @@ request = async (url) => {
     {id:'created-run', status:'created'},
     {id:'failed-run', status:'failed'},
   ];
+  if (url === '/runs/running-run') return {id:'running-run', status:'running'};
   throw new Error('unexpected ' + url);
 };
 (async () => {
@@ -83,18 +85,19 @@ request = async (url) => {
     'the four statuses run control can report are listed, in the server order');
   assert.deepEqual(field('control-run').children.map(option => option.textContent),
     ['running-run (running)', 'paused-run (paused)',
-     'created-run (created)', 'failed-run (failed)'],
-    'the option text keeps the id and status');
+     'created-run (created; not started)', 'failed-run (failed)'],
+    'the option text keeps the id and status, and says a created run is not started');
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });
 """
     )
 
 
-def test_an_empty_refresh_says_no_run_is_running_paused_waiting_or_failed() -> None:
+def test_an_empty_refresh_says_no_run_is_running_paused_created_or_failed() -> None:
     _run(
         r"""
 request = async (url) => {
+  if (url === '/experiments') return [];
   if (url === '/runs') return [
     {id:'done', status:'completed'},
     {id:'gone', status:'cancelled'},
@@ -105,7 +108,7 @@ request = async (url) => {
   await refreshControlRuns();
   assert.deepEqual(optionValues(), [], 'completed and cancelled runs are not offered');
   assert.equal(field('control-output').textContent,
-    'No run is running, paused, waiting to start or failed.');
+    'No run is running, paused, created or failed.');
   assert.equal(field('control-pause').disabled, true);
   assert.equal(field('control-resume').disabled, true);
   assert.equal(field('control-cancel').disabled, true);
@@ -115,11 +118,12 @@ request = async (url) => {
     )
 
 
-def test_the_initial_text_names_failed_runs() -> None:
+def test_the_initial_text_names_created_runs_and_never_says_waiting_to_start() -> None:
     page = UI.read_text(encoding="utf-8")
     match = re.search(r'<pre id="control-output">([^<]*)</pre>', page)
     assert match is not None, "the Run tab has no initial control-output text"
-    assert "running, paused, waiting to start or failed" in match.group(1)
+    assert "running, paused, created or failed" in match.group(1)
+    assert "waiting to start" not in page
 
 
 def test_the_readme_step_says_failed_runs_show_why_they_failed() -> None:

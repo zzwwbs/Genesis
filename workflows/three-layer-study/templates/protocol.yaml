@@ -22,6 +22,11 @@ time_model:
 #   factors: {governance: none, visibility: low}
 #
 # A factor id is readable from any predicate as condition.factors.<factor_id>.
+# The engine counts a factor only where it evaluates the path: a condition trigger
+# predicate, a measurement use's `when`, an executor parameter, a visibility `allow`
+# entry or `available_when` rule, or a domain `availability` entry's `available_when`.
+# Each factor must be read at one of those sites, and the factor id declared here
+# must be equal to the ids those sites read.
 #
 # There are no named phases: `protocol.phase` is the round number, and a
 # process acts in particular rounds through a trigger predicate on it. Declaring

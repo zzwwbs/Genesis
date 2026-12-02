@@ -389,7 +389,10 @@ COUNTING = {
             "state_effects": [{"field": "count", "op": "set"}],
             "executor": {
                 "mode": "state-transition",
-                "parameters": {"operations": [{"op": "set", "state": "count", "value": 5}]},
+                "parameters": {
+                    "operations": [{"op": "set", "state": "count", "value": 5}],
+                    "reads_condition": ["condition.factors.policy"],
+                },
             },
         }
     ],

@@ -745,3 +745,10 @@ class ModelProfile(StrictModel):
 
 class ModelsSpec(CanonicalArtifact):
     models: list[ModelProfile] = Field(default_factory=list)
+
+
+# The providers a run can build an executor for. The compiler's warning and the
+# run's own checks read this one set, so a package model the report calls
+# unsupported is exactly one a run refuses with MODEL_PROVIDER, and a name added
+# here updates both together.
+SUPPORTED_MODEL_PROVIDERS: frozenset[str] = frozenset({"openai-compatible", "answer-pool"})

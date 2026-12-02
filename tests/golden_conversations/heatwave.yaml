@@ -1,0 +1,231 @@
+specification_id: heatwave-wiring
+title: Heatwave information spread
+description: A scripted guided session that wires the heatwave study the way its researcher described it.
+# The answers are the researcher's heatwave answers (Issue #155's appendix), stated
+# as they were given to the session. The drafts follow the wiring questions: each
+# process names what it reads and what state it writes, each read state says how it
+# is seeded, and the warning gate names the factor the experiment design declares.
+stages:
+  study-foundation:
+    answers:
+      - >-
+        A summer heatwave on a Twitter-like platform. Does an official heat warning
+        issued early (day 1) rather than late (day 3) change how far official
+        information spreads, how concerned users become, and what they post? The
+        unit is the user-day. One heatwave of four days (forecast, rising, peak,
+        easing); two official accounts, weather-agency and news-outlet, and eight
+        users; the factor warning-timing with levels early and late.
+    draft:
+      - {op: replace, path: /study/title, value: Heatwave information spread}
+      - op: replace
+        path: /study/description
+        value: >-
+          A four-day heatwave in which two official accounts and eight users act
+          once per day; the warning reaches the official accounts from day 1
+          (early) or day 3 (late).
+      - {op: replace, path: /study/owners, value: [researcher]}
+  openness:
+    answers:
+      - >-
+        Two open processes, both on one study model profile, each with its own
+        prompt. agency-post: each official account writes one post per day from
+        that day's conditions and, when active, the warning. user-act: each user,
+        after reading their feed, chooses post, reply, repost, quote or ignore.
+        The user writes text when posting, replying or quoting, and names the post
+        they react to; they report concern (0 to 1) and a post type. The timeline
+        and the warning timing by condition are closed by rule; the feed is posts
+        of followed accounts from the previous day; user traits are fixed.
+        Official accounts post first each day, then users act once. The output is
+        a post record that later days' feeds read.
+    draft:
+      - op: replace
+        path: /openness/processes
+        value:
+          - id: agency-post
+            actors: [weather-agency, news-outlet]
+            trigger: {phase: 1, repeat: true}
+            openness_rationale: What each official account says is generated from that day's conditions.
+            closure_rationale: The official accounts and the warning rule are fixed by the design.
+            executor: {mode: generative, model_profile: heatwave-model, parameters: {temperature: 0.7}}
+            context_policy: official-context
+            prompt_ref: agency-post
+            outputs: [{artifact_type: post-record, schema_ref: post-record}]
+            state_effects: [{field: posts, op: append, from: post-record}]
+            trace_policy: {record_context: true, record_raw_response: true}
+          - id: user-act
+            actors: {source: users, id_field: id}
+            trigger: {phase: 1, repeat: true}
+            dependencies: {after: [agency-post]}
+            openness_rationale: How each user reacts to the day's feed is generated, not fixed.
+            closure_rationale: The feed scope and the one-action-per-day rule are fixed by the design.
+            executor: {mode: generative, model_profile: heatwave-model, parameters: {temperature: 0.7}}
+            context_policy: user-feed
+            prompt_ref: user-act
+            inputs: [post-record]
+            outputs: [{artifact_type: post-record, schema_ref: post-record}]
+            information_timing: {mode: simultaneous, order: listed}
+            state_effects:
+              - {field: posts, op: append, from: post-record}
+              - {field: repost-counts, op: append, from: post-record.repost_delta}
+              - {field: concern, op: put, from: post-record.concern, key: actor}
+            trace_policy: {record_context: true, record_raw_response: true}
+      - op: replace
+        path: /prompts
+        value:
+          agency-post: >-
+            You are an official account on a Twitter-like platform during a four-day
+            heatwave. From the day's conditions and, when the warning is available,
+            the warning, write one post for this round. Answer with the post record
+            schema. Authorised context: {context}
+          user-act: >-
+            You are a platform user during a four-day heatwave. Read the feed you
+            are authorised to see, then choose whether to post, reply, repost,
+            quote or ignore. Report your concern from 0 to 1, the post type, the
+            post you react to and how many times you reposted it. Never use a
+            condition label; you only see your own persona, trust and feed.
+            Authorised context: {context}
+  theory:
+    answers:
+      - >-
+        Official posts seed information. Exposure to a warning raises concern, more
+        for high-trust and vulnerable users. Concerned users repost and share
+        advice. What is popular one day enters feeds the next; posts reach feeds
+        one day later.
+    draft:
+      - {op: replace, path: /theory/theory_family, value: exploratory}
+      - op: replace
+        path: /theory/process_mappings
+        value:
+          - {process: agency-post, theory_function: information-seeding}
+          - {process: user-act, theory_function: exposure-and-response}
+      - op: replace
+        path: /theory/observables
+        value:
+          - {id: repost-rate, definition: Reposts plus quotes of official posts per day by condition.}
+          - {id: mean-concern, definition: Mean reported concern per day by condition.}
+  domain:
+    answers:
+      - >-
+        Users with fixed attributes: u1 older person, high trust, follows both
+        official accounts; u2 outdoor worker, low, news-outlet; u3 parent, high,
+        weather-agency; u4 young city-dweller, low, none; u5 rural resident, high,
+        both; u6 student, low, news-outlet; u7 nurse, high, both; u8 commuter,
+        low, none. State: follows (fixed), posts (accumulating), repost counts and
+        each user's latest concern. Visibility: a user sees posts by the accounts
+        they follow, and the top 3 reposted posts, from the previous day. Official
+        accounts see only the day's conditions. A repost increments the original's
+        count, each action appends a post, and concern is stored per user.
+    draft:
+      - op: replace
+        path: /domain/actors
+        value:
+          - {id: official-account, theory_role: information source}
+          - {id: user, theory_role: audience member}
+      - op: replace
+        path: /domain/states
+        value:
+          - id: users
+            value_type: array
+            initial:
+              - {id: u1, persona: older person, trust: high, follows: [weather-agency, news-outlet]}
+              - {id: u2, persona: outdoor worker, trust: low, follows: [news-outlet]}
+              - {id: u3, persona: parent, trust: high, follows: [weather-agency]}
+              - {id: u4, persona: young city-dweller, trust: low, follows: []}
+              - {id: u5, persona: rural resident, trust: high, follows: [weather-agency, news-outlet]}
+              - {id: u6, persona: student, trust: low, follows: [news-outlet]}
+              - {id: u7, persona: nurse, trust: high, follows: [weather-agency, news-outlet]}
+              - {id: u8, persona: commuter, trust: low, follows: []}
+          - {id: posts, value_type: array, initial: []}
+          - {id: repost-counts, value_type: array, initial: []}
+          - {id: concern, value_type: object, initial: {}}
+      - op: replace
+        path: /domain/artifacts
+        value:
+          - {id: post-record, artifact_type: post-record, schema_ref: post-record, owner: user}
+      # The "up to 3 most-reposted posts of the previous day" part of the feed is
+      # left out: the scope grammar has no ranking by repost count, and no
+      # criterion depends on it. The follow part below is the firm requirement.
+      - op: replace
+        path: /domain/visibility
+        value:
+          - id: official-context
+            allow: [condition.factors.warning-timing]
+            available_when:
+              condition.factors.warning-timing:
+                any:
+                  - {path: condition.factors.warning-timing, op: eq, value: early}
+                  - all:
+                      - {path: condition.factors.warning-timing, op: eq, value: late}
+                      - {path: protocol.phase, op: gte, value: 3}
+          - id: user-feed
+            allow: [posts, users]
+            scope:
+              posts:
+                field: author
+                in:
+                  - {actor_record: state.users, list: follows}
+      - op: replace
+        path: /domain/updates
+        value:
+          - {state: posts, op: append, declared_by: user-act}
+          - {state: repost-counts, op: append, declared_by: user-act}
+          - {state: concern, op: put, declared_by: user-act}
+  experiment-design:
+    answers:
+      - >-
+        Rounds are days 1 to 4, stopping after day 4. The warning reaches actors
+        through the official accounts' context: visible from day 1 (early) or day 3
+        (late). One feed tie-break random stream, shared across conditions. One
+        study model with structured output; outputs follow the post schema.
+        Outcomes per day by condition: reposts plus quotes of official posts, mean
+        concern, and the share of each post type.
+    draft:
+      - op: replace
+        path: /protocol/time_model
+        value: {type: rounds, start: 1, end: 4, step: 1}
+      - op: replace
+        path: /protocol/termination
+        value: [{type: end_time, at: 4}]
+      - op: replace
+        path: /protocol/factors
+        value:
+          - {id: warning-timing, levels: [early, late]}
+      - op: replace
+        path: /protocol/matching
+        value: {enabled: true, shared_streams: [feed-tie-break]}
+      - op: replace
+        path: /protocol/random_streams
+        value:
+          - {id: feed-tie-break, seed: 42, purpose: [feed tie-break]}
+      - op: replace
+        path: /models/models
+        value:
+          - id: heatwave-model
+            provider: openai-compatible
+            model: scripted-model
+            capabilities: [structured-output]
+            parameters: {temperature: 0.7}
+            endpoint_ref: assistant
+      - op: replace
+        path: /schemas
+        value:
+          post-record:
+            type: object
+            additionalProperties: false
+            properties:
+              author: {type: string}
+              post: {type: string}
+              post_type: {type: string}
+              target: {type: string}
+              concern: {type: number}
+              repost_delta: {type: integer}
+            required: [author, post, post_type, concern, repost_delta]
+      - op: replace
+        path: /outcomes/outcomes
+        value:
+          - id: official-post-reposts
+            source: post-record
+            grouping: [condition_id, phase]
+            aggregation: {op: sum, field: repost_delta}
+            missingness: {policy: exclude}
+            window: {time_field: phase, start: 1, end: 4}

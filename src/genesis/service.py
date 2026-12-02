@@ -48,6 +48,7 @@ from genesis.elicitation import (
     WorkflowRegistry,
     attribute_specification_error,
     completion_checks,
+    covers_operation,
     require_completion_rules,
 )
 from genesis.elicitation import (
@@ -132,7 +133,7 @@ from genesis.runtime import (
     expand_protocol_conditions,
 )
 from genesis.schema_validation import PackageSchemaCatalog, SchemaDiagnostic, SchemaValidationError
-from genesis.specification.models import StrictModel
+from genesis.specification.models import SUPPORTED_MODEL_PROVIDERS, StrictModel
 from genesis.tracing import DEFAULT_DEPTH, DEFAULT_MAX_STEPS, build_chain, resolve_seed
 
 # One declared vocabulary, shared with the compiler's validation.
@@ -1583,6 +1584,97 @@ def _workspace_durability(workspace: Path) -> Literal["durable", "fast"]:
     raise ValueError(_durability_refusal(path, f'"durability" is {value!r}'))
 
 
+def _read_model_profiles(path: Path) -> dict[str, dict[str, Any]]:
+    """Read a workspace's local model-profile store; an absent store is empty."""
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError("MODEL_PROFILES: profile store must be an object")
+    return {
+        str(profile_id): dict(profile)
+        for profile_id, profile in value.items()
+        if isinstance(profile, dict)
+    }
+
+
+def model_profile_warnings(
+    profiles: Mapping[str, Mapping[str, Any]],
+    models: Iterable[Mapping[str, Any]],
+    processes: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Warn about each called package model whose local profile does not exist.
+
+    A run builds an executor only for generative and semantic-evaluator
+    processes, and resolves each such model with ``_runtime_profile`` -- the
+    profile id is ``_runtime_profile_id``. Neither the compiler nor package
+    inspection may read the workspace's profile store, so a package model no
+    profile resolves stayed silent until a run refused it. This reports it at
+    the workspace-aware views, from the run's own rule.
+    """
+    bound = {
+        str(binding["model_profile"])
+        for process in processes
+        for binding in [process.get("executor")]
+        if isinstance(binding, Mapping)
+        and binding.get("mode") in {"generative", "semantic-evaluator"}
+        and binding.get("model_profile")
+    }
+    if not bound:
+        return []
+    warnings: list[dict[str, Any]] = []
+    reported: set[str] = set()
+    for model in models:
+        model_id = str(model.get("id") or "")
+        if not model_id or model_id in reported or model_id not in bound:
+            continue
+        if str(model.get("provider") or "") not in SUPPORTED_MODEL_PROVIDERS:
+            continue
+        named = str(model.get("endpoint_ref") or "")
+        profile_id = GenesisService._runtime_profile_id(model_id, model)
+        if profile_id in profiles:
+            continue
+        reported.add(model_id)
+        path = (
+            f"/models/{model_id}/endpoint_ref"
+            if named and "://" not in named
+            else f"/models/{model_id}"
+        )
+        warnings.append(
+            {
+                "code": "MODEL_PROFILE_UNRESOLVED",
+                "severity": "warning",
+                "path": path,
+                "message": (
+                    f"model '{model_id}' is bound by a process a run would call, but no "
+                    f"local model profile has the id '{profile_id}' it resolves to, so a "
+                    "run would refuse it with MODEL_PROFILE. Create a local model profile "
+                    f"'{profile_id}', or set the model's endpoint_ref to the id of an "
+                    "existing one."
+                ),
+            }
+        )
+    return warnings
+
+
+def workspace_model_profile_warnings(
+    workspace: str | Path,
+    models: Iterable[Mapping[str, Any]],
+    processes: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """The profile warnings a workspace adds to a package's own warnings.
+
+    Reading the store is best-effort by design: an unreadable store adds nothing
+    and leaves the compile or preview exactly as it was.
+    """
+    store = Path(workspace).expanduser().resolve() / ".genesis" / "model-profiles.json"
+    try:
+        profiles = _read_model_profiles(store)
+    except Exception:  # noqa: BLE001 - refusing an unreadable store is the run's preflight
+        return []
+    return model_profile_warnings(profiles, models, processes)
+
+
 class GenesisService:
     """Own a contained local workspace and all durable GENESIS mutations."""
 
@@ -1869,17 +1961,7 @@ class GenesisService:
         return self.resolve_path(".genesis/model-profiles.json")
 
     def _load_model_profiles(self) -> dict[str, dict[str, Any]]:
-        path = self._model_profiles_path()
-        if not path.exists():
-            return {}
-        value = json.loads(path.read_text())
-        if not isinstance(value, dict):
-            raise ValueError("MODEL_PROFILES: profile store must be an object")
-        return {
-            str(profile_id): dict(profile)
-            for profile_id, profile in value.items()
-            if isinstance(profile, dict)
-        }
+        return _read_model_profiles(self._model_profiles_path())
 
     def _save_model_profiles(self, profiles: Mapping[str, Mapping[str, Any]]) -> None:
         path = self._model_profiles_path()
@@ -2024,6 +2106,22 @@ class GenesisService:
                 "but no local model profile has that id"
             ) from exc
 
+    def _model_profile_warnings(
+        self,
+        models: Iterable[Mapping[str, Any]],
+        processes: Iterable[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Warn about called package models whose local profile does not exist.
+
+        The workspace's store is read with the service's own loader, so a
+        store that cannot be read adds nothing here.
+        """
+        try:
+            profiles = self._load_model_profiles()
+        except Exception:  # noqa: BLE001 - refusing an unreadable store is the run's preflight
+            return []
+        return model_profile_warnings(profiles, models, processes)
+
     def _used_model_profiles(
         self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None
     ) -> tuple[str, list[dict[str, Any]]]:
@@ -2059,7 +2157,7 @@ class GenesisService:
             for compiled in json.loads(profiles_path.read_text())
             if isinstance(compiled, dict)
             and str(compiled.get("id")) in used
-            and str(compiled.get("provider") or "") in {"openai-compatible", "answer-pool"}
+            and str(compiled.get("provider") or "") in SUPPORTED_MODEL_PROVIDERS
         ]
 
     def _missing_credentials(
@@ -2335,7 +2433,9 @@ class GenesisService:
                 artifacts=pick(domain_block, "artifacts", []),
                 mechanisms=pick(domain_block, "mechanisms", []),
                 institutions=pick(domain_block, "institutions", []),
-                initialization=pick(domain_block, "initialization", {}),
+                # A package that declares no initialization keeps none: the
+                # artifact writer drops a None, while a declared {} is written.
+                initialization=pick(domain_block, "initialization", None),
                 visibility=pick(domain_block, "visibility", []),
                 availability=pick(domain_block, "availability", []),
                 updates=pick(domain_block, "updates", []),
@@ -2961,12 +3061,22 @@ class GenesisService:
                 shutil.rmtree(build.path, ignore_errors=True)
             raise
         report = json.loads((build.path / "validation_report.json").read_text())
+        warnings = list(report.get("warnings", []))
+        # The profile store belongs to the workspace, not the package, so the
+        # build stays byte-for-byte what the compiler wrote; the report is only
+        # what this call returns.
+        warnings.extend(
+            self._model_profile_warnings(
+                json.loads((build.path / "model_profiles.json").read_text()),
+                json.loads((build.path / "processes.json").read_text()),
+            )
+        )
         return {
             "study_id": build.study_id,
             "build_hash": build.build_hash,
             "path": str(build.path),
             "manifest": build.manifest,
-            "warnings": report.get("warnings", []),
+            "warnings": warnings,
         }
 
     def readback_build(self, build_ref: str | Path, *, model_profile_id: str) -> dict[str, Any]:
@@ -3511,7 +3621,7 @@ class GenesisService:
             profile = model_profiles[profile_id]
             configured = self._runtime_profile(profile_id, profile)
             provider_kind = str(profile.get("provider") or "")
-            if provider_kind not in {"openai-compatible", "answer-pool"}:
+            if provider_kind not in SUPPORTED_MODEL_PROVIDERS:
                 raise ValueError(f"MODEL_PROVIDER: unsupported provider {profile.get('provider')}")
             resolved_build = json.loads((build_path / "build_manifest.json").read_text())
             _check_profile_drift(
@@ -4566,19 +4676,24 @@ class GenesisService:
 
     @staticmethod
     def _model_call_bound(build_path: Path, *, data_source: str | None = None) -> dict[str, Any]:
-        """An upper bound on model calls per run, per model profile.
+        """Model calls per run, per model profile: the worst case and first success.
 
-        Each generative or semantic-evaluator process counts its actor
-        invocations x the rounds it can fire in x ``retry_policy.max_attempts``
-        x the calls an attempt may send: one, or ``1 + max_repairs`` (the model
-        profile's, default 1) when its output has a schema to repair against.
+        ``per_run`` is the worst case. Each generative or semantic-evaluator
+        process counts its actor invocations x the rounds it can fire in x
+        ``retry_policy.max_attempts`` x the calls an attempt may send: one, or
+        ``1 + max_repairs`` (the model profile's, default 1) when its output has
+        a schema to repair against.
+        ``expected_per_run`` is the same count with one attempt and one send per
+        invocation in each round the process fires: invocations x rounds. Both
+        maps have the same profile keys and the same ``None`` entries.
         ``data_source`` is the world a run is given in place of the package's
         own population; its actors are counted from that.
         A process whose actors depend on what the run produces (a ``per``
         selector, or a selector empty at the starting state) cannot be counted
-        beforehand: its profile is ``None`` and the process is listed under
-        ``unbounded``. Provider-level HTTP retries are not counted, and neither
-        are extra occurrences a ``schedule`` effect may request at run time.
+        beforehand: its profile is ``None`` in both maps and the process is
+        listed under ``unbounded``. Provider-level HTTP retries are not counted,
+        and neither are extra occurrences a ``schedule`` effect may request at
+        run time.
         """
         processes = json.loads((build_path / "processes.json").read_text())
         protocol = json.loads((build_path / "protocol.json").read_text())
@@ -4614,6 +4729,7 @@ class GenesisService:
             if isinstance(item, dict) and item.get("id")
         }
         per_run: dict[str, int | None] = {}
+        expected_per_run: dict[str, int | None] = {}
         unbounded: list[dict[str, str]] = []
         for process in processes:
             executor = process.get("executor")
@@ -4644,6 +4760,7 @@ class GenesisService:
                     reason = "its actor selector matches nothing in the starting state"
             if reason is not None:
                 per_run[profile] = None
+                expected_per_run[profile] = None
                 unbounded.append(
                     {"process": str(process.get("id")), "model_profile": profile, "reason": reason}
                 )
@@ -4666,8 +4783,13 @@ class GenesisService:
             sends = 1 + repairs.get(profile, 1) if schema_bound else 1
             if profile in per_run and per_run[profile] is None:
                 continue
-            per_run[profile] = per_run.get(profile, 0) + invocations * rounds * attempts * sends
-        return {"per_run": per_run, "unbounded": unbounded}
+            per_run[profile] = (per_run.get(profile) or 0) + invocations * rounds * attempts * sends
+            expected_per_run[profile] = (expected_per_run.get(profile) or 0) + invocations * rounds
+        return {
+            "per_run": per_run,
+            "expected_per_run": expected_per_run,
+            "unbounded": unbounded,
+        }
 
     def execute_protocol(
         self,
@@ -4788,6 +4910,8 @@ class GenesisService:
             cells = len(conditions) * draws
             per_run: dict[str, int | None] = {}
             total: dict[str, int | None] = {}
+            expected_per_run: dict[str, int | None] = {}
+            expected_total: dict[str, int | None] = {}
             unbounded: list[dict[str, str]] = []
             for bound in bounds:
                 unbounded.extend(item for item in bound["unbounded"] if item not in unbounded)
@@ -4797,6 +4921,12 @@ class GenesisService:
                         continue
                     per_run[profile] = max(per_run.get(profile) or 0, calls)
                     total[profile] = (total.get(profile) or 0) + calls * cells
+                for profile, calls in bound["expected_per_run"].items():
+                    if calls is None or expected_per_run.get(profile, 0) is None:
+                        expected_per_run[profile] = expected_total[profile] = None
+                        continue
+                    expected_per_run[profile] = max(expected_per_run.get(profile) or 0, calls)
+                    expected_total[profile] = (expected_total.get(profile) or 0) + calls * cells
             # The multiplication is reported before it is paid for, rather than
             # inferred afterwards from the bill -- and planning writes nothing,
             # so asking what a choice would cost does not commit to it.
@@ -4805,7 +4935,20 @@ class GenesisService:
                 "status": "planned",
                 "runs_planned": plan["runs"],
                 "credentials_missing": [profile for profile, _ in missing],
-                "model_calls": {"per_run": per_run, "total": total, "unbounded": unbounded},
+                "model_calls": {
+                    "per_run": per_run,
+                    "total": total,
+                    "expected_per_run": expected_per_run,
+                    "expected_total": expected_total,
+                    "unbounded": unbounded,
+                    "note": (
+                        "per_run and total are the worst case: every retry attempt and "
+                        "schema repair is spent. expected_per_run and expected_total "
+                        "assume every attempt succeeds first time. Neither pair counts "
+                        "provider-level HTTP retries or occurrences a schedule effect "
+                        "adds at run time."
+                    ),
+                },
             }
         # Before any cell exists: each cell's own preflight would find it only
         # after the protocol had created every run.
@@ -7319,7 +7462,7 @@ class GenesisService:
         """Replace raw provider bodies with a purge marker (AW-20); outputs remain."""
         return _redact_raw_responses(value)[0]
 
-    def _elicitation_provider(self, profile_id: str) -> Any:
+    def _elicitation_provider(self, profile_id: str, *, draft: bool = False) -> Any:
         profile = self._full_model_profile(profile_id)
         if profile.get("provider") == "answer-pool":
             raise ValueError(
@@ -7331,6 +7474,11 @@ class GenesisService:
         # response_format is the profile's own setting, so the provider is told
         # about neither the added key nor a fallback for it.
         adds_format = not (isinstance(configured, Mapping) and "response_format" in configured)
+        # The evaluation call adds a json_schema, so a 400 can fall back to
+        # json_object. The draft call already adds json_object: there is no
+        # weaker format to send, and re-sending the same body is not a retry
+        # (issue #115 criterion 6), so a 400 is surfaced instead.
+        add_fallback = adds_format and not draft
         return OpenAICompatibleProvider(
             base_url=str(profile["base_url"]),
             model=str(profile["model"]),
@@ -7345,7 +7493,7 @@ class GenesisService:
                         "added_parameters": {"response_format"},
                         "parameter_fallbacks": {"response_format": {"type": "json_object"}},
                     }
-                    if adds_format
+                    if add_fallback
                     else {}
                 ),
             ),
@@ -7428,7 +7576,8 @@ class GenesisService:
     def get_elicitation(self, session_id: str) -> dict[str, Any]:
         session = self._elicitation_engine.require_session(session_id)
         workflow, stage = self._elicitation_engine.stage_for(session)
-        return {
+        allowed_actions = self._allowed_elicitation_actions(session)
+        view = {
             "session_id": session.session_id,
             "specification_id": session.specification_id,
             "workflow_id": session.workflow_id,
@@ -7461,8 +7610,31 @@ class GenesisService:
             "invalidations": session.invalidations,
             "pending_preview": session.pending_preview,
             "last_assistant_attempts": list(session.last_assistant_attempts),
-            "allowed_actions": self._allowed_elicitation_actions(session),
+            "allowed_actions": allowed_actions,
+            "editable_sections": self._editable_elicitation_sections(session, stage),
         }
+        return view
+
+    def _editable_elicitation_sections(self, session: Any, stage: Any) -> dict[str, str]:
+        """The accepted YAML of the sections this stage may edit.
+
+        The portal has no preview to fill the editor from when no draft is
+        pending (for example after a failed draft), so the session view carries
+        the accepted package's own text for each owned canonical section. A
+        section the package does not hold yet maps to empty text.
+        """
+        from genesis.compiler import CANONICAL
+
+        directory = self._specification_dir(session.specification_id)
+        accepted = {path.name: path.read_text() for path in sorted(directory.glob("*.yaml"))}
+        sections: dict[str, str] = {}
+        for owned in stage.owned_paths:
+            section = owned.strip("/") or ""
+            if section not in CANONICAL:
+                continue
+            filename = section + ".yaml"
+            sections[filename] = accepted.get(filename, "")
+        return sections
 
     @staticmethod
     def _clarification_projection(session: Any, stage: Any) -> dict[str, Any]:
@@ -7486,8 +7658,7 @@ class GenesisService:
             "remaining_decisions": remaining,
         }
 
-    @staticmethod
-    def _allowed_elicitation_actions(session: Any) -> list[str]:
+    def _allowed_elicitation_actions(self, session: Any) -> list[str]:
         if session.status == "cancelled":
             return []
         if session.status == "completed":
@@ -7497,22 +7668,41 @@ class GenesisService:
         if session.status == "awaiting_answer":
             actions.append("submit_message")
             if progress.status == "needs_review":
-                # Advancing onto a stage marked for review leaves the session
-                # awaiting an answer, but the stage needs only re-approval of
-                # what it already published -- which the approve path accepts.
-                # Offering only a message forced a turn nobody needed.
-                actions.append("approve")
+                # A stage a reopen marked is edited from its accepted sections,
+                # and an approved-before stage can be re-approved as it stands.
+                # A never-approved stage has no reviewed draft to re-approve, so
+                # its approval waits for the reviewed patch an edit leaves. The
+                # readiness gate offered here is the one edit and approval read.
+                _, stage = self._elicitation_engine.stage_for(session)
+                if self._draft_readiness_refusal(session, stage, allow_needs_review=True) is None:
+                    actions.append("edit_draft")
+                if session.pending_patch is not None or self._stage_was_approved(
+                    session, session.current_stage
+                ):
+                    actions.append("approve")
         elif session.status == "awaiting_approval":
-            if progress.status == "draft_ready":
+            _, stage = self._elicitation_engine.stage_for(session)
+            if progress.status == "needs_review":
+                if self._draft_readiness_refusal(session, stage, allow_needs_review=True) is None:
+                    actions.append("edit_draft")
+                if session.pending_patch is not None or self._stage_was_approved(
+                    session, session.current_stage
+                ):
+                    actions.append("approve")
+            elif progress.status == "draft_ready":
                 actions.append("draft")
-            elif progress.status == "needs_review":
-                actions.append("approve")
+                if not progress.review_mode:
+                    # No draft is pending (an attempt may have failed), but the
+                    # stage is ready to draft, so its YAML can be edited from the
+                    # accepted package. The same readiness gate decides both.
+                    if self._draft_readiness_refusal(session, stage) is None:
+                        actions.append("edit_draft")
             elif session.pending_preview is None:
                 actions.append("preview")
             else:
                 actions.append("approve")
             actions.append("revise")
-            if progress.review_mode:
+            if progress.review_mode and progress.status != "needs_review":
                 actions.extend(["submit_message", "draft", "edit_draft"])
         if any(item.status == "approved" for item in session.stages.values()):
             actions.append("reopen_stage")
@@ -7728,21 +7918,64 @@ class GenesisService:
             not in {"covered", "defaulted"}
         ]
 
-    def draft_elicitation(self, session_id: str) -> dict[str, Any]:
-        session = self._elicitation_engine.require_session(session_id)
-        workflow, stage = self._elicitation_engine.stage_for(session)
+    def _stage_was_approved(self, session: Any, stage_id: str) -> bool:
+        """Whether the accepted package already carries this stage's approval."""
+        try:
+            current = self.get_specification(session.specification_id)
+        except KeyError:
+            return False
+        return any(
+            approval.get("stage") == stage_id
+            for approval in current.get("elicitation_approvals", [])
+        )
+
+    def _draft_readiness_refusal(
+        self, session: Any, stage: Any, *, allow_needs_review: bool = False
+    ) -> str | None:
+        """The refusal ``draft_elicitation``, an edit and an approval share.
+
+        A draft request and an edit from the accepted package both start when the
+        stage is ready to draft. Checking it here keeps the two in one place, so
+        an edit can never approve a stage a draft request would have refused.
+
+        A stage a reopen marked ``needs_review`` is ready in the same sense: it
+        was approved before, so its accepted sections are the draft, or it was
+        never approved, in which case its required decisions must be covered
+        just as a draft request requires before an edit can start one. Only the
+        review paths pass ``allow_needs_review``; a draft request keeps its own
+        refusal, since drafting a marked stage would make a provider call the
+        base refused and replace the marker before approval.
+        """
         progress = session.stages[session.current_stage]
+        if allow_needs_review and progress.status == "needs_review":
+            if self._stage_was_approved(session, stage.id):
+                return None
+            remaining = self._remaining_required_decisions(session, stage)
+            if remaining:
+                return (
+                    "STAGE_INCOMPLETE: simulation-critical decisions remain unresolved: "
+                    + ", ".join(remaining)
+                )
+            return None
         if progress.status not in {"draft_ready", "awaiting_approval"}:
-            raise ValueError(
+            return (
                 "STAGE_INCOMPLETE: the stage is not draft-ready; answer the opening "
                 "question until the assistant reports readiness"
             )
         remaining = self._remaining_required_decisions(session, stage)
         if remaining and not progress.review_mode:
-            raise ValueError(
+            return (
                 "STAGE_INCOMPLETE: simulation-critical decisions remain unresolved: "
                 + ", ".join(remaining)
             )
+        return None
+
+    def draft_elicitation(self, session_id: str) -> dict[str, Any]:
+        session = self._elicitation_engine.require_session(session_id)
+        workflow, stage = self._elicitation_engine.stage_for(session)
+        refusal = self._draft_readiness_refusal(session, stage)
+        if refusal is not None:
+            raise ValueError(refusal)
         # A specification changed outside the session is the base of a new draft; an
         # older draft is still refused as stale when approved.
         try:
@@ -7752,7 +7985,7 @@ class GenesisService:
         if current_version != session.base_specification_version:
             self._elicitation_store.put_base_version(session_id, current_version)
             session = self._elicitation_engine.require_session(session_id)
-        provider = self._elicitation_provider(session.model_profile_id)
+        provider = self._elicitation_provider(session.model_profile_id, draft=True)
         request = self._assemble_draft_request(session, workflow, stage)
         profile = self.get_model_profile(session.model_profile_id)
 
@@ -7810,12 +8043,18 @@ class GenesisService:
             return patch
 
         try:
+            # The draft call asks for json_object, not the SpecificationPatch
+            # json_schema: a patch's operation values are free-form, and a
+            # provider fitting nested content to the enclosing schema mangled it
+            # (issue #115). The format is decided once in
+            # ``_structured_elicitation_parameters``, so the first attempt and
+            # every repair attempt carry the same one; the schema is still given
+            # in the prompt and the reply is validated against it.
             patch, _response, attempts = self._generate_validated_elicitation_output(
                 provider=provider,
                 profile=profile,
                 prompt=request,
                 schema=_workflow_schema("specification-patch.schema.json"),
-                response_model=ElicitationSpecificationPatch,
                 validator=_validate_patch,
             )
         except _ElicitationOutputFailure as exc:
@@ -7840,14 +8079,21 @@ class GenesisService:
         configured: Mapping[str, Any],
         response_model: type[BaseModel] | None = None,
     ) -> dict[str, Any]:
+        """The profile's parameters plus the format GENESIS adds, if any.
+
+        ``response_model`` is the reply model whose schema the evaluation call
+        sends as ``json_schema``. The draft call passes none: its operation
+        values are free-form, so it asks for ``json_object`` and keeps the
+        schema in the prompt (issue #115).
+        """
         parameters = dict(configured)
         try:
             capabilities = provider.capabilities()
         except (AttributeError, TypeError, ValueError):
             capabilities = None
         if capabilities is not None and bool(getattr(capabilities, "structured_output", False)):
-            # json_object only asks for JSON; the response model's schema also
-            # carries the enums and types the reply is validated against.
+            # json_object only asks for JSON; the evaluation's response model
+            # schema also carries the enums and types the reply is validated against.
             added = (
                 {"type": "json_object"}
                 if response_model is None
@@ -7951,8 +8197,11 @@ class GenesisService:
             f"## Stage: {stage.title} ({stage.id})",
             stage.instructions.strip(),
             "",
-            "## Approved upstream projections",
         ]
+        session_profile_section = self._session_profile_default_section(session, stage)
+        if session_profile_section is not None:
+            sections += [session_profile_section, ""]
+        sections.append("## Approved upstream projections")
         projections = self._approved_upstream_projections(session)
         if projections:
             for section, text in projections.items():
@@ -8058,6 +8307,46 @@ class GenesisService:
         ]
         return "\n".join(sections)
 
+    def _session_profile_default_section(self, session: Any, stage: Any) -> str | None:
+        """Offer the session's own model profile as the stage's ``/models`` default.
+
+        Only the profile id, its provider and its model are rendered, so no
+        credential, endpoint, timeout, pool or echo setting of the stored record
+        can reach the draft request. A profile that cannot be read omits the
+        section and leaves the rest of the request as it was: building a request
+        is not the place to refuse a profile, and the draft call already fails
+        with its own error when its provider cannot be resolved.
+        """
+        if "/models" not in stage.owned_paths:
+            return None
+        profile_id = str(getattr(session, "model_profile_id", "") or "")
+        if not profile_id:
+            return None
+        try:
+            profile = self._load_model_profiles().get(profile_id)
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(profile, Mapping):
+            return None
+        provider = profile.get("provider")
+        model = profile.get("model")
+        if not isinstance(provider, str) or not provider:
+            return None
+        if not isinstance(model, str) or not model:
+            return None
+        return "\n".join(
+            [
+                "## Session model profile for /models",
+                f"The researcher's session runs on model profile `{profile_id}`. Offer it "
+                "as the default binding for every model the study declares:",
+                f"- endpoint_ref: `{profile_id}`",
+                f"- provider: `{provider}`",
+                f"- model: `{model}`",
+                "These are the default binding unless the researcher's answers name another "
+                "model or profile.",
+            ]
+        )
+
     @staticmethod
     def _draft_canonical_schemas(stage: Any) -> str:
         from genesis.compiler import CANONICAL
@@ -8110,6 +8399,13 @@ class GenesisService:
                 )
         if not (session.status == "awaiting_approval" or progress.status == "needs_review"):
             raise ValueError("STAGE_INCOMPLETE: request a draft and preview before approving")
+        if progress.status == "needs_review":
+            # The same readiness decision that offers the edit and the preview:
+            # a never-approved stage whose decisions are open refuses here, and a
+            # stage approved before is ready on its accepted sections.
+            refusal = self._draft_readiness_refusal(session, stage, allow_needs_review=True)
+            if refusal is not None:
+                raise ValueError(refusal)
         # 1. Completion rules (generic engine over the CANDIDATE package).
         # Only the LATEST assistant evaluation decides readiness: an earlier
         # clarification is superseded when readiness was subsequently reported.
@@ -8135,7 +8431,8 @@ class GenesisService:
             current = self.get_specification(session.specification_id)
         except KeyError:
             current = None
-        if progress.status == "needs_review":
+        touched: list[str] = []
+        if progress.status == "needs_review" and session.pending_patch is None:
             # Re-approval of already-published YAML: no patch required.
             if current is None:
                 raise ValueError("STAGE_INCOMPLETE: no accepted package to re-approve")
@@ -8297,9 +8594,11 @@ class GenesisService:
         # 3. Advance the session base to the accepted immutable version.
         self._elicitation_store.put_base_version(session_id, new_version)
         # 4. Invalidate dependent downstream stages from data-defined rules.
-        invalidations: list[dict[str, Any]] = []
-        if progress.status != "needs_review":
-            invalidations = self._invalidate_downstream_stages(session, workflow, touched)
+        # A re-approval with no patch touches nothing, so it adds no entry; an
+        # approved edit marks exactly its own dependants, as any patch does.
+        invalidations: list[dict[str, Any]] = self._invalidate_downstream_stages(
+            session, workflow, touched
+        )
         summary = None
         for turn in reversed(session.turns):
             if turn.evaluation and turn.evaluation.get("summary"):
@@ -8551,9 +8850,30 @@ class GenesisService:
     ) -> dict[str, Any]:
         """Preview a researcher's YAML edit without changing the accepted package."""
         session = self._elicitation_engine.require_session(session_id)
-        if session.status != "awaiting_approval" or session.pending_patch is None:
+        no_pending_draft = session.pending_patch is None
+        if (
+            not no_pending_draft
+            and session.status != "awaiting_approval"
+            and session.stages[session.current_stage].status != "needs_review"
+        ):
             raise ValueError("ELICITATION_STATE_CONFLICT: generate a draft before editing")
         _, stage = self._elicitation_engine.stage_for(session)
+        if no_pending_draft:
+            # With no draft to edit, the edit starts from an empty patch over the
+            # accepted package. The gate is draft_elicitation's own for a stage
+            # it would draft; a marked stage is the review path's to allow.
+            refusal = self._draft_readiness_refusal(session, stage, allow_needs_review=True)
+            if refusal is not None:
+                raise ValueError(refusal)
+            patch = ElicitationSpecificationPatch(
+                stage_id=stage.id,
+                base_specification_version=session.base_specification_version,
+                operations=(),
+            )
+            payload = patch.model_dump(mode="json")
+        else:
+            patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
+            payload = patch.model_dump(mode="json")
         section = filename.removesuffix(".yaml")
         path = "/" + section
         if filename != section + ".yaml" or path not in stage.owned_paths:
@@ -8561,27 +8881,61 @@ class GenesisService:
         value = yaml.safe_load(content)
         if not isinstance(value, dict):
             raise ValueError("VALIDATION_ERROR: YAML section must be a mapping")
-        patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
-        payload = patch.model_dump(mode="json")
-        payload["operations"] = [
+        remaining_operations = [
             op
             for op in payload["operations"]
             if op["path"] != path and not op["path"].startswith(path + "/")
-        ] + [{"op": "replace", "path": path, "value": value}]
+        ]
+        payload["operations"] = remaining_operations + [
+            {"op": "replace", "path": path, "value": value}
+        ]
         before = session.model_copy(deep=True)
+        if no_pending_draft:
+            # A successful edit leaves the stage where a successful draft leaves
+            # it. Setting review_mode first keeps the edit turn out of the
+            # clarification count, as record_researcher_answer does for a draft.
+            session.stages[session.current_stage].review_mode = True
         turn = self._elicitation_engine.record_researcher_answer(
             session, answer=f"Manual edit of {filename}:\n{content}", response_mode="edited"
         )
-        targets = {op["path"] for op in payload["operations"]}
-        payload["evidence"] = [e for e in payload["evidence"] if e["target"] in targets]
-        payload["assumptions"] = [a for a in payload["assumptions"] if a["target"] in targets]
+        remaining_paths = [op["path"] for op in remaining_operations]
+
+        def _within_edited(target: str) -> bool:
+            return target == path or target.startswith(path + "/")
+
+        def _covers_remaining(target: str) -> bool:
+            return any(covers_operation(target, op_path) for op_path in remaining_paths)
+
+        # The researcher's edit is the evidence for the section they edited; the
+        # draft's own items are kept only where the draft's evidence check would
+        # still tie them to an operation the edit kept.
+        payload["evidence"] = [
+            item
+            for item in payload["evidence"]
+            if not _within_edited(item["target"]) and _covers_remaining(item["target"])
+        ]
+        payload["assumptions"] = [
+            item
+            for item in payload["assumptions"]
+            if not _within_edited(item["target"]) and _covers_remaining(item["target"])
+        ]
         payload["evidence"].append({"target": path, "source_turns": [turn.id]})
         edited = ElicitationSpecificationPatch.model_validate(payload)
         edited.validate_owned_paths(stage.owned_paths)
         edited.validate_evidence()
-        self._elicitation_store.put_pending_patch(session_id, edited.model_dump(mode="json"))
-        self._elicitation_store.put_pending_preview(session_id, None)
         try:
+            if no_pending_draft and session.stages[session.current_stage].status != "needs_review":
+                # A stage a reopen marked stays needs_review until it is
+                # approved; the reviewed patch is what its approval writes.
+                self._elicitation_engine.transition(
+                    session,
+                    "awaiting_approval",
+                    stage_status="awaiting_approval",
+                    question="Review the draft, edit it, or send feedback. Approve when ready.",
+                    suggestions=(),
+                )
+            self._elicitation_store.put_pending_patch(session_id, edited.model_dump(mode="json"))
+            self._elicitation_store.put_pending_preview(session_id, None)
             return self.preview_elicitation_stage(session_id)
         except Exception:
             self._elicitation_store.update(
@@ -8592,7 +8946,6 @@ class GenesisService:
     def reopen_elicitation_stage(self, session_id: str, stage_id: str) -> dict[str, Any]:
         session = self._elicitation_engine.require_session(session_id)
         workflow = self._workflow_registry.get(session.workflow_id)
-        stage = workflow.stage(stage_id)
         progress = session.stages.get(stage_id)
         if progress is None or progress.status != "approved":
             raise ValueError(f"ELICITATION_STATE_CONFLICT: stage '{stage_id}' is not approved")
@@ -8619,22 +8972,29 @@ class GenesisService:
             )
 
         def _mutate(stored: Any) -> None:
+            # Reopening leaves the stage where a successful draft leaves it: in
+            # review, with a pending patch over the accepted package that has no
+            # operations yet. Previewing and approving that patch writes the
+            # accepted sections unchanged, so a small change is one edit rather
+            # than a new answer and a model draft. The stage's clarification
+            # progress and decisions are kept.
+            patch = ElicitationSpecificationPatch(
+                stage_id=stage_id,
+                base_specification_version=stored.base_specification_version,
+                operations=(),
+            )
             stored.current_stage = stage_id
-            stored.status = "awaiting_answer"
-            stored.current_question = stage.opening_question
+            stored.status = "awaiting_approval"
+            stored.current_question = (
+                "Review the draft, edit it, or send feedback. Approve when ready."
+            )
             stored.current_suggestions = ()
-            stored.pending_patch = None
+            stored.pending_patch = patch.model_dump(mode="json")
             stored.pending_preview = None
             stored.invalidations = invalidations
             progress = stored.stages[stage_id]
-            progress.status = "clarifying"
-            progress.turn_count = 0
-            progress.limit_reached = False
-            progress.review_mode = False
-            progress.asked_questions = []
-            progress.decision_coverage = {
-                decision.id: "unresolved" for decision in stage.critical_decisions
-            }
+            progress.status = "awaiting_approval"
+            progress.review_mode = True
 
         self._elicitation_store.update(session_id, _mutate)
         return self.get_elicitation(session_id)
@@ -8642,8 +9002,33 @@ class GenesisService:
     def preview_elicitation_stage(self, session_id: str) -> dict[str, Any]:
         """Deterministic YAML preview of the pending stage patch (IEL-024)."""
         session = self._elicitation_engine.require_session(session_id)
-        if session.pending_patch is None:
-            raise ValueError("ELICITATION_STATE_CONFLICT: no pending patch; request a draft first")
+        workflow, stage = self._elicitation_engine.stage_for(session)
+        no_pending_patch = session.pending_patch is None
+        if no_pending_patch:
+            # A stage a reopen marked and that was approved before has its
+            # accepted sections as the draft, like a reopened stage's empty
+            # patch. A never-approved stage has no reviewed draft to preview
+            # before an edit creates one; its readiness decides the refusal.
+            refusal = self._draft_readiness_refusal(session, stage, allow_needs_review=True)
+            if refusal is not None:
+                raise ValueError(refusal)
+            if not (
+                session.stages[session.current_stage].status == "needs_review"
+                and self._stage_was_approved(session, session.current_stage)
+            ):
+                raise ValueError(
+                    "ELICITATION_STATE_CONFLICT: no pending patch; request a draft first"
+                )
+            patch = ElicitationSpecificationPatch(
+                stage_id=stage.id,
+                base_specification_version=session.base_specification_version,
+                operations=(),
+            )
+        else:
+            try:
+                patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
+            except ValidationError as exc:
+                raise ValueError(f"ASSISTANT_OUTPUT_INVALID: {exc}") from exc
         expected = {
             name: getattr(session, name)
             for name in (
@@ -8653,11 +9038,6 @@ class GenesisService:
                 "base_specification_version",
             )
         }
-        workflow, stage = self._elicitation_engine.stage_for(session)
-        try:
-            patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
-        except ValidationError as exc:
-            raise ValueError(f"ASSISTANT_OUTPUT_INVALID: {exc}") from exc
         current_form = self._current_form_payload(
             self._specification_dir(session.specification_id), session.specification_id
         )
@@ -8675,11 +9055,29 @@ class GenesisService:
         preview["invalidations"] = self._predicted_invalidations(
             workflow, patch, session.current_stage
         )
-        # Carry forward acknowledgements already made against identical findings,
-        # so regenerating a preview does not silently re-arm the gate.
-        preview["intent_check"] = self._intent_check(
-            session, stage, preview, dict((session.pending_preview or {}).get("intent_check") or {})
-        )
+        previous_check = dict((session.pending_preview or {}).get("intent_check") or {})
+        if no_pending_patch:
+            # A marked stage previewed before any edit shows its accepted
+            # sections unchanged, so there is no new draft for the check to
+            # read. Reaching or previewing it makes no model call; an edit
+            # leaves a pending patch and its preview runs the check, and the
+            # reopened stage's empty patch keeps it, as before.
+            preview["intent_check"] = {
+                "status": "not_run",
+                "reason": (
+                    "the stage's accepted sections are shown unchanged; "
+                    "edit the stage to run the intent check"
+                ),
+                "findings": [],
+                "acknowledged": [
+                    str(item) for item in previous_check.get("acknowledged", []) or ()
+                ],
+            }
+        else:
+            # Carry forward acknowledgements already made against identical
+            # findings, so regenerating a preview does not silently re-arm the
+            # gate.
+            preview["intent_check"] = self._intent_check(session, stage, preview, previous_check)
         # Compare-and-set: the work above may call a model, and an approval or
         # acknowledgement can have written the session meanwhile (E8).
         self._elicitation_store.put_pending_preview_if(session_id, preview, expected)
@@ -9998,6 +10396,8 @@ class GenesisService:
         specification_id: str | None = None,
         *,
         size_limit_bytes: int = 100 * 1024 * 1024,
+        into_existing: bool = False,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         """Import a canonical package directory as a new draft (ACC-001).
 
@@ -10005,6 +10405,14 @@ class GenesisService:
         present, enforces a total size limit, copies all asset directories
         (prompts, schemas, data, extensions), and reconstructs the full editable
         form so guided edits never erase imported detail.
+
+        With ``into_existing`` the package becomes the next draft version of an
+        existing specification instead of a new one: its section files and asset
+        directories are replaced by the package exactly, its earlier snapshots
+        are left untouched, and every check and the replacement run before any
+        write, inside ``_package_transaction``, so a refusal or failure leaves
+        the specification as it was. ``expected_version`` optionally guards the
+        replacement against a concurrent edit.
         """
         source_path = self.resolve_path(source)
         if not source_path.is_dir():
@@ -10013,8 +10421,13 @@ class GenesisService:
         study = loaded["study"]
         spec_id = self._validate_specification_id(specification_id or study.study_id)
         target = self._specification_dir(spec_id)
-        if target.exists():
-            raise ValueError(f"ALREADY_EXISTS: specification '{spec_id}' already exists")
+        exists = target.exists()
+        if exists and not into_existing:
+            raise ValueError(
+                f"ALREADY_EXISTS: specification '{spec_id}' already exists; pass "
+                "into_existing=True to the API or --into-existing to the CLI to import "
+                "the package as its next draft"
+            )
         # Every sibling import path refuses links; this one copied through them, so
         # a package member linked to a file outside the package pulled that
         # file's content into the specification, its builds and their exports.
@@ -10059,11 +10472,24 @@ class GenesisService:
                 total += path.stat().st_size
         if total > size_limit_bytes:
             raise ValueError(f"IMPORT_LIMIT: package size {total} exceeds limit {size_limit_bytes}")
+        # Checked after validation so a re-import refuses in the same order a
+        # first import does; either way nothing is written.
+        if into_existing and not self._specification_exists(spec_id):
+            raise NotFoundError(spec_id)
+        if into_existing:
+            with self._package_transaction(spec_id):
+                return self._reimport_package(
+                    loaded, source_path, spec_id, expected_version=expected_version
+                )
         # Created here, not inside the try, so only the creator ever cleans up.
         try:
             target.mkdir(parents=True, exist_ok=False)
         except FileExistsError as exc:
-            raise ValueError(f"ALREADY_EXISTS: specification '{spec_id}' already exists") from exc
+            raise ValueError(
+                f"ALREADY_EXISTS: specification '{spec_id}' already exists; pass "
+                "into_existing=True to the API or --into-existing to the CLI to import "
+                "the package as its next draft"
+            ) from exc
         try:
             for name in _PACKAGE_SECTIONS:
                 shutil.copy(source_path / f"{name}.yaml", target / f"{name}.yaml")
@@ -10092,6 +10518,77 @@ class GenesisService:
             raise
         return metadata
 
+    def _reimport_package(
+        self,
+        loaded: dict[str, Any],
+        source_path: Path,
+        specification_id: str,
+        *,
+        expected_version: int | None,
+    ) -> dict[str, Any]:
+        """Replace an existing specification's content with a package as its next draft.
+
+        Runs inside ``_package_transaction``: the transaction restores the
+        directory and the registry rows if any later step fails, and the caller
+        has already validated the package before the first write.
+        """
+        current = self.get_specification(specification_id)
+        if expected_version is not None and int(current["version"]) != expected_version:
+            raise ValueError(
+                f"EXPECTED_VERSION: expected {expected_version}, found {current['version']}"
+            )
+        directory = self._specification_dir(specification_id)
+        # A package that is the specification's own directory must not be deleted
+        # while it is read; its content already equals itself.
+        if source_path.resolve() != directory.resolve():
+            # The new version is the package exactly: a file the package no longer
+            # has must not survive from an earlier version.
+            for existing in directory.glob("*.yaml"):
+                existing.unlink()
+            for relative in ("prompts", "schemas", "data", "extensions"):
+                shutil.rmtree(directory / relative, ignore_errors=True)
+            # Only the members a first import copies, which the link check above
+            # examined; a stray top-level YAML is dropped exactly as it is there.
+            for name in _PACKAGE_SECTIONS:
+                shutil.copy(source_path / f"{name}.yaml", directory / f"{name}.yaml")
+            for relative in ("prompts", "schemas", "data", "extensions"):
+                child = source_path / relative
+                if child.is_dir():
+                    shutil.copytree(child, directory / relative)
+        study = loaded["study"]
+        updated = {
+            **current,
+            "title": study.title,
+            "description": study.description,
+            "version": int(current["version"]) + 1,
+            "status": "draft",
+            "form": self._form_from_package(loaded, source_path, specification_id),
+        }
+        updated.pop("files", None)
+        updated.pop("approved_version", None)
+        updated.pop("approved_by", None)
+        (directory / "metadata.json").write_text(
+            json.dumps(self._metadata_for_storage(updated), indent=2, sort_keys=True)
+        )
+        # Later information may reopen earlier items: re-evaluate rules.
+        persist_checklist(directory, checklist_record(directory))
+        # The new draft descends from the latest approved version, as an edit does.
+        parents = list(self.persistence.list_package_versions(specification_id))
+        approved_parent = max(
+            (int(item["version"]) for item in parents if item["status"] == "approved"),
+            default=None,
+        )
+        updated["snapshot_digest"] = self._snapshot_package(directory)
+        self.persistence.record_package_version(
+            specification_id,
+            int(updated["version"]),
+            self._package_content_hash(directory),
+            approved_parent,
+            "draft",
+            updated,
+        )
+        return updated
+
     @staticmethod
     def _form_from_package(
         loaded: dict[str, Any], source_path: Path, spec_id: str
@@ -10109,6 +10606,36 @@ class GenesisService:
             dumped = value.model_dump(mode="json")
             return {key: dumped[key] for key in allowed if key in dumped}
 
+        def raw_section(name: str) -> dict[str, Any] | None:
+            path = source_path / f"{name}.yaml"
+            if not path.is_file():
+                return None
+            try:
+                value = yaml.safe_load(path.read_text())
+            except yaml.YAMLError:
+                return None
+            return value if isinstance(value, dict) else None
+
+        domain_fields = block_fields(domain, _DOMAIN_BLOCK_FIELDS)
+        protocol_fields = block_fields(protocol, _PROTOCOL_BLOCK_FIELDS)
+        # A canonical model fills defaults the package never declared: an empty
+        # initialization becomes its default fields, a bare time model gains
+        # null start/end/step. Rebuilding the form from the model alone made a
+        # save invent those values in sections it did not touch, so keep the
+        # package's own value where the file declares one.
+        raw_domain = raw_section("domain")
+        if raw_domain is not None:
+            if "initialization" in raw_domain:
+                domain_fields["initialization"] = raw_domain["initialization"]
+            else:
+                domain_fields.pop("initialization", None)
+        raw_protocol = raw_section("protocol")
+        if raw_protocol is not None:
+            if "time_model" in raw_protocol:
+                protocol_fields["time_model"] = raw_protocol["time_model"]
+            else:
+                protocol_fields.pop("time_model", None)
+
         prompts: dict[str, str] = {}
         prompt_dir = source_path / "prompts"
         if prompt_dir.is_dir():
@@ -10123,8 +10650,8 @@ class GenesisService:
             "artifact_refs": study.artifact_refs,
             "processes": [p.model_dump(mode="json") for p in openness.processes],
             "theory": block_fields(theory, _THEORY_BLOCK_FIELDS),
-            "domain": block_fields(domain, _DOMAIN_BLOCK_FIELDS),
-            "protocol": block_fields(protocol, _PROTOCOL_BLOCK_FIELDS),
+            "domain": domain_fields,
+            "protocol": protocol_fields,
             "outcomes": [o.model_dump(mode="json") for o in outcomes.outcomes],
             # Rebuilding the form without these dropped a package's datasets and
             # traces on import and at every guided approval.

@@ -12,7 +12,8 @@ instance/schema JSON Pointers and the failed keyword.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import json
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +67,10 @@ class SchemaDiagnostic:
     schema_pointer: str
     keyword: str
     message: str
+    # The same failure without any text from the instance: a location whose
+    # reply-chosen segments are masked, the keyword, and the schema's own value
+    # for it. An attempt record keeps this past the purge of reply bodies (#133).
+    recorded_message: str = ""
 
 
 class SchemaValidationError(Exception):
@@ -80,6 +85,63 @@ class SchemaValidationError(Exception):
 def _json_pointer(segments: Iterable[int | str]) -> str:
     parts = [str(segment).replace("~", "~0").replace("/", "~1") for segment in segments]
     return "" if not parts else "/" + "/".join(parts)
+
+
+def _declared_property_names(schema: Any) -> set[str]:
+    """Every object property name a schema document declares.
+
+    A ``properties`` key is schema text, so a path segment equal to one can be
+    recorded as it is; every other string segment may be a key the reply chose
+    (``patternProperties`` and schema-valued ``additionalProperties`` both
+    report the reply's key in the instance path). The walk descends nested
+    subschemas, ``$defs`` included; over-approximating is still safe because
+    every name it keeps is written in the schema.
+    """
+    names: set[str] = set()
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            properties = node.get("properties")
+            if isinstance(properties, dict):
+                names.update(str(key) for key in properties)
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(schema)
+    return names
+
+
+def _masked_pointer(segments: Iterable[int | str], declared_names: Collection[str]) -> str:
+    """A JSON pointer with every segment the schema does not declare as ``*``."""
+    masked: list[int | str] = []
+    for segment in segments:
+        if isinstance(segment, bool):
+            masked.append("*")
+        elif isinstance(segment, int):
+            masked.append(segment)
+        elif isinstance(segment, str) and segment in declared_names:
+            masked.append(segment)
+        else:
+            masked.append("*")
+    return _json_pointer(masked) or "root"
+
+
+def _schema_value_text(value: Any) -> str:
+    """Render a schema's own value for a keyword without touching the instance."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except (TypeError, ValueError):
+        return type(value).__name__
+
+
+def _recorded_message(error: Any, declared_names: Collection[str]) -> str:
+    """A failure's text-free record, composed from the schema and the location."""
+    location = _masked_pointer(error.absolute_path, declared_names)
+    keyword = str(error.validator) or "schema"
+    return f"{location}: {keyword} {_schema_value_text(error.validator_value)}"
 
 
 def _schema_depth(schema: Any, depth: int = 0) -> int:
@@ -126,11 +188,21 @@ def _instance_depth(value: Any, depth: int = 0) -> int:
     return deepest
 
 
-def _non_finite_numbers(value: Any, segments: tuple[int | str, ...] = ()) -> list[SchemaDiagnostic]:
-    """Locate NaN/Infinity literals, which are not valid JSON values (SCH-003)."""
-    found: list[SchemaDiagnostic] = []
+def _non_finite_occurrences(
+    value: Any,
+    segments: tuple[int | str, ...] = (),
+    declared_names: Collection[str] = frozenset(),
+) -> Iterator[tuple[tuple[int | str, ...], SchemaDiagnostic]]:
+    """Yield each NaN/Infinity literal with the path segments that reach it.
+
+    The catalog and the standalone validators both use this walk, so they find
+    the same numbers in the same order, and a caller that needs a
+    human-readable location gets the segments rather than having to parse the
+    JSON pointer back into keys and list indices.
+    """
     if isinstance(value, float) and not _finite(value):
-        found.append(
+        yield (
+            segments,
             SchemaDiagnostic(
                 code=OUTPUT_SCHEMA_INVALID,
                 schema_id="",
@@ -140,15 +212,26 @@ def _non_finite_numbers(value: Any, segments: tuple[int | str, ...] = ()) -> lis
                 message=(
                     f"non-finite number at {_json_pointer(segments) or 'root'} is not valid JSON"
                 ),
-            )
+                recorded_message=f"{_masked_pointer(segments, declared_names)}: non-finite",
+            ),
         )
     elif isinstance(value, dict):
         for key, item in value.items():
-            found.extend(_non_finite_numbers(item, (*segments, key)))
+            yield from _non_finite_occurrences(item, (*segments, key), declared_names)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            found.extend(_non_finite_numbers(item, (*segments, index)))
-    return found
+            yield from _non_finite_occurrences(item, (*segments, index), declared_names)
+
+
+def _non_finite_numbers(
+    value: Any,
+    segments: tuple[int | str, ...] = (),
+    declared_names: Collection[str] = frozenset(),
+) -> list[SchemaDiagnostic]:
+    """Locate NaN/Infinity literals, which are not valid JSON values (SCH-003)."""
+    return [
+        diagnostic for _, diagnostic in _non_finite_occurrences(value, segments, declared_names)
+    ]
 
 
 def _finite(value: float) -> bool:
@@ -217,6 +300,11 @@ class PackageSchemaCatalog:
         for schema_id, schema in self._schemas.items():
             self._assert_resolvable_refs(schema_id, schema, document_uri=schema_id)
         self._validators: dict[str, Draft202012Validator] = {}
+        # Every property name any package schema declares is schema text, so a
+        # reply-chosen path segment matching one is still safe to record.
+        self._declared_names = frozenset(
+            name for schema in self._schemas.values() for name in _declared_property_names(schema)
+        )
 
     def _assert_resolvable_refs(
         self, schema_id: str, schema: Any, document_uri: str, pointer: str = "#"
@@ -284,7 +372,7 @@ class PackageSchemaCatalog:
                 schema_id,
                 f"instance exceeds the supported nesting depth for '{schema_id}'",
             )
-        diagnostics = _non_finite_numbers(value)
+        diagnostics = _non_finite_numbers(value, declared_names=self._declared_names)
         if diagnostics:
             return [
                 SchemaDiagnostic(
@@ -294,6 +382,7 @@ class PackageSchemaCatalog:
                     schema_pointer=diag.schema_pointer,
                     keyword=diag.keyword,
                     message=diag.message,
+                    recorded_message=diag.recorded_message,
                 )
                 for diag in diagnostics
             ]
@@ -312,6 +401,7 @@ class PackageSchemaCatalog:
                         schema_pointer=_json_pointer(error.absolute_schema_path),
                         keyword=str(error.validator) or "schema",
                         message=error.message,
+                        recorded_message=_recorded_message(error, self._declared_names),
                     )
                 )
                 if len(diagnostics) >= MAX_DIAGNOSTICS:
@@ -329,16 +419,66 @@ class PackageSchemaCatalog:
         return diagnostics
 
 
+def _non_finite_messages(schema: dict[str, Any], value: Any) -> list[tuple[str, str]]:
+    """Legacy prompt message and text-free record for each non-finite number.
+
+    The catalog refuses NaN/Infinity before it runs the Draft 2020-12
+    validator and returns those diagnostics as the whole result. The
+    standalone functions mirror that order and that exclusivity: when any
+    number is non-finite, no schema error is reported beside it, so a repaired
+    reply that is also wrong in another way is refused on the next pass.
+    """
+    declared_names = _declared_property_names(schema)
+    return [
+        (
+            f"{_legacy_path(segments)}: non-finite number is not valid JSON",
+            diagnostic.recorded_message,
+        )
+        for segments, diagnostic in _non_finite_occurrences(value, declared_names=declared_names)
+    ]
+
+
 def validate_schema(schema: dict[str, Any], value: Any, path: str = "root") -> list[str]:
     """Legacy human-readable validation for standalone schemas (repair prompts).
 
     Backed by the same Draft 2020-12 engine as :class:`PackageSchemaCatalog`,
     with messages formatted for bounded-repair prompts and existing tests:
     ``root[1]: expected integer, got str``. Local ``$defs`` resolve within the
-    passed schema; external/unresolvable references fail loudly.
+    passed schema; external/unresolvable references fail loudly. Non-finite
+    numbers are refused first, as the catalog does (SCH-003).
     """
+    non_finite = _non_finite_messages(schema, value)
+    if non_finite:
+        return [message for message, _ in non_finite]
     validator = Draft202012Validator(schema)
     return [_legacy_message(error) for error in validator.iter_errors(value)]
+
+
+def validate_schema_details(
+    schema: dict[str, Any], value: Any, path: str = "root"
+) -> tuple[list[str], list[str]]:
+    """One validation pass, as repair-prompt messages and their text-free record.
+
+    The prompt keeps the validator's own wording, which may quote the reply.
+    The record is composed from the schema, the keyword and a location whose
+    reply-chosen segments are masked, so it can be kept after reply bodies are
+    purged (#133). A non-finite number is refused before the validator runs,
+    with the catalog's own recorded text (SCH-003).
+    """
+    non_finite = _non_finite_messages(schema, value)
+    if non_finite:
+        return (
+            [message for message, _ in non_finite],
+            [record for _, record in non_finite],
+        )
+    validator = Draft202012Validator(schema)
+    declared_names = _declared_property_names(schema)
+    messages: list[str] = []
+    recorded: list[str] = []
+    for error in validator.iter_errors(value):
+        messages.append(_legacy_message(error))
+        recorded.append(_recorded_message(error, declared_names))
+    return messages, recorded
 
 
 def _legacy_message(error: Any) -> str:

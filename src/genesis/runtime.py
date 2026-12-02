@@ -31,6 +31,11 @@ from genesis.provider_errors import is_provider_cancellation, provider_pause_rea
 from genesis.state_encoding import identical
 
 _ID = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+# An actor id is a record identity, not a declared name: the id field of a
+# population record may hold an integer, and its string form ("7") is then the
+# actor's id. Keeping the rest of the kebab-case shape means a derived id such
+# as an invocation id stays valid.
+_ACTOR_ID = re.compile(r"^[a-z0-9][a-z0-9]*(?:-[a-z0-9]+)*$")
 
 # The declared vocabulary for ``domain.states[].value_type`` and the Python
 # types each admits. ``number`` accepts integers because JSON has one numeric
@@ -49,6 +54,13 @@ STATE_VALUE_TYPES: dict[str, type | tuple[type, ...]] = {
 def _check_id(value: str, name: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError(f"{name} must be a stable lowercase kebab-case identifier")
+    return value
+
+
+def _check_actor_id(value: str) -> str:
+    """An actor id may start with a digit, because a record id may be an integer."""
+    if not isinstance(value, str) or not _ACTOR_ID.fullmatch(value):
+        raise ValueError("actor_id must be a stable lowercase kebab-case identifier")
     return value
 
 
@@ -236,16 +248,46 @@ class _ProviderPause(RuntimeError):
         self.reason = dict(reason)
 
 
-def _resolve_path(source: Mapping[str, Any], path: str) -> Any:
+def _actor_list_index_error(path: str, actor_id: str) -> ValueError:
+    return ValueError(
+        f"CONTEXT_SCOPE: selector path '{path}' would index a list with the actor id "
+        f"'{actor_id}', but a list is not indexed by an actor id; name the actor's own "
+        "record through an actor_record entry, such as "
+        "{actor_record: state.<population>, list: <field>}"
+    )
+
+
+def _actor_bound_path(path: str, actor_id: str) -> tuple[str, frozenset[int]]:
+    """Bind ``${actor}`` in ``path``, reporting the path steps it filled.
+
+    A step is reported when the placeholder appears in it, so a digit actor id is
+    refused only where it would index a list by position. A literal digit step
+    written in the package keeps its present meaning.
+    """
+    parts = path.split(".")
+    bound = [part.replace("${actor}", actor_id) for part in parts]
+    return ".".join(bound), frozenset(
+        index for index, part in enumerate(parts) if "${actor}" in part
+    )
+
+
+def _resolve_path(
+    source: Mapping[str, Any],
+    path: str,
+    *,
+    actor_parts: frozenset[int] = frozenset(),
+) -> Any:
     if not isinstance(path, str) or not path or ".." in path or path.startswith("/"):
         raise ValueError("condition path must be a safe dotted path")
     value: Any = source
-    for part in path.split("."):
+    for step, part in enumerate(path.split(".")):
         if isinstance(value, Mapping):
             if part not in value:
                 return None
             value = value[part]
         elif isinstance(value, list | tuple) and part.isdigit():
+            if step in actor_parts:
+                raise _actor_list_index_error(path, part)
             index = int(part)
             if index >= len(value):
                 return None
@@ -255,13 +297,14 @@ def _resolve_path(source: Mapping[str, Any], path: str) -> Any:
     return value
 
 
-def _resolve_per(per: Mapping[str, Any], actor_id: str) -> dict[str, Any]:
-    """The per selector with ``${actor}`` bound to this turn's outer actor."""
+def _resolve_per(per: Mapping[str, Any], actor_id: str) -> tuple[dict[str, Any], frozenset[int]]:
+    """The per selector with ``${actor}`` bound, and the path steps it filled."""
     resolved = dict(per)
     source = resolved.get("source")
+    actor_parts: frozenset[int] = frozenset()
     if isinstance(source, str):
-        resolved["source"] = source.replace("${actor}", actor_id)
-    return resolved
+        resolved["source"], actor_parts = _actor_bound_path(source, actor_id)
+    return resolved, actor_parts
 
 
 def _selector_ids(
@@ -270,6 +313,7 @@ def _selector_ids(
     *,
     what: str,
     allow_missing: bool = False,
+    actor_parts: frozenset[int] = frozenset(),
 ) -> list[str]:
     """The actor ids one selector draws, in a deterministic order.
 
@@ -280,11 +324,11 @@ def _selector_ids(
         raw_ids = selector.get("ids")
         if not isinstance(raw_ids, list | tuple):
             raise ValueError(f"{what} ids must be a list")
-        return [_check_id(str(actor), "actor_id") for actor in raw_ids]
+        return [_check_actor_id(str(actor)) for actor in raw_ids]
     source = selector.get("source")
     if not isinstance(source, str):
         raise ValueError(f"{what} requires ids or source")
-    records = _resolve_path(state, source)
+    records = _resolve_path(state, source, actor_parts=actor_parts)
     if records is None:
         # A per source names a path under one actor's own record. That the actor
         # has no such record yet is an ordinary state of the world -- they have
@@ -298,7 +342,7 @@ def _selector_ids(
         raise ValueError(f"{what} source must resolve to a list or mapping")
     id_field = str(selector.get("id_field", "id"))
     ids = [
-        _check_id(str(record.get(id_field) if isinstance(record, Mapping) else record), "actor_id")
+        _check_actor_id(str(record.get(id_field) if isinstance(record, Mapping) else record))
         for record in records
     ]
     ids.sort()
@@ -330,7 +374,7 @@ def expand_actor_instances(
     if actors is None:
         return [()]
     if isinstance(actors, list | tuple):
-        ids = [_check_id(str(actor), "actor_id") for actor in actors]
+        ids = [_check_actor_id(str(actor)) for actor in actors]
         if len(ids) != len(set(ids)):
             # Two identical groups share an invocation id, so the run aborted
             # part-way with an idempotency failure -- and a resumed run dropped
@@ -354,8 +398,14 @@ def expand_actor_instances(
             raise ValueError("actor selector per requires fan_out")
         groups: list[tuple[str, ...]] = []
         for actor_id in ids:
-            resolved = _resolve_per(per, actor_id)
-            inner = _selector_ids(resolved, state, what="actor selector per", allow_missing=True)
+            resolved, actor_parts = _resolve_per(per, actor_id)
+            inner = _selector_ids(
+                resolved,
+                state,
+                what="actor selector per",
+                allow_missing=True,
+                actor_parts=actor_parts,
+            )
             if len(inner) != len(set(inner)):
                 raise ValueError(
                     f"actor selector per produced duplicate ids for actor '{actor_id}'"
@@ -539,7 +589,7 @@ class ProcessInvocation:
         for name in ("invocation_id", "run_id", "process_id"):
             _check_id(getattr(self, name), name)
         for actor in self.actor_ids:
-            _check_id(actor, "actor_id")
+            _check_actor_id(actor)
         if self.state_version < 0:
             raise ValueError("state_version must be non-negative")
         object.__setattr__(self, "inputs", _freeze(dict(self.inputs)))
@@ -826,6 +876,189 @@ def _availability_rule(conditions: Mapping[str, Any]) -> Mapping[str, Any]:
 # {actor_id: rows} rather than as a list of actor-tagged rows.
 SCOPE_KEY_FIELD = "__key__"
 
+# The keys an actor_record selector entry is written with.
+ACTOR_RECORD_KEYS = frozenset({"actor_record", "id_field", "list"})
+
+
+class _ActorRecordError(ValueError):
+    """A refused actor_record declaration carrying its compiler code (CTX-008).
+
+    The compiler and the runtime use the same checks, so an entry one accepts
+    the other accepts too. Carrying the code lets the compiler report a
+    population refusal as ``CONTEXT_SCOPE_INVALID``, ``_FIELD_UNKNOWN`` or
+    ``_LIST_UNKNOWN`` without restating the check.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"CONTEXT_SCOPE: {message}")
+        self.code = code
+        self.message = message
+
+
+def _actor_record_entry(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """The checked shape of an actor_record entry (CTX-002, CTX-008).
+
+    Returns ``(actor_record, path, list_field, id_field)``, where ``path`` is
+    the state-relative path. The compiler calls this same function, so the
+    entries it accepts are exactly the entries the runtime accepts.
+    """
+    unknown = set(entry) - ACTOR_RECORD_KEYS
+    if unknown:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            "actor_record selector has unknown keys: "
+            f"{', '.join(sorted(unknown))}; expected actor_record, id_field, list",
+        )
+    actor_record = entry.get("actor_record")
+    if not isinstance(actor_record, str) or not actor_record:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            "actor_record selector requires a non-empty 'actor_record' path",
+        )
+    if not actor_record.startswith("state.") or actor_record == "state.":
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID", f"actor_record '{actor_record}' must start with 'state.'"
+        )
+    path = actor_record.removeprefix("state.")
+    if path.startswith("/") or ".." in path:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID", f"actor_record '{actor_record}' is not a safe state path"
+        )
+    list_field = entry.get("list")
+    if not isinstance(list_field, str) or not list_field:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            f"actor_record '{actor_record}' requires a non-empty 'list' field",
+        )
+    if "." in list_field:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            f"actor_record '{actor_record}' list '{list_field}' must be a "
+            "field name, not a dotted path",
+        )
+    id_field = entry.get("id_field", "id")
+    if not isinstance(id_field, str) or not id_field:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            f"actor_record '{actor_record}' requires a non-empty 'id_field'",
+        )
+    if "." in id_field:
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            f"actor_record '{actor_record}' id_field '{id_field}' must be a "
+            "field name, not a dotted path",
+        )
+    return actor_record, path, list_field, id_field
+
+
+def _actor_record_ids(
+    population: list[Any] | tuple[Any, ...], *, actor_record: str, id_field: str
+) -> dict[str, int]:
+    """Index a record population by id, refusing what cannot identify a record."""
+    by_id: dict[str, int] = {}
+    for index, record in enumerate(population):
+        if not isinstance(record, Mapping):
+            raise _ActorRecordError(
+                "CONTEXT_SCOPE_INVALID",
+                f"actor_record '{actor_record}' record {index} is not a mapping",
+            )
+        if id_field not in record:
+            raise _ActorRecordError(
+                "CONTEXT_SCOPE_FIELD_UNKNOWN",
+                f"actor_record '{actor_record}' record {index} has no '{id_field}' field",
+            )
+        raw_id = record[id_field]
+        if isinstance(raw_id, bool) or not isinstance(raw_id, str | int):
+            raise _ActorRecordError(
+                "CONTEXT_SCOPE_INVALID",
+                f"actor_record '{actor_record}' record {index} has id "
+                f"{raw_id!r}, which is not a string or integer",
+            )
+        identity = str(raw_id)
+        if identity in by_id:
+            raise _ActorRecordError(
+                "CONTEXT_SCOPE_INVALID",
+                f"actor_record '{actor_record}' has duplicate id '{identity}' "
+                f"at records {by_id[identity]} and {index}",
+            )
+        by_id[identity] = index
+    return by_id
+
+
+def _actor_record_values(
+    record: Mapping[str, Any], *, actor_record: str, list_field: str, identity: str
+) -> list[Any] | None:
+    """The identities one record's list field contributes, or None if absent."""
+    values = record.get(list_field)
+    if values is None:
+        return None
+    if not isinstance(values, list | tuple):
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_LIST_UNKNOWN",
+            f"actor_record '{actor_record}' record for '{identity}' has a "
+            f"'{list_field}' that is not a list",
+        )
+    for value in values:
+        if not isinstance(value, str | int | float | bool):
+            raise _ActorRecordError(
+                "CONTEXT_SCOPE_INVALID",
+                f"actor_record '{actor_record}' record for '{identity}' has a "
+                f"'{list_field}' entry {value!r}, which cannot identify a record",
+            )
+    return list(values)
+
+
+def _actor_record_selector(
+    entry: Mapping[str, Any], invocation: ProcessInvocation, state: Mapping[str, Any]
+) -> set[Any]:
+    """The identities an actor_record entry contributes to a scope (CTX-002).
+
+    ``actor_record`` names a state path to a list of records. Each acting actor's
+    own record is found there by ``id_field`` (default ``id``) and contributes
+    the identities in its ``list`` field, unioned over the acting actors. Ids are
+    compared as strings, so the record with id ``7`` is actor ``"7"``.
+
+    ``_actor_record_entry`` checks the entry's shape and is shared with the
+    compiler, so compile accepts exactly the entries this accepts. The
+    population is validated whether or not an actor matches: it must be a list
+    or tuple of mappings (absent or ``None`` contributes nothing), every record
+    must carry a string or integer id, and duplicate ids -- equal as strings --
+    are refused, because "the actor's own record" would otherwise be ambiguous.
+    Only a matched record's ``list`` is read: absent or ``None`` contributes
+    nothing, a non-list value or an entry that is not a scalar is refused, and a
+    malformed list on another record does not fail the call. Every refusal is a
+    ``CONTEXT_SCOPE`` error naming ``actor_record`` and the offending record
+    index, id or field.
+    """
+    actor_record, path, list_field, id_field = _actor_record_entry(entry)
+
+    population = _resolve_path(state, path)
+    if population is None:
+        return set()
+    if not isinstance(population, list | tuple):
+        raise _ActorRecordError(
+            "CONTEXT_SCOPE_INVALID",
+            f"actor_record '{actor_record}' must resolve to a list of records, "
+            f"not {type(population).__name__}",
+        )
+
+    by_id = _actor_record_ids(population, actor_record=actor_record, id_field=id_field)
+
+    selected: set[Any] = set()
+    for actor in invocation.actor_ids:
+        record_index = by_id.get(str(actor))
+        if record_index is None:
+            continue
+        values = _actor_record_values(
+            population[record_index],
+            actor_record=actor_record,
+            list_field=list_field,
+            identity=str(actor),
+        )
+        if values is not None:
+            selected.update(values)
+    return selected
+
 
 def _scope_selector(
     paths: Any, invocation: ProcessInvocation, state: Mapping[str, Any]
@@ -837,28 +1070,41 @@ def _scope_selector(
     relation keyed by actor works for a multi-actor invocation (CTX-006).
     Nothing is added implicitly: a policy that wants the actor's own rows names
     ``actor.ids`` (CTX-003).
+
+    An entry may instead be a mapping ``{actor_record, id_field, list}``: it
+    finds each acting actor's own record in a state list of records and unions
+    the identities in that record's list. The population rules -- validated ids,
+    duplicate ids refused, only the acting actors' lists read -- are stated by
+    ``_actor_record_selector``. String paths, including ``${actor}`` ones, keep
+    their meaning, except that a digit actor id may not index a list by
+    position: that would silently read another record's field, so it is refused
+    and the caller is pointed at the ``actor_record`` entry instead.
     """
-    if isinstance(paths, str):
+    if isinstance(paths, str | Mapping):
         paths = [paths]
     if not isinstance(paths, list | tuple):
         raise ValueError("CONTEXT_SCOPE: 'in' must be a path or a list of paths")
-    namespace = {"actor": {"ids": list(invocation.actor_ids)}, "state": _plain(state)}
+    plain_state = _plain(state)
+    namespace = {"actor": {"ids": list(invocation.actor_ids)}, "state": plain_state}
     selector: set[Any] = set()
     for raw in paths:
+        if isinstance(raw, Mapping):
+            selector |= _actor_record_selector(raw, invocation, plain_state)
+            continue
         if not isinstance(raw, str):
             raise ValueError("CONTEXT_SCOPE: selector paths must be strings")
         expansions = (
-            [raw.replace("${actor}", str(actor)) for actor in invocation.actor_ids]
+            [_actor_bound_path(raw, str(actor)) for actor in invocation.actor_ids]
             if "${actor}" in raw
-            else [raw]
+            else [(raw, frozenset())]
         )
-        for path in expansions:
+        for path, actor_parts in expansions:
             # An unresolved relation is the empty set, a visible outcome, not an
             # error: a study may legitimately have no relation yet (CTX-004).
             # ``*`` maps over a collection, so a selector can name a field of
             # every element -- the authors of the articles in an actor's feed --
             # rather than only a field that already holds the identity list.
-            for resolved in _resolve_selector_values(namespace, path):
+            for resolved in _resolve_selector_values(namespace, path, actor_parts=actor_parts):
                 collection = isinstance(resolved, list | tuple | set | frozenset)
                 for item in resolved if collection else (resolved,):
                     if not isinstance(item, str | int | float | bool):
@@ -874,10 +1120,12 @@ def _scope_selector(
     return selector
 
 
-def _resolve_selector_values(source: Any, path: str) -> list[Any]:
+def _resolve_selector_values(
+    source: Any, path: str, *, actor_parts: frozenset[int] = frozenset()
+) -> list[Any]:
     """Every value a selector path reaches; ``*`` expands list items or mapping values."""
     nodes: list[Any] = [source]
-    for part in path.split("."):
+    for step, part in enumerate(path.split(".")):
         following: list[Any] = []
         for node in nodes:
             if part == "*":
@@ -888,8 +1136,11 @@ def _resolve_selector_values(source: Any, path: str) -> list[Any]:
             elif isinstance(node, Mapping):
                 if part in node:
                     following.append(node[part])
-            elif isinstance(node, list | tuple) and part.isdigit() and int(part) < len(node):
-                following.append(node[int(part)])
+            elif isinstance(node, list | tuple) and part.isdigit():
+                if step in actor_parts:
+                    raise _actor_list_index_error(path, part)
+                if int(part) < len(node):
+                    following.append(node[int(part)])
             elif isinstance(node, list | tuple | set | frozenset):
                 # A field named over a collection reads it from each element, so
                 # a relation stored as {actor: [rows]} resolves as readily as one
@@ -1442,7 +1693,7 @@ class ArtifactStore:
             key: value if value is not None else expected.get(key)
             for key, value in supplied.items()
         }
-        actor_ids = [_check_id(str(actor), "actor_id") for actor in (actors or [])]
+        actor_ids = [_check_actor_id(str(actor)) for actor in (actors or [])]
         stored_value = _plain(value)
         self._artifacts[instance_id] = copy.deepcopy(stored_value)
         self._metadata[instance_id] = {

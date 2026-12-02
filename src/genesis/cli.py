@@ -16,6 +16,41 @@ _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 # A GENESIS domain error is raised as "CODE: message" with an UPPER_SNAKE code.
 _DOMAIN_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 
+# What --output names for each command, and the base its relative path resolves
+# against. The base is the command's own code path: backup, export, import and
+# run go through GenesisService.resolve_path (the workspace), while compile and
+# validate use Path.resolve/Path directly (the current directory). Keeping each
+# text beside the command's branch in build_parser would scatter these facts;
+# the lookup keeps them in one place without changing any resolution.
+_OUTPUT_HELP = {
+    "backup": (
+        "The backup file to write (a relative path is relative to the workspace "
+        "and must stay inside it)"
+    ),
+    "export": (
+        "The bundle directory to write (a relative path is relative to the workspace "
+        "and must stay inside it)"
+    ),
+    "import": (
+        "The package directory to import; it is read, not written (a relative path "
+        "is relative to the workspace and must stay inside it)"
+    ),
+    "run": (
+        "The build directory of a run being created; not used when the run already "
+        "exists (a relative path is relative to the workspace and must stay inside it)"
+    ),
+    "compile": (
+        "The build directory to write; a missing directory is created (a relative path "
+        "is relative to the current directory)"
+    ),
+    "validate": (
+        "The directory the validation build is compiled into, removed afterwards if "
+        "this command created it; a missing directory is created and the empty parents "
+        "it created are removed with it (a relative path is relative to the current "
+        "directory; a temporary directory is used when omitted)"
+    ),
+}
+
 
 def warn_non_local_binding(host: str) -> bool:
     """Return True and warn when the server is bound to a non-local interface."""
@@ -90,7 +125,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "import-run":
             # import-run imports a bundle the caller has already copied in; a
             # destination would be meaningless and would suggest the opposite.
-            command.add_argument("--output", "-o", default=None)
+            # The other commands that accept --output and ignore it keep no help
+            # text, so their --help is unchanged.
+            command.add_argument("--output", "-o", default=None, help=_OUTPUT_HELP.get(name))
         if name != "backup":
             # A backup copies the whole database; a run id would be ignored, so
             # the parser refuses it rather than letting a caller believe the
@@ -108,6 +145,27 @@ def build_parser() -> argparse.ArgumentParser:
                 help=(
                     "A run bundle directory inside the workspace; copy it in first "
                     "(a relative path is relative to the workspace)"
+                ),
+            )
+        if name == "import":
+            # The service's re-import options: without the flag an existing id is
+            # refused, and the flag makes the package its next draft version.
+            command.add_argument(
+                "--into-existing",
+                action="store_true",
+                help=(
+                    "Import the package as the existing specification's next draft "
+                    "version instead of refusing an id that already exists"
+                ),
+            )
+            command.add_argument(
+                "--expected-version",
+                type=int,
+                default=None,
+                metavar="N",
+                help=(
+                    "Refuse the re-import unless the specification is at version N "
+                    "(read only with --into-existing)"
                 ),
             )
         if name == "replay":
@@ -257,6 +315,72 @@ def _remove_build(target: Path) -> None:
     shutil.rmtree(target, onexc=_writable)
 
 
+def _create_output_parents(target: Path) -> list[Path]:
+    """Create the output's missing parents, returning them deepest first.
+
+    The compiler makes its temporary build as a sibling of the target, so the
+    parent has to exist before it is called. A caller that keeps no build uses
+    the returned list to remove only the directories this command created.
+    """
+    missing: list[Path] = []
+    parent = target.parent
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return missing
+
+
+def _remove_created_parents(created: list[Path]) -> None:
+    """Remove the directories a command created for its output, deepest first.
+
+    A directory that cannot be removed -- another process put something in it
+    after this command made it -- is left in place rather than taken.
+    """
+    for directory in created:
+        try:
+            directory.rmdir()
+        except OSError:
+            return
+
+
+def _build_warnings(build: Path) -> list[dict[str, Any]]:
+    """The warnings the compiler recorded in a build's validation report."""
+    report = json.loads((build / "validation_report.json").read_text())
+    warnings = report.get("warnings", [])
+    return [dict(item) for item in warnings] if isinstance(warnings, list) else []
+
+
+def _warnings_for(build: Path, workspace: Path | None) -> list[dict[str, Any]]:
+    """A build's warnings, plus its workspace's unresolved-profile warnings."""
+    warnings = _build_warnings(build)
+    if workspace is None:
+        return warnings
+    from genesis.service import workspace_model_profile_warnings
+
+    warnings.extend(
+        workspace_model_profile_warnings(
+            workspace,
+            json.loads((build / "model_profiles.json").read_text()),
+            json.loads((build / "processes.json").read_text()),
+        )
+    )
+    return warnings
+
+
+def _validate_workspace(source: Path, output: Path | None) -> Path | None:
+    """The workspace `validate` reports for, by the same rule as `compile`.
+
+    With an output, it is the common directory of the source and the output;
+    without one, of the source and the current directory -- never the temporary
+    build directory, which can lie anywhere. The shared directory is a
+    workspace only when `.genesis` is there.
+    """
+    base = output.resolve() if output is not None else Path.cwd().resolve()
+    workspace = Path(os.path.commonpath([source, base]))
+    return workspace if (workspace / ".genesis").is_dir() else None
+
+
 def _refusal_message(exc: Exception) -> str | None:
     """Return the one-line refusal text, or None for a fault in GENESIS.
 
@@ -365,14 +489,23 @@ def _dispatch(args: argparse.Namespace) -> None:
         # directory this command created is removed: deleting whatever --output
         # named wiped a user's existing directory even when compile refused to
         # write into it.
-        scratch = None if args.output else Path(tempfile.mkdtemp(prefix="genesis-validate-"))
-        target = Path(args.output) if args.output else cast(Path, scratch) / "build"
+        source = Path(args.path).resolve()
+        output = Path(args.output).resolve() if args.output else None
+        workspace = _validate_workspace(source, output)
+        scratch = None if output else Path(tempfile.mkdtemp(prefix="genesis-validate-"))
+        target = output if output else cast(Path, scratch) / "build"
+        created_parents = _create_output_parents(target)
         created = not target.exists()
         try:
-            build = StudyCompiler(args.path).compile(target)
+            build = StudyCompiler(source).compile(target)
             print(
                 json.dumps(
-                    {"valid": True, "study_id": build.study_id, "build_hash": build.build_hash}
+                    {
+                        "valid": True,
+                        "study_id": build.study_id,
+                        "build_hash": build.build_hash,
+                        "warnings": _warnings_for(build.path, workspace),
+                    }
                 )
             )
         finally:
@@ -380,6 +513,7 @@ def _dispatch(args: argparse.Namespace) -> None:
                 shutil.rmtree(scratch, ignore_errors=True)
             elif created and target.exists():
                 _remove_build(target)
+            _remove_created_parents(created_parents)
     elif args.command == "compile":
         if not args.output:
             raise SystemExit("compile requires --output")
@@ -395,6 +529,9 @@ def _dispatch(args: argparse.Namespace) -> None:
             from genesis.elicitation import WorkflowRegistry
             from genesis.service import _workflows_root
 
+            # A build's temporary sibling needs the output's parent to exist;
+            # create the missing directories before the compiler asks for it.
+            _create_output_parents(output)
             build = StudyCompiler(
                 source,
                 theory_templates=WorkflowRegistry(_workflows_root()).theory_templates(),
@@ -406,6 +543,7 @@ def _dispatch(args: argparse.Namespace) -> None:
                         "build_hash": build.build_hash,
                         "path": str(build.path),
                         "manifest": build.manifest,
+                        "warnings": _build_warnings(build.path),
                     }
                 )
             )
@@ -562,7 +700,12 @@ def _dispatch(args: argparse.Namespace) -> None:
             raise SystemExit("import requires --output")
         service = GenesisService(args.path)
         try:
-            result = service.import_package(args.output, specification_id=args.run_id)
+            result = service.import_package(
+                args.output,
+                specification_id=args.run_id,
+                into_existing=args.into_existing,
+                expected_version=args.expected_version,
+            )
             print(json.dumps({**result, "status": "imported"}))
         finally:
             service.close()

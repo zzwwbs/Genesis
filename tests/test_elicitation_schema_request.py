@@ -1,19 +1,25 @@
-"""The elicitation assistant asks for its reply model's JSON schema.
+"""The elicitation assistant's request format on its two calls.
 
-Issue #78 (second part of ``elicitation-schema-enforced``, pilot finding 7):
-when GENESIS adds the assistant's ``response_format`` (the provider reports
-``structured_output`` and the profile sets none), the evaluation and draft
-calls send ``json_schema`` built from ``AssistantEvaluation`` and
-``SpecificationPatch`` in place of ``json_object``. A generic HTTP 400 is
-retried once with ``{"type": "json_object"}`` and the attempt's entry in
-``last_assistant_attempts`` records ``degraded_parameters``. An explicit
-``response_format``, and the intent check's and read-back's requests, are
-unchanged.
+Issue #78 (second part of ``elicitation-schema-enforced``, pilot finding 7)
+and issue #115 (``elicitation-draft-format``, finding 1 of the 2026-11-30
+heatwave test): when GENESIS adds the assistant's ``response_format`` (the
+provider reports ``structured_output`` and the profile sets none), the
+evaluation call sends ``json_schema`` built from ``AssistantEvaluation``, and
+the draft call sends ``{"type": "json_object"}``. The draft call does not send
+the ``SpecificationPatch`` schema as ``json_schema``: a patch's operation values
+are free-form, and a provider fitting them to the patch schema mangled nested
+content. The schema is still given in the draft prompt and the reply is still
+validated against it. A generic HTTP 400 to the evaluation's schema is retried
+once with ``{"type": "json_object"}`` and the attempt's entry in
+``last_assistant_attempts`` records ``degraded_parameters``; a 400 to the
+draft's ``json_object`` is not re-sent with the same body and records no
+degradation. An explicit ``response_format``, and the intent check's and
+read-back's requests, are unchanged.
 
-Criteria 1 to 4 use a recording provider fake installed in place of
-``OpenAICompatibleProvider``, as ``_repair_test_service`` in
-``tests/test_elicitation_conversation.py`` does. Criteria 5 to 10 use the real
-provider built by ``_elicitation_provider`` against a faked
+The request parameters are read from a recording provider fake installed in
+place of ``OpenAICompatibleProvider``, as ``_repair_test_service`` in
+``tests/test_elicitation_conversation.py`` does. The request bodies and the 400
+paths use the real provider built by ``_elicitation_provider`` against a faked
 ``providers._OPENER.open`` that captures each request's JSON body, as
 ``tests/test_study_schema_request.py`` does. Retry waits are made zero.
 """
@@ -93,18 +99,6 @@ def _evaluation_format() -> dict[str, Any]:
     }
 
 
-def _patch_format() -> dict[str, Any]:
-    from genesis.elicitation import SpecificationPatch
-
-    return {
-        "type": "json_schema",
-        "json_schema": {
-            "name": "SpecificationPatch",
-            "schema": SpecificationPatch.model_json_schema(),
-        },
-    }
-
-
 def _start(genesis: GenesisService) -> str:
     session = genesis.start_elicitation(
         {
@@ -117,7 +111,7 @@ def _start(genesis: GenesisService) -> str:
     return str(session["session_id"])
 
 
-# -- The recording fake (criteria 1 to 4) ------------------------------------
+# -- The recording fake: request parameters ----------------------------------
 
 
 def _recording_service(
@@ -183,21 +177,26 @@ def test_evaluation_requests_carry_the_assistant_evaluation_schema(
         genesis.close()
 
 
-def test_draft_requests_carry_the_specification_patch_schema(
+def test_draft_requests_carry_json_object_not_the_patch_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Issue #115 criterion 1: the first draft attempt and each repair attempt.
     genesis, provider = _recording_service(
-        tmp_path, monkeypatch, [_ready_evaluation(), '{"stage_id":', _patch()]
+        tmp_path,
+        monkeypatch,
+        [_ready_evaluation(), '{"stage_id":', "not json", _patch()],
     )
     try:
         session_id = _start(genesis)
         genesis.submit_elicitation_message(session_id, "A scoped study.")
         result = genesis.draft_elicitation(session_id)
         assert result["status"] == "awaiting_approval"
-        assert len(provider.requests) == 3
+        assert len(provider.requests) == 4
+        assert provider.requests[0].parameters["response_format"] == _evaluation_format()
         for request in provider.requests[1:]:
-            assert request.parameters["response_format"] == _patch_format()
-            assert "strict" not in request.parameters["response_format"]["json_schema"]
+            assert request.parameters["response_format"] == JSON_OBJECT
+            assert "json_schema" not in request.parameters["response_format"]
+            assert "json_schema" not in request.parameters
     finally:
         genesis.close()
 
@@ -288,13 +287,14 @@ def test_explicit_format_and_other_parameters_are_sent_unchanged(
         genesis.close()
 
 
-def test_other_profile_parameters_are_sent_beside_the_schema(
+def test_other_profile_parameters_are_sent_beside_the_added_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Issue #115 criterion 2: beside the evaluation's schema and the draft's json_object.
     genesis, provider = _recording_service(
         tmp_path,
         monkeypatch,
-        [_ready_evaluation(), _patch()],
+        [_ready_evaluation(), "not json", _patch()],
         parameters={"temperature": 0.3},
     )
     try:
@@ -305,15 +305,17 @@ def test_other_profile_parameters_are_sent_beside_the_schema(
             "temperature": 0.3,
             "response_format": _evaluation_format(),
         }
-        assert dict(provider.requests[1].parameters) == {
-            "temperature": 0.3,
-            "response_format": _patch_format(),
-        }
+        assert len(provider.requests) == 3
+        for request in provider.requests[1:]:
+            assert dict(request.parameters) == {
+                "temperature": 0.3,
+                "response_format": JSON_OBJECT,
+            }
     finally:
         genesis.close()
 
 
-# -- The real provider with a faked opener (criteria 5 to 10) ----------------
+# -- The real provider with a faked opener: request bodies -------------------
 
 
 class _Response:
@@ -436,9 +438,11 @@ def test_rejected_schema_falls_back_to_json_object_and_is_recorded(
         genesis.close()
 
 
-def test_rejected_patch_schema_falls_back_to_json_object_and_is_recorded(
+def test_rejected_draft_json_object_is_not_resent_and_not_recorded_as_degraded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Issue #115 criterion 6: the draft's added json_object has no other
+    # format to fall back to, so a 400 fails the draft as unavailable.
     bodies = _opener(
         monkeypatch,
         {"evaluation": [_ready_evaluation()], "draft": [(400, GEMINI_400), _patch()]},
@@ -448,17 +452,24 @@ def test_rejected_patch_schema_falls_back_to_json_object_and_is_recorded(
         session_id = _start(genesis)
         answered = genesis.submit_elicitation_message(session_id, "A scoped study.")
         assert "degraded_parameters" not in answered["last_assistant_attempts"][0]
-        result = genesis.draft_elicitation(session_id)
-        assert result["status"] == "awaiting_approval"
-        assert result["stages"]["study-foundation"]["status"] == "awaiting_approval"
-        assert len(bodies) == 3
-        assert bodies[0]["response_format"] == _evaluation_format()
-        assert bodies[1]["response_format"] == _patch_format()
-        assert bodies[2] == _replaced(bodies[1], JSON_OBJECT)
-        attempts = result["last_assistant_attempts"]
+        before = genesis.get_elicitation(session_id)
+        with pytest.raises(ValueError, match="ASSISTANT_UNAVAILABLE"):
+            genesis.draft_elicitation(session_id)
+        drafts = [body for body in bodies if _kind(body) == "draft"]
+        assert len(drafts) == 1
+        assert drafts[0]["response_format"] == JSON_OBJECT
+        failed = genesis.get_elicitation(session_id)
+        attempts = failed["last_assistant_attempts"]
         assert len(attempts) == 1
-        assert attempts[0]["status"] == "valid"
-        assert attempts[0]["degraded_parameters"] == ["response_format"]
+        assert attempts[0]["status"] == "unavailable"
+        assert "degraded_parameters" not in attempts[0]
+        assert set(attempts[0]) == {"attempt", "status", "error"}
+        assert failed["status"] == before["status"]
+        assert (
+            failed["stages"]["study-foundation"]["status"]
+            == before["stages"]["study-foundation"]["status"]
+        )
+        assert genesis._elicitation_store.get(session_id).pending_patch is None
     finally:
         genesis.close()
 

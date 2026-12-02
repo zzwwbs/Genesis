@@ -631,7 +631,17 @@ def create_app(
             source = str(payload.get("source", ""))
             if not source:
                 return _error("VALIDATION_ERROR", "source is required", 422)
-            return service.import_package(source, specification_id=payload.get("specification_id"))
+            # A re-import replaces a specification's content, so the flag is read
+            # before the service is called: a mistyped body leaves the workspace
+            # untouched, and only an explicit JSON true replaces anything.
+            into_existing = _boolean_option("into_existing", payload.get("into_existing"))
+            expected_version = _integer_option("expected_version", payload.get("expected_version"))
+            return service.import_package(
+                source,
+                specification_id=payload.get("specification_id"),
+                into_existing=into_existing,
+                expected_version=expected_version,
+            )
         except Exception as exc:
             return _service_error(exc)
 

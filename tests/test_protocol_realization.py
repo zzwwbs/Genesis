@@ -115,7 +115,15 @@ def test_service_realizes_factor_cells_and_matched_manifest_seeds(tmp_path) -> N
             "processes": [
                 {
                     "id": "tick",
-                    "executor": {"mode": "deterministic"},
+                    "executor": {
+                        "mode": "deterministic",
+                        "parameters": {
+                            "reads_condition": [
+                                "condition.factors.governance",
+                                "condition.factors.peer-visibility",
+                            ]
+                        },
+                    },
                     "context_policy": "public",
                 }
             ],

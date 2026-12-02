@@ -33,7 +33,11 @@ PAYLOAD = {
             "prompt_ref": "compose",
             "outputs": [{"artifact_type": "text", "schema_ref": "compose-out"}],
         },
-        {"id": "finalize", "executor": {}, "context_policy": "public"},
+        {
+            "id": "finalize",
+            "executor": {"parameters": {"reads_condition": ["condition.factors.policy"]}},
+            "context_policy": "public",
+        },
     ],
     "theory": {"theory_family": "exploratory"},
     "domain": {

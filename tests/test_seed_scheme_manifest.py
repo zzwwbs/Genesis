@@ -166,7 +166,10 @@ def _stochastic_service(tmp_path: Path, *, end: int = 4, retry: bool = False) ->
         **STUDY["processes"][0],
         "executor": {
             "mode": "stochastic",
-            "parameters": {"function": "tests.seed_scheme_executors:draw"},
+            "parameters": {
+                "function": "tests.seed_scheme_executors:draw",
+                "reads_condition": ["condition.factors.policy"],
+            },
         },
     }
     if retry:

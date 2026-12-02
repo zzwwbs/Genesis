@@ -2,9 +2,16 @@ id: domain
 title: "Layer 3 \u2014 Domain Context"
 opening_question: In the substantive setting being modelled, who or what exists, what
   can they observe, and what can change?
-instructions: Clarify actors, attributes, states, initialization, artifacts, ownership,
+instructions: 'Clarify actors, attributes, states, initialization, artifacts, ownership,
   mechanisms, institutions, visibility, temporal availability, update rules, persistence,
-  empirical data, provenance, and manipulable context.
+  empirical data, provenance, and manipulable context. For every state a declared process
+  reads, ask how it is seeded: an inline initial holding the records the researcher named,
+  an initialization source, or a process that writes it. An empty initial is right only
+  for state that a process fills; otherwise name the records or the source. Ask which
+  context or state each treatment changes, and write that gate on condition.factors.<factor id>
+  as an available_when predicate, an availability entry or a visibility allow entry, using
+  the factor id from the researcher''s answers. A per-account feed uses the actor_record
+  follow-feed grammar shown in the domain template.'
 owned_paths:
 - /domain
 clarification:

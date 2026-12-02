@@ -160,7 +160,13 @@ def batch_dependencies(process: Mapping[str, Any], policy: Mapping[str, Any] | N
     """Why a later sibling could see an earlier sibling's same-batch result.
 
     Empty when it cannot, in which case sequential and simultaneous timing give
-    identical results.
+    identical results. A scope ``in`` may hold an ``actor_record`` entry such as
+    ``{actor_record: state.users, list: follows}`` (CTX-002); it reads the
+    population state it names, so an actor that writes that state can steer a
+    sibling's feed within the batch exactly as a string selector into the state
+    does. The entry's compile codes are ``CONTEXT_SCOPE_INVALID``,
+    ``CONTEXT_SCOPE_STATE_UNKNOWN``, ``CONTEXT_SCOPE_FIELD_UNKNOWN`` and
+    ``CONTEXT_SCOPE_LIST_UNKNOWN``.
     """
     if not is_batched(process):
         return []
@@ -199,7 +205,21 @@ def batch_dependencies(process: Mapping[str, Any], policy: Mapping[str, Any] | N
             selectors = rule.get("in") if isinstance(rule, Mapping) else None
             if isinstance(selectors, str):
                 selectors = [selectors]
+            elif isinstance(selectors, Mapping):
+                selectors = [selectors]
             for selector in selectors if isinstance(selectors, list | tuple) else ():
+                if isinstance(selector, Mapping):
+                    actor_record = selector.get("actor_record")
+                    if not isinstance(actor_record, str) or not actor_record:
+                        continue
+                    parts = actor_record.split(".")
+                    if parts[0] == "state" and len(parts) > 1:
+                        for field in written(parts[1]):
+                            reasons.append(
+                                f"its scope for '{path}' is selected by actor_record "
+                                f"'{actor_record}', and its own actors write '{field}'"
+                            )
+                    continue
                 parts = str(selector).split(".")
                 if parts[0] == "state" and len(parts) > 1:
                     for field in written(parts[1]):

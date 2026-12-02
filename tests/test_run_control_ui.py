@@ -31,6 +31,7 @@ const calls = [];
 let status = 'paused';
 request = async (url, options = {}) => {
   calls.push({url, options});
+  if (url === '/experiments') return [];
   if (url === '/runs') return [{id:'done', status:'completed'}, {id:'r1', status}];
   const error = 'PROVIDER_HTTP: provider returned HTTP 402: Insufficient Balance';
   if (url === '/runs/r1') {

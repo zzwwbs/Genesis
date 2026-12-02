@@ -203,7 +203,9 @@ def run_conversation(
             "api_key_env": "GENESIS_FAKE_KEY",
         }
     )
-    service._elicitation_provider = lambda profile_id: GoldenConversationProvider(fixture)  # type: ignore[method-assign]
+    service._elicitation_provider = (  # type: ignore[method-assign]
+        lambda profile_id, **_kwargs: GoldenConversationProvider(fixture)
+    )
     try:
         spec_id = fixture["specification_id"]
         service.create_specification(
@@ -416,7 +418,7 @@ def _clickbait_elicitation(
             "api_key_env": "GENESIS_FAKE_KEY",
         }
     )
-    service._elicitation_provider = lambda _profile_id: provider  # type: ignore[method-assign]
+    service._elicitation_provider = lambda _profile_id, **_kwargs: provider  # type: ignore[method-assign]
     session = service.start_elicitation(
         {
             "specification_id": "clickbait-critical",

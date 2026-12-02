@@ -277,7 +277,16 @@ def _process_state_reads(process: Mapping[str, Any]) -> list[str]:
 
 
 def _policy_state_reads(policy: Mapping[str, Any]) -> list[str]:
-    """State paths a policy reads outside ``allow``: scope selectors and availability."""
+    """State paths a policy reads outside ``allow``: scope selectors and availability.
+
+    A scope ``in`` may hold an ``actor_record`` entry such as
+    ``{actor_record: state.users, list: follows}`` (CTX-002). It reads the
+    population state it names -- the same read a string selector into that
+    state makes -- so the entry contributes ``state.users`` and never the text
+    of the mapping. Its four compile codes are ``CONTEXT_SCOPE_INVALID``,
+    ``CONTEXT_SCOPE_STATE_UNKNOWN``, ``CONTEXT_SCOPE_FIELD_UNKNOWN`` and
+    ``CONTEXT_SCOPE_LIST_UNKNOWN``.
+    """
     from genesis.information_timing import _availability_conditions, _predicate_paths
 
     found: list[str] = []
@@ -287,7 +296,14 @@ def _policy_state_reads(policy: Mapping[str, Any]) -> list[str]:
             selectors = rule.get("in") if isinstance(rule, Mapping) else None
             if isinstance(selectors, str):
                 selectors = [selectors]
+            elif isinstance(selectors, Mapping):
+                selectors = [selectors]
             for selector in selectors if isinstance(selectors, list | tuple) else ():
+                if isinstance(selector, Mapping):
+                    actor_record = selector.get("actor_record")
+                    if isinstance(actor_record, str) and actor_record:
+                        found.append(actor_record)
+                    continue
                 found.append(str(selector).replace("${actor}", "actor"))
     for conditions in _availability_conditions(policy):
         found.extend(_predicate_paths(conditions.get("predicate")))

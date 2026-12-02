@@ -492,7 +492,7 @@
           <button id="control-resume" onclick="resumeControlledRun()" disabled>Resume</button>
           <button id="control-cancel" onclick="cancelControlledRun()" disabled>Cancel</button>
         </div>
-        <pre id="control-output">Refresh to list runs that are running, paused, waiting to start or failed.</pre>
+        <pre id="control-output">Refresh to list runs that are running, paused, created or failed.</pre>
       </div>
       <div class="panel">
         <h3>Workspace durability</h3>
@@ -1144,6 +1144,22 @@
         // than letting the researcher find out when the gate refuses.
         refreshIntentBadge();
         showElicitationTab(document.getElementById('intent-badge').hidden ? 'diff' : 'intent');
+      } else if ((session.allowed_actions || []).includes('edit_draft')) {
+        // No draft is pending (an attempt may have failed), so there is no
+        // preview to fill the editor: it opens on the accepted sections the
+        // session carries instead.
+        elicitationPreview = null;
+        const files = document.getElementById('draft-editor-file');
+        files.replaceChildren();
+        Object.keys(session.editable_sections || {}).forEach(name => {
+          const option = document.createElement('option'); option.value = name; option.textContent = name; files.appendChild(option);
+        });
+        document.getElementById('draft-editor').hidden = false;
+        loadDraftEditorFile();
+        document.getElementById('review-empty').style.display = 'block';
+        document.getElementById('elicitation-preview-tab').hidden = true;
+        document.getElementById('intent-findings').hidden = true;
+        refreshIntentBadge();
       } else {
         elicitationPreview = null;
         document.getElementById('draft-editor').hidden = true;
@@ -1214,7 +1230,8 @@
     async function requestMoreDraft() { await draftElicitation(); }
     function loadDraftEditorFile() {
       const name = document.getElementById('draft-editor-file').value;
-      document.getElementById('draft-editor-content').value = (elicitationPreview && elicitationPreview.yaml_files[name]) || '';
+      const files = (elicitationPreview && elicitationPreview.yaml_files) || (elicitationSession && elicitationSession.editable_sections) || {};
+      document.getElementById('draft-editor-content').value = files[name] || '';
     }
     async function saveDraftEdit() {
       if (!requireElicitationSession()) return;
@@ -1237,7 +1254,7 @@
       if (!requireElicitationSession()) return;
       const stageId = requestedStageId || prompt('Stage id to reopen (e.g. openness):', '');
       if (!stageId) return;
-      if (!confirm('Reopen this stage for revision? This restarts its clarification round, discards the current pending draft, and may require downstream stages to be reviewed again. To view history only, use the left panel.')) return;
+      if (!confirm('Reopen this stage for revision? This keeps its accepted sections as an editable draft, replaces any current pending draft, and marks dependent stages for review. To view history only, use the left panel.')) return;
       const mutate = prepareElicitationMutation('reopen', {stage_id:stageId});
       await performElicitationAction('Reopening the approved stage…', async () => {
         const session = await mutate();
@@ -1881,8 +1898,49 @@
       document.getElementById('control-resume').disabled = !(status === 'paused' || status === 'running');
       document.getElementById('control-cancel').disabled = !['created', 'running', 'paused'].includes(status);
     }
+    // The experiment ids of the last refresh. A created run whose id is one of
+    // them is a protocol's template, and one whose experiment_id names another
+    // id is a protocol cell. If the experiments cannot be read, only the
+    // template label is lost: a template then reads as any other created run.
+    let controlExperimentIds = new Set();
+    function controlRunRole(run) {
+      if (run.status !== 'created') return null;
+      if (controlExperimentIds.has(String(run.id))) return 'template';
+      if (run.experiment_id && String(run.experiment_id) !== String(run.id)) return 'cell';
+      return 'plain';
+    }
+    function controlRunLabel(run) {
+      if (run.status !== 'created') return `${run.id} (${run.status})`;
+      const role = controlRunRole(run);
+      if (role === 'template') return `${run.id} (protocol template; not dispatched by the protocol)`;
+      if (role === 'cell') return `${run.id} (protocol cell; not started)`;
+      return `${run.id} (created; not started)`;
+    }
+    // The template is the cell's experiment, less the world suffix a named
+    // world's experiment carries.
+    function protocolTemplateId(run) {
+      const experimentId = String(run.experiment_id);
+      const initializationId = run.initialization_id;
+      if (initializationId !== undefined && initializationId !== null && initializationId !== '') {
+        const suffix = `-${initializationId}`;
+        if (experimentId.endsWith(suffix)) return experimentId.slice(0, -suffix.length);
+      }
+      return experimentId;
+    }
     async function refreshControlRuns() {
       try {
+        try {
+          const experiments = await request('/experiments');
+          controlExperimentIds = new Set(
+            (Array.isArray(experiments) ? experiments : [])
+              .filter(experiment => experiment && experiment.id !== undefined && experiment.id !== null)
+              .map(experiment => String(experiment.id))
+          );
+        } catch (e) {
+          // The list still appears; without the experiments a template is
+          // labelled as a plain created run rather than mislabelled.
+          controlExperimentIds = new Set();
+        }
         const result = await request('/runs');
         const runs = (result.items || result || []).filter(run => ['running', 'paused', 'created', 'failed'].includes(run.status));
         const select = document.getElementById('control-run');
@@ -1891,7 +1949,7 @@
         for (const run of runs) {
           const option = document.createElement('option');
           option.value = run.id;
-          option.textContent = `${run.id} (${run.status})`;
+          option.textContent = controlRunLabel(run);
           select.appendChild(option);
         }
         if (previous && [...select.options].some(o => o.value === previous)) select.value = previous;
@@ -1899,7 +1957,7 @@
           await showRunControl();
         } else {
           setRunControls('none');
-          show('control-output', 'No run is running, paused, waiting to start or failed.');
+          show('control-output', 'No run is running, paused, created or failed.');
         }
       } catch (e) { show('control-output', e.message); }
     }
@@ -1910,6 +1968,7 @@
         const run = await request(`/runs/${encodeURIComponent(runId)}`);
         shownRun = {id: run.id, version: run.version};
         setRunControls(run.status);
+        const role = controlRunRole(run);
         const last = (run.executions || []).slice(-1)[0] || {};
         const paused = last.paused_by;
         // Only the latest execution holds the current failure (fail_run writes
@@ -1934,6 +1993,9 @@
           actors: paused && paused.kind === 'output_invalid' ? paused.actors : undefined,
           phase: paused && paused.kind === 'output_invalid' ? paused.phase : undefined,
           failed_because: failedBecause,
+          protocol_note: role === 'cell'
+            ? `Protocol ${protocolTemplateId(run)} created this cell and did not start it. Running that protocol again with the same settings dispatches this cell.`
+            : undefined,
           stopped_by: last.stopped_by,
           resumed_from: last.resumed_from_status,
           note: run.status === 'running'

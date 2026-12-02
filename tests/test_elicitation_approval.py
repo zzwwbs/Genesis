@@ -902,7 +902,7 @@ def test_theory_draft_with_unmapped_vsr_family_fails_preview_and_approval(
     incomplete = dict(VSR_THEORY_VALUE)
     incomplete["process_mappings"] = []
     monkeypatch.setattr(
-        service, "_elicitation_provider", lambda _profile: TheoryVSRProvider(incomplete)
+        service, "_elicitation_provider", lambda _profile, **_kwargs: TheoryVSRProvider(incomplete)
     )
     _answer(service, session["session_id"])
     service.draft_elicitation(session["session_id"])
@@ -924,7 +924,7 @@ def test_theory_draft_with_complete_vsr_mappings_approves(
     monkeypatch.setattr(
         service,
         "_elicitation_provider",
-        lambda _profile: TheoryVSRProvider(VSR_THEORY_VALUE),
+        lambda _profile, **_kwargs: TheoryVSRProvider(VSR_THEORY_VALUE),
     )
     _answer(service, session["session_id"])
     service.draft_elicitation(session["session_id"])

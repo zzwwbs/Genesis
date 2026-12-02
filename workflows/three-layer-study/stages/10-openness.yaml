@@ -4,7 +4,12 @@ opening_question: Which participant decisions, interpretations, communications, 
   creative actions must remain open-ended rather than represented by fixed rules?
 instructions: 'Determine whether each proposed process is scientifically consequential
   and unresolved ex ante. Do not infer approval. Draft targets: openness.yaml, preliminary
-  prompt files, and schema placeholders.'
+  prompt files, and schema placeholders. For every process, ask whether each thing it
+  reads is state seen through its context_policy (a visibility id that Layer 3 will
+  declare) or an artifact named in inputs; an artifact named in inputs must be produced
+  by a declared process, so ask for that producer to be named. Ask which declared state
+  each process writes through state_effects, with the field, the op and the output it
+  comes from.'
 owned_paths:
 - /openness
 - /prompts

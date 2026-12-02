@@ -2,11 +2,14 @@ schema_version: '1.0'
 study_id: '{{study_id}}'
 models: []
 # Model profiles a generative or semantic-evaluator executor may bind to.
+# The experiment-design draft names the session's own profile: its id as
+# endpoint_ref, together with that profile's provider and model. Use those
+# unless the researcher's answers name another model or profile.
 # Never put a key, token or endpoint secret here.
 #
 # - id: study-model
-#   provider: openai
-#   model: gpt-4.1-mini
+#   provider: <the session profile's provider>
+#   model: <the session profile's model>
 #   capabilities: [structured-output]
 #   parameters: {temperature: 0.7}
-#   endpoint_ref: default        # resolved from local configuration, not inlined
+#   endpoint_ref: <the session profile's id>

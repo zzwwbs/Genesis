@@ -17,8 +17,12 @@ study_id: '{{study_id}}'
 # states:                      # persistent runtime state; a process may only
 # - id: reputation             # write a state declared here
 #   value_type: object
-#   initial: {}
+#   initial: {}                # the records the researcher named; an empty initial
+#                              # is right only for state that a process fills
 #   persistence: run
+#
+# For every state a declared process reads, the draft says how it is seeded: an
+# inline initial, an initialization source, or a process that writes it.
 #
 # artifacts:                   # things processes produce and others may read
 # - id: item
@@ -61,6 +65,9 @@ study_id: '{{study_id}}'
 #   scope:                     # restrict a field to a selector
 #     reputation: {field: __key__, in: actor.ids}
 #     items: {field: creator, in: actor.ids}
+#     posts: {field: author, in: [{actor_record: state.users, list: follows}]}
+#       # the last is a per-account follow feed: the posts whose author is in the
+#       # acting actor's own follows list (the actor_record follow-feed grammar)
 #       # field: '__key__' matches the record's key; otherwise a field name.
 #       # in: actor.ids | state.<field>, or a list of those.
 #       # A bare '*' and a list of literal values are refused: name the
@@ -80,6 +87,9 @@ study_id: '{{study_id}}'
 #                              # `state.leaderboard` are the same state)
 # - path: leaderboard
 #   available_when: {path: condition.factors.visibility, op: eq, value: high}
+#       # A treatment's gate is written here, in a visibility allow entry, or in
+#       # an available_when, on condition.factors.<factor id>, using the factor id
+#       # from the researcher's answers.
 #
 # updates:                     # which state each declared effect may change
 # - state: reputation

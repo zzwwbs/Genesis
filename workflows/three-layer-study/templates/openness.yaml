@@ -40,11 +40,18 @@ processes: []
 #   prompt_ref: formulate-strategy       # a prompt file in the package
 #   inputs: [own-items, leaderboard]     # ARTIFACT ids declared in Layer 3 --
 #                                        # not process ids, not free text
+#                                        # Every read is one of two kinds, and the
+#                                        # draft must say which: state seen through
+#                                        # its context_policy, or an artifact named
+#                                        # in inputs. An artifact named in inputs
+#                                        # must be produced by a declared process;
+#                                        # name that producer.
 #   outputs: [{artifact_type: strategy, schema_ref: strategy-schema}]
 #   state_effects:
 #   - {field: strategies, op: put, from: strategy, key: actor}
 #       # field: a Layer 3 state id. op: set|append|increment|remove|put|
 #       # add-relation|remove-relation. from: which output feeds the effect.
+#       # The draft says which declared state each process writes, and why.
 #       # 'from' belongs to a MODEL CALL only (generative or semantic-evaluator).
 #       # A deterministic or stochastic executor computes its own writes, so its
 #       # state_effects declare {field, op} (and 'key' where the op needs one)

@@ -21,7 +21,10 @@ STUDY = {
     "processes": [
         {
             "id": "tick",
-            "executor": {"mode": "deterministic"},
+            "executor": {
+                "mode": "deterministic",
+                "parameters": {"reads_condition": ["condition.factors.policy"]},
+            },
             "context_policy": "public",
             "trigger": {"phase": 1, "repeat": True},
         }

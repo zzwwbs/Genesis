@@ -5,7 +5,11 @@ opening_question: What comparisons does the study need, over what time, and what
 instructions: 'Clarify the time model, termination, conditions and how each treatment reaches an actor,
   the random streams and matching constraints that make cells comparable, model
   profiles and parameter freezing, prompts, complete output schemas, and the outcome
-  plan including joins, grouping, temporal windows and missingness. Do NOT elicit
+  plan including joins, grouping, temporal windows and missingness. Ask which approved
+  site reads each factor, and declare a factor id equal to the ids those sites read.
+  The engine counts a factor only where it evaluates the path: a condition trigger
+  predicate, a measurement use''s when, an executor parameter, a visibility allow entry
+  or available_when rule, or a domain availability entry''s available_when. Do NOT elicit
   operational settings: how many replications to draw, how many worlds to
   initialise, and any cap on events are chosen when the study is run, not when it
   is specified. They do not change what the study is, and a researcher states them

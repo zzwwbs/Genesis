@@ -385,6 +385,16 @@ class PatchPreviewService:
                 theory_templates=self.service._workflow_registry.theory_templates(),
                 stored=True,
             )._load()
+            # The workspace's profile store decides this, so it cannot be part
+            # of the compiler's own report; the preview adds it beside the
+            # package warnings without touching what is inspected or built.
+            validation["warnings"] = [
+                *validation.get("warnings", []),
+                *self.service._model_profile_warnings(
+                    (model.model_dump(mode="json") for model in loaded["models"].models),
+                    (process.model_dump(mode="json") for process in loaded["openness"].processes),
+                ),
+            ]
             candidate_form = self.service._form_from_package(
                 loaded, tmp_path, current_form.get("id", "")
             )
@@ -1346,6 +1356,22 @@ class SpecificationPatchAssumption(BaseModel):
     statement: str
 
 
+def covers_operation(target: str, operation_path: str) -> bool:
+    """Whether an evidence or assumption target covers an operation path.
+
+    A target covers an operation when it is the same path, below it, or above
+    it. An empty or root target covers nothing: ``"".rstrip("/") + "/"`` and
+    ``"/".rstrip("/") + "/"`` are both ``"/"``, which would match every path.
+    """
+    if not target.strip("/"):
+        return False
+    return (
+        target == operation_path
+        or target.startswith(operation_path.rstrip("/") + "/")
+        or operation_path.startswith(target.rstrip("/") + "/")
+    )
+
+
 class SpecificationPatch(BaseModel):
     """Field-level, evidence-linked patch proposal (IEL-020..IEL-022)."""
 
@@ -1411,32 +1437,21 @@ class SpecificationPatch(BaseModel):
             )
         operation_paths = [operation.path for operation in self.operations]
 
-        def _covers(target: str, operation_path: str) -> bool:
-            # An empty or root target matched every path: ``"".rstrip("/") + "/"``
-            # and ``"/".rstrip("/") + "/"`` are both ``"/"``.
-            if not target.strip("/"):
-                return False
-            return (
-                target == operation_path
-                or target.startswith(operation_path.rstrip("/") + "/")
-                or operation_path.startswith(target.rstrip("/") + "/")
-            )
-
         for item in self.evidence:
-            if not any(_covers(item.target, path) for path in operation_paths):
+            if not any(covers_operation(item.target, path) for path in operation_paths):
                 raise ValueError(
                     f"ASSISTANT_EVIDENCE_INVALID: evidence target '{item.target}' "
                     "does not correspond to any patch operation"
                 )
         for assumption in self.assumptions:
-            if not any(_covers(assumption.target, path) for path in operation_paths):
+            if not any(covers_operation(assumption.target, path) for path in operation_paths):
                 raise ValueError(
                     f"ASSISTANT_EVIDENCE_INVALID: assumption target '{assumption.target}' "
                     "does not correspond to any patch operation"
                 )
         for path in operation_paths:
-            covered = any(_covers(item.target, path) for item in self.evidence) or any(
-                _covers(item.target, path) for item in self.assumptions
+            covered = any(covers_operation(item.target, path) for item in self.evidence) or any(
+                covers_operation(assumption.target, path) for assumption in self.assumptions
             )
             if not covered:
                 raise ValueError(
@@ -1521,16 +1536,28 @@ class ElicitationSession(BaseModel):
 
 
 class ElicitationSessionStore:
-    """Sessions with atomic JSON persistence and a shared local-process lock."""
+    """Sessions with atomic JSON persistence and shared local-process locks.
+
+    Two locks keep the two jobs the old single lock did apart. The state lock
+    guards one read or write of the session file and is held only briefly. The
+    mutation lock serializes a whole ``run_idempotent`` call -- its idempotency
+    check, its mutation (which may include an assistant model call), and its
+    idempotency record. A read takes only the state lock, so it returns the last
+    saved session while a model call is in flight instead of waiting for it.
+    """
 
     def __init__(self, path: Path | None = None) -> None:
         self._sessions: dict[str, ElicitationSession] = {}
         self._idempotency: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
         self._idempotency_limit = 128
-        self._lock = threading.RLock()
-        self._lock_depth = 0
+        self._state_lock = threading.RLock()
+        self._state_depth = 0
+        self._mutation_lock = threading.RLock()
+        self._mutation_depth = 0
         self._path = path
-        with self._access():
+        with self._state_access():
+            pass
+        with self._mutation_access():
             pass
 
     def _reload(self) -> None:
@@ -1545,27 +1572,50 @@ class ElicitationSessionStore:
                 self._idempotency[(session_id, key)] = (digest, result)
 
     @contextmanager
-    def _access(self) -> Iterator[None]:
-        """Reload once per outer operation; keep nested mutations under one lock.
+    def _state_access(self) -> Iterator[None]:
+        """Take the state lock briefly and reload the saved file under it.
 
-        Lock a stable sidecar, not the JSON inode replaced by atomic saves.
-        Holding this across run_idempotent also serializes replay checks across
-        service instances. This uses the local Unix filesystem's advisory locks.
+        Lock a stable sidecar, not the JSON inode replaced by atomic saves. The
+        nested case keeps one outer read or write from re-locking and reloading.
         """
-        with self._lock:
-            if self._lock_depth or self._path is None:
+        with self._state_lock:
+            if self._state_depth or self._path is None:
                 yield
                 return
             self._path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self._path.with_name(self._path.name + ".lock")
             with lock_path.open("a+b") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                self._lock_depth += 1
+                self._state_depth += 1
                 try:
                     self._reload()
                     yield
                 finally:
-                    self._lock_depth -= 1
+                    self._state_depth -= 1
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def _mutation_access(self) -> Iterator[None]:
+        """Serialize one mutation, including its idempotency check and record.
+
+        The lock spans the caller's model call deliberately: releasing it there
+        would let two drafts, or a draft and a cancel, interleave. Reads do not
+        take it. Lock a sidecar separate from the state lock so a writer in
+        another process can still answer reads between the mutation's saves.
+        """
+        with self._mutation_lock:
+            if self._mutation_depth or self._path is None:
+                yield
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self._path.with_name(self._path.name + ".mutations.lock")
+            with lock_path.open("a+b") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                self._mutation_depth += 1
+                try:
+                    yield
+                finally:
+                    self._mutation_depth -= 1
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _save(self) -> None:
@@ -1594,18 +1644,18 @@ class ElicitationSessionStore:
                 os.unlink(temporary)
 
     def list_sessions(self) -> list[ElicitationSession]:
-        with self._access():
+        with self._state_access():
             return [session.model_copy(deep=True) for session in self._sessions.values()]
 
     @property
     def idempotency_size(self) -> int:
-        with self._access():
+        with self._state_access():
             return len(self._idempotency)
 
     def get_idempotency(
         self, session_id: str, key: str, payload_hash: str
     ) -> dict[str, Any] | None:
-        with self._access():
+        with self._state_access():
             record = self._idempotency.get((session_id, key))
             if record is None:
                 return None
@@ -1624,7 +1674,7 @@ class ElicitationSessionStore:
         payload_hash: str,
         result: dict[str, Any],
     ) -> None:
-        with self._access():
+        with self._state_access():
             existing = self._idempotency.get((session_id, key))
             if existing is not None and existing[0] != payload_hash:
                 raise ValueError(
@@ -1644,7 +1694,7 @@ class ElicitationSessionStore:
         mutation: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
         """Serialize one mutation and cache a bounded replay-safe result."""
-        with self._access():
+        with self._mutation_access():
             if key:
                 cached = self.get_idempotency(session_id, key, payload_hash)
                 if cached is not None:
@@ -1655,12 +1705,12 @@ class ElicitationSessionStore:
             return deepcopy(result)
 
     def put(self, session: ElicitationSession) -> None:
-        with self._access():
+        with self._state_access():
             self._sessions[session.session_id] = session.model_copy(deep=True)
             self._save()
 
     def get(self, session_id: str) -> ElicitationSession:
-        with self._access():
+        with self._state_access():
             try:
                 return self._sessions[session_id].model_copy(deep=True)
             except KeyError as exc:
@@ -1671,7 +1721,7 @@ class ElicitationSessionStore:
 
     def update(self, session_id: str, mutator: Any) -> ElicitationSession:
         """Mutate inside the lock; returns a deep copy."""
-        with self._access():
+        with self._state_access():
             session = self._sessions.get(session_id)
             if session is None:
                 raise NotFoundError(
@@ -1685,7 +1735,7 @@ class ElicitationSessionStore:
             return session.model_copy(deep=True)
 
     def delete(self, session_id: str) -> None:
-        with self._access():
+        with self._state_access():
             self._sessions.pop(session_id, None)
             self._idempotency = OrderedDict(
                 (key, value) for key, value in self._idempotency.items() if key[0] != session_id

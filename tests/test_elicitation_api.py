@@ -413,7 +413,10 @@ def test_reopen_route_and_expected_version_conflicts(client: TestClient) -> None
     )
     assert reopened.status_code == 200
     assert reopened.json()["current_stage"] == "study-foundation"
-    assert reopened.json()["status"] == "awaiting_answer"
+    # Reopening keeps the accepted sections as the pending draft (#119).
+    assert reopened.json()["status"] == "awaiting_approval"
+    assert reopened.json()["stages"]["study-foundation"]["status"] == "awaiting_approval"
+    assert "edit_draft" in reopened.json()["allowed_actions"]
 
 
 def test_session_creation_is_idempotent_with_client_session_id(client: TestClient) -> None:
@@ -524,7 +527,9 @@ def test_allowed_actions_follow_elicitation_state(client: TestClient) -> None:
         f"/elicitation/sessions/{session_id}/messages",
         json={"answer": "A foundation answer.", "expected_version": 1},
     ).json()
-    assert answered["allowed_actions"] == ["draft", "revise", "cancel"]
+    # A ready stage with no pending draft can be edited from the accepted
+    # package, so edit_draft follows the same readiness gate as draft.
+    assert answered["allowed_actions"] == ["draft", "edit_draft", "revise", "cancel"]
 
     drafted = client.post(
         f"/elicitation/sessions/{session_id}/draft", json={"expected_version": 1}
