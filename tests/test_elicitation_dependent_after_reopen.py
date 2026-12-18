@@ -53,7 +53,8 @@ STATE_REFUSALS = (
     "STAGE_INCOMPLETE: request a draft and preview",
 )
 DECISIONS_REFUSAL = "STAGE_INCOMPLETE: simulation-critical decisions remain unresolved: "
-CONTENT_REFUSAL = r"completion rules unresolved: canonical_schema_valid|SPECIFICATION_INVALID"
+# Issue #253, criterion 5: a content refusal keeps its leading code and names the error.
+CONTENT_REFUSAL = r"^(STAGE_INCOMPLETE|SPECIFICATION_INVALID): (?s:.*)an injected validation error"
 # An actor as the package writes it back, so the written section equals the edit.
 OBSERVER = {
     "id": "observer",

@@ -381,7 +381,7 @@ def test_invalid_output_through_execution_does_not_mutate_state(
                 "processes": [
                     {
                         "id": "measure",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }

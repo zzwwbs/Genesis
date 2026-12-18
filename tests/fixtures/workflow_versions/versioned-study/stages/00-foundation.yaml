@@ -1,0 +1,11 @@
+id: foundation
+title: Foundation
+opening_question: What is the study about?
+instructions: Draft the study title and description.
+owned_paths:
+- /study
+clarification:
+  max_turns: 4
+templates:
+  study: templates/study.yaml
+approval_required: true

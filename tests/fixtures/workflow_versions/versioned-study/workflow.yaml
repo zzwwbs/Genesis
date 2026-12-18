@@ -1,0 +1,9 @@
+id: versioned-study
+version: "2"
+title: Versioned study
+instructions: instructions.md
+session_persistence: disk
+stages:
+  - foundation
+  - framing
+  - closing

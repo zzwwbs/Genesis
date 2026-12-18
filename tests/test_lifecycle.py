@@ -8,6 +8,10 @@ from typing import Any
 
 from genesis.service import GenesisService
 
+# tick is marked supplied_at_run_time, so a run supplies it (issue #293). It
+# returns what the build's inert executor returned, so each run is unchanged.
+TICK_SUPPLIED = {"tick": lambda _invocation: {}}
+
 
 def _study_payload(title: str = "lifecycle study") -> dict[str, Any]:
     return {
@@ -16,7 +20,12 @@ def _study_payload(title: str = "lifecycle study") -> dict[str, Any]:
         "processes": [
             {
                 "id": "tick",
-                "executor": {},
+                # The tick reads its condition's id, so base and alt are two
+                # studies rather than one run twice.
+                "executor": {
+                    "parameters": {"reads_condition": ["condition.id"]},
+                    "supplied_at_run_time": True,
+                },
                 "context_policy": "public",
                 "state_effects": [{"field": "counter", "op": "set"}],
             }
@@ -86,7 +95,7 @@ def test_experiment_record_references_build_and_protocol(tmp_path: Path) -> None
         service.create_run(
             {"id": "experiment-1", "study_id": "lifecycle-study", "build": compiled["path"]}
         )
-        result = service.execute_protocol("experiment-1")
+        result = service.execute_protocol("experiment-1", executor_overrides=TICK_SUPPLIED)
         assert result["status"] == "completed"
         experiment = service.persistence.get_experiment("experiment-1")
         assert experiment["study_id"] == "lifecycle-study"
@@ -120,7 +129,7 @@ def test_process_instance_rows_exist_per_invocation(tmp_path: Path) -> None:
         service.create_run(
             {"id": "instance-run", "study_id": "lifecycle-study", "build": compiled["path"]}
         )
-        result = service.execute_run("instance-run")
+        result = service.execute_run("instance-run", executor_overrides=TICK_SUPPLIED)
         assert result["status"] == "completed"
         instances = service.persistence.list_process_instances("instance-run")
         assert instances

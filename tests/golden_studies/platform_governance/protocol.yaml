@@ -3,8 +3,8 @@ study_id: platform-governance
 time_model: {type: rounds, start: 0, end: 6, step: 1}
 termination: []
 conditions:
-  - {id: transparency-visible}
-  - {id: transparency-hidden}
+  - {id: transparency-visible, transparency: visible}
+  - {id: transparency-hidden, transparency: hidden}
 matching: {}
 random_streams:
   - {id: stream-a, seed: 42}

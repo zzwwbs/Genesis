@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
+import itertools
 import json
 import math
 import os
@@ -13,6 +16,7 @@ import socket
 import sqlite3
 import stat
 import statistics
+import sys
 import tempfile
 import threading
 import uuid
@@ -21,7 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, NoReturn, cast
 from urllib.parse import urlparse
 
 import yaml  # type: ignore[import-untyped]
@@ -46,13 +50,25 @@ from genesis.elicitation import (
     ElicitationSessionStore,
     PatchPreviewService,
     WorkflowRegistry,
+    apply_operations,
     attribute_specification_error,
+    code_digest,
+    code_file_name,
     completion_checks,
     covers_operation,
+    guided_needs_study_code_issues,
+    is_code_path,
+    render_declared_theory_inputs,
     require_completion_rules,
+    stage_scoped_issues,
+    validate_protected_paths,
+    validate_reply_contract,
 )
 from genesis.elicitation import (
     SpecificationPatch as ElicitationSpecificationPatch,
+)
+from genesis.elicitation import (
+    SpecificationPatchOperation as ElicitationPatchOperation,
 )
 from genesis.errors import NotFoundError
 from genesis.evidence import (
@@ -119,7 +135,9 @@ from genesis.runtime import (
     ContextEngine,
     DeterministicExecutor,
     ExecutorRegistry,
+    OperationsExecutor,
     ProcessInvocation,
+    ProcessResult,
     RecordedArtifactExecutor,
     RuleExecutor,
     RunController,
@@ -127,12 +145,18 @@ from genesis.runtime import (
     StateStore,
     StateTransitionExecutor,
     StochasticExecutor,
+    _attempt_limit_for,
     _invocation_id_for,
+    _plain,
     derive_seed,
     expand_actor_instances,
     expand_protocol_conditions,
 )
-from genesis.schema_validation import PackageSchemaCatalog, SchemaDiagnostic, SchemaValidationError
+from genesis.schema_validation import (
+    PackageSchemaCatalog,
+    SchemaDiagnostic,
+    SchemaValidationError,
+)
 from genesis.specification.models import SUPPORTED_MODEL_PROVIDERS, StrictModel
 from genesis.tracing import DEFAULT_DEPTH, DEFAULT_MAX_STEPS, build_chain, resolve_seed
 
@@ -144,6 +168,11 @@ _STATE_TYPES = STATE_VALUE_TYPES
 # ``generated_at`` says which code drew its seeds. Compared as a parsed UTC time,
 # never as a string.
 SEED_SCHEME_CUTOFF = datetime(2026, 11, 21, 13, 7, 22, tzinfo=UTC)
+
+# The ``failed_by`` kind a full replay child records when the comparison of its
+# result is ``mismatched``. It is a separate kind from ``run_error``: the child
+# ran to the end, and what failed is the reproduction (Issue #339).
+_REPLAY_RESULT_MISMATCH = "replay_result_mismatch"
 
 
 class _ElicitationOutputFailure(ValueError):
@@ -201,6 +230,9 @@ class SpecificationPatch(StrictModel):
 # Internal marker on a legacy derived row naming the event it was derived from.
 _DERIVED_FROM = "__derived_from_event__"
 _PACKAGE_SECTIONS = ("study", "openness", "theory", "domain", "protocol", "outcomes", "models")
+# `code/` is carried like the other asset directories: import preserves every
+# regular file, and the closure decides which of them a build carries.
+_PACKAGE_ASSET_DIRS = ("prompts", "schemas", "data", "extensions", "code")
 _FORM_FIELDS: frozenset[str] = frozenset(
     {
         "id",
@@ -438,15 +470,6 @@ def _dataset_origin(source: Mapping[str, Any], build_path: Path) -> dict[str, An
     if not kinds:
         return {"label": "unknown", "sources": []}
     return {"label": kinds.pop() if len(kinds) == 1 else "mixed", "sources": sources}
-
-
-class _PauseTransitionFailed(RuntimeError):
-    """The pause was recorded in the execution, but its status transition failed.
-
-    The run is left ``running`` so a later resume can retry the transition; only
-    this exception, raised by the paused branch itself, may skip the ordinary
-    ``failed`` transition in ``_execute_claimed_run_body``.
-    """
 
 
 class _RunLease:
@@ -847,19 +870,6 @@ def _workflows_root() -> Path:
     return Path("workflows")
 
 
-def _workflow_schema(name: str) -> dict[str, Any]:
-    import json as _json
-
-    path = _workflows_root() / "three-layer-study" / "schemas" / name
-    if not path.is_file():
-        return {}
-    try:
-        payload = _json.loads(path.read_text())
-    except (OSError, _json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
-
-
 def _run_trial_worker(
     workspace: str, trial_id: str, max_concurrency: int | Mapping[str, int] | None = None
 ) -> tuple[bool, str]:
@@ -901,7 +911,398 @@ def _resolve_callable(reference: str | None) -> Any:
         ) from exc
 
 
-def _executor_code_identity(processes: Iterable[Any]) -> dict[str, dict[str, Any]]:
+_PACKAGE_REFERENCE_PREFIX = "package:"
+
+# One lock per package-unique module name. ``importlib`` holds its own
+# per-module lock, but loading a closure file by path bypasses it: without this
+# a concurrent caller could see the module ``sys.modules`` holds while its
+# top-level code is still executing, and a second caller could execute it again.
+_PACKAGE_LOAD_LOCKS: dict[str, Any] = {}
+_PACKAGE_LOAD_LOCKS_GUARD = threading.Lock()
+
+
+def _package_load_lock(name: str) -> Any:
+    """The re-entrant lock that makes one package module load once."""
+    with _PACKAGE_LOAD_LOCKS_GUARD:
+        lock = _PACKAGE_LOAD_LOCKS.get(name)
+        if lock is None:
+            lock = threading.RLock()
+            _PACKAGE_LOAD_LOCKS[name] = lock
+        return lock
+
+
+def _package_reference_parts(reference: str | None) -> tuple[str, str] | None:
+    """The module and function of a reserved ``package:<module>:<function>`` reference.
+
+    Every reference that starts ``package:`` and has exactly two colons is
+    reserved for package code, whether or not its parts are identifiers: the
+    two-colon form never resolved as an outside reference (the attribute name
+    would contain ``:``). ``package:<attribute>``, with one colon, is not a
+    package reference and keeps today's outside ``module:attribute`` path.
+    """
+    if not isinstance(reference, str) or not reference.startswith(_PACKAGE_REFERENCE_PREFIX):
+        return None
+    parts = reference.split(":")
+    if len(parts) != 3:
+        return None
+    return parts[1], parts[2]
+
+
+def _package_closure_code_file(build_path: Path | None, module: str) -> Path | None:
+    """The build's ``closure/code/<module>.py``, when ``module`` is one identifier."""
+    if build_path is None or not module.isidentifier():
+        return None
+    candidate = build_path / "closure" / "code" / f"{module}.py"
+    return candidate if candidate.is_file() else None
+
+
+def _package_declaration_entry(
+    build_path: Path | None, module: str, function: str
+) -> tuple[bool, Mapping[str, Any] | None]:
+    """The closure entry binding ``package:<module>:<function>``, read as YAML data.
+
+    The declaration is read from the build's ``closure/code/declarations.yaml``,
+    never from the editable package or the stored specification, and nothing is
+    imported or run. The first item says whether the file could be read: ``True``
+    when it is absent (which binds nothing) or reads as a mapping with a
+    ``functions`` list, and ``False`` when a present file cannot be read -- it
+    does not parse, is not a mapping, or carries no ``functions`` list. The
+    second is the one entry whose ``module`` and ``function`` equal the
+    reference's two parts, or ``None`` when no entry binds it.
+    """
+    if build_path is None:
+        return True, None
+    path = build_path / "closure" / "code" / "declarations.yaml"
+    if not path.exists():
+        return True, None
+    try:
+        document = yaml.safe_load(path.read_bytes())
+    except Exception:  # noqa: BLE001 - an unreadable declaration refuses nothing
+        return False, None
+    if not isinstance(document, Mapping):
+        return False, None
+    entries = document.get("functions")
+    if not isinstance(entries, list):
+        return False, None
+    for entry in entries:
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("module") == module
+            and entry.get("function") == function
+        ):
+            return True, entry
+    return True, None
+
+
+def _package_declaration_digest(build_path: Path | None, module: str, function: str) -> str | None:
+    """Digest of the one closure declaration entry that binds a package function.
+
+    The digest is the sha256 of ``canonical_json(entry)``, so it changes with the
+    declaration's content and not with its YAML formatting or comments, and an
+    edit to another function's entry leaves it alone. No entry, or a file that
+    cannot be read, has no digest.
+    """
+    _, entry = _package_declaration_entry(build_path, module, function)
+    if entry is None:
+        return None
+    return hashlib.sha256(canonical_json(entry).encode("utf-8")).hexdigest()
+
+
+def _package_source_digest(build_path: Path | None, module: str) -> str | None:
+    """Digest of a package module's closure file, or None when the build lacks it."""
+    code_file = _package_closure_code_file(build_path, module)
+    if code_file is None:
+        return None
+    return hashlib.sha256(code_file.read_bytes()).hexdigest()
+
+
+def _executor_code_source_digest(
+    reference: str,
+    build_path: Path | None = None,
+    *,
+    process_id: str | None = None,
+) -> str | None:
+    """Digest of the source a study-code reference names, outside or in the closure.
+
+    For a process the restored build's ``outside_code.json`` lists, the digest
+    is the one of the copy under ``outside_code/<process-id>/``: a listed
+    process never falls back to ``sys.path``, and an absent copy has no digest.
+    """
+    package = _package_reference_parts(reference)
+    if package is not None:
+        return _package_source_digest(build_path, package[0])
+    restored = _restored_outside_copy(build_path, process_id, reference)
+    if restored is not None:
+        return None if restored.located is None else _located_source_digest(restored.located)
+    return _module_source_digest(reference.partition(":")[0])
+
+
+class _ClosureSourceLoader(importlib.machinery.SourceFileLoader):
+    """Load a closure file's bytes without reading or writing a bytecode cache.
+
+    A compiled build's closure is immutable, and ``StudyCompiler._verify_closure``
+    refuses every member ``package_closure.json`` does not list. Python's source
+    loader writes ``closure/code/__pycache__/*.pyc`` when bytecode writing is
+    enabled, which would make the next verification of the build fail. Compiling
+    the bytes here keeps the closure exactly as compiled, without changing the
+    interpreter's global ``sys.dont_write_bytecode`` setting.
+    """
+
+    def get_code(self, fullname: str) -> Any:
+        source_path = self.get_filename(fullname)
+        return compile(self.get_data(source_path), source_path, "exec", dont_inherit=True)
+
+
+def _package_module_name(build_path: Path, module: str, reference: str) -> str:
+    """The package-unique module name: the closure digest makes differing code differ."""
+    build_manifest = json.loads((build_path / "build_manifest.json").read_text())
+    digest = str(build_manifest.get("package_closure_digest", ""))
+    if not digest:
+        # Without the digest, two arbitrary closure trees would share one name.
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot resolve package function reference "
+            f"'{reference}': the build records no package_closure_digest"
+        )
+    return f"genesis_package_{digest[:16]}_{module}"
+
+
+def _load_package_callable(build_path: Path | None, reference: str) -> Any:
+    """Resolve a ``package:<module>:<function>`` reference from the build's closure.
+
+    The module is loaded from ``closure/code/<module>.py`` by path, under a name
+    derived from the build's ``package_closure_digest``, so it neither comes from
+    the editable package nor shadows a module on ``sys.path``. A reference whose
+    parts are not identifiers, whose file the closure does not carry, or whose
+    attribute is absent or not callable is refused with ``EXECUTOR_UNAVAILABLE``.
+    """
+    package = _package_reference_parts(reference)
+    if package is None:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: '{reference}' is not a package:<module>:<function> reference"
+        )
+    module, function = package
+    if not module.isidentifier() or not function.isidentifier():
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: '{reference}' does not name a package "
+            "<module>:<function> of Python identifiers"
+        )
+    if build_path is None:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot resolve package function reference "
+            f"'{reference}': the run names no build to load it from"
+        )
+    code_file = _package_closure_code_file(build_path, module)
+    if code_file is None:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+            f"the build carries no closure/code/{module}.py"
+        )
+    name = _package_module_name(build_path, module, reference)
+    # The lock is held across the load and the attribute lookup: the module is
+    # registered before its top-level code runs, so another thread must wait
+    # rather than see a half-initialised module or execute the code again.
+    with _package_load_lock(name):
+        loaded = sys.modules.get(name)
+        if loaded is None:
+            loader = _ClosureSourceLoader(name, str(code_file))
+            spec = importlib.util.spec_from_file_location(name, code_file, loader=loader)
+            if spec is None or spec.loader is None:
+                raise ValueError(
+                    f"EXECUTOR_UNAVAILABLE: cannot load closure/code/{module}.py for '{reference}'"
+                )
+            loaded = importlib.util.module_from_spec(spec)
+            # Register before executing, and drop a partial module if its top-level
+            # code raises, so a failed load leaves no half-initialised entry behind.
+            sys.modules[name] = loaded
+            try:
+                spec.loader.exec_module(loaded)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+        try:
+            attribute = getattr(loaded, function)
+        except AttributeError as exc:
+            raise ValueError(
+                f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+                f"closure/code/{module}.py defines no '{function}'"
+            ) from exc
+        if not callable(attribute):
+            raise ValueError(
+                f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+                f"'{function}' in closure/code/{module}.py is not callable"
+            )
+        return attribute
+
+
+_RESTORED_OUTSIDE_RECORD = "outside_code.json"
+_RESTORED_OUTSIDE_MODULE_PREFIX = "genesis_outside_"
+
+
+class _RestoredOutsideCopy(NamedTuple):
+    """A listed process's restored outside copy and the digest its record names.
+
+    ``located`` is what ``_locate_module_source_in`` finds under
+    ``outside_code/<process-id>/``, or ``None`` when the copy is absent; the
+    process is then still listed, so nothing may fall back to ``sys.path``.
+    """
+
+    located: tuple[str, Path, list[Path]] | None
+    source_sha256: str | None
+
+
+def _restored_outside_record(build_path: Path, process_id: str) -> Mapping[str, Any] | None:
+    """The restored build's ``outside_code.json``, or ``None`` when it has none.
+
+    A present record that cannot be read as a JSON object of entries refuses
+    with ``EXECUTOR_UNAVAILABLE``: treating it as "nothing listed" would fall
+    back to ``sys.path`` for exactly the processes it was meant to pin.
+    """
+    path = build_path / _RESTORED_OUTSIDE_RECORD
+    if not path.is_file():
+        return None
+    root = f"outside_code/{process_id}"
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot read {_RESTORED_OUTSIDE_RECORD} for the "
+            f"restored copy under {root}/: {exc}"
+        ) from exc
+    if not isinstance(document, Mapping):
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: {_RESTORED_OUTSIDE_RECORD} for the restored copy "
+            f"under {root}/ is not an object of entries"
+        )
+    return document
+
+
+def _restored_outside_copy(
+    build_path: Path | None, process_id: str | None, reference: str | None
+) -> _RestoredOutsideCopy | None:
+    """The restored copy a listed process reads, or ``None`` when it is not listed.
+
+    A process is listed exactly when the build has ``outside_code.json``, the
+    record has an entry under its id, and its reference is an outside
+    ``module:attribute`` reference. The copy is the module or package the
+    reference names, located under the one root
+    ``outside_code/<process-id>/`` the way ``_locate_module_source`` locates it
+    on a ``sys.path`` entry. The entry's reference differing from the process's
+    reference, or nothing being found at the module path, makes the copy absent.
+    """
+    if build_path is None or not process_id or not reference:
+        return None
+    if _package_reference_parts(reference) is not None:
+        return None
+    record = _restored_outside_record(build_path, process_id)
+    if record is None:
+        return None
+    entry = record.get(str(process_id))
+    if entry is None:
+        return None
+    if not isinstance(entry, Mapping):
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: the {_RESTORED_OUTSIDE_RECORD} entry for "
+            f"'outside_code/{process_id}/' is not an object of entries"
+        )
+    recorded = entry.get("source_sha256")
+    source_sha256 = recorded if isinstance(recorded, str) else None
+    if entry.get("reference") != reference:
+        return _RestoredOutsideCopy(None, source_sha256)
+    root = build_path / "outside_code" / str(process_id)
+    located = _locate_module_source_in(root, reference.partition(":")[0])
+    return _RestoredOutsideCopy(located, source_sha256)
+
+
+def _restored_outside_module_name(reference: str, digest: str) -> str:
+    """``genesis_outside_<digest16>_<module>``: the copy loads under no plain name."""
+    module = reference.partition(":")[0].replace(".", "_")
+    return f"{_RESTORED_OUTSIDE_MODULE_PREFIX}{digest[:16]}_{module}"
+
+
+def _load_restored_outside_callable(
+    reference: str, process_id: str, restored: _RestoredOutsideCopy
+) -> Any:
+    """Resolve an outside reference from a restored build's own copy of it.
+
+    The copy is located before a byte is loaded and is hashed again from its
+    files: an absent copy, one whose digest differs from the record's
+    ``source_sha256``, and one whose record cannot be read are all refused with
+    ``EXECUTOR_UNAVAILABLE`` rather than replaced from ``sys.path``. The copy
+    then loads by path under ``genesis_outside_<digest16>_<module>`` -- a
+    package from its ``__init__.py`` with its own directory as the submodule
+    search location, and a dotted module from its one file -- once per name,
+    registering it before its top-level code runs and dropping it if that code
+    raises, exactly as ``_load_package_callable`` does for closure code.
+    """
+    root = f"outside_code/{process_id}"
+    located = restored.located
+    if located is None:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+            f"the restored build carries no {root}/ copy the record names"
+        )
+    digest = _located_source_digest(located)
+    if restored.source_sha256 is None or digest != restored.source_sha256:
+        raise ValueError(
+            f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+            f"the {root}/ copy does not match the source_sha256 its record names"
+        )
+    _module_name, _, attribute = reference.partition(":")
+    name = _restored_outside_module_name(reference, digest)
+    kind, target, _files = located
+    with _package_load_lock(name):
+        loaded = sys.modules.get(name)
+        if loaded is None:
+            if kind == "package":
+                spec = importlib.util.spec_from_file_location(
+                    name,
+                    target / "__init__.py",
+                    submodule_search_locations=[str(target)],
+                )
+            else:
+                spec = importlib.util.spec_from_file_location(name, target)
+            if spec is None or spec.loader is None:
+                raise ValueError(
+                    f"EXECUTOR_UNAVAILABLE: cannot load the {root}/ copy for '{reference}'"
+                )
+            loaded = importlib.util.module_from_spec(spec)
+            sys.modules[name] = loaded
+            try:
+                spec.loader.exec_module(loaded)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+        try:
+            loaded_attribute = getattr(loaded, attribute)
+        except AttributeError as exc:
+            raise ValueError(
+                f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+                f"the {root}/ copy defines no '{attribute}'"
+            ) from exc
+        if not callable(loaded_attribute):
+            raise ValueError(
+                f"EXECUTOR_UNAVAILABLE: cannot resolve function reference '{reference}': "
+                f"'{attribute}' in the {root}/ copy is not callable"
+            )
+        return loaded_attribute
+
+
+def _resolve_executor_callable(
+    reference: str | None, build_path: Path | None, *, process_id: str | None = None
+) -> Any:
+    """Resolve a process's study-code reference: package code from the closure,
+    a restored outside copy for a process ``outside_code.json`` lists, else outside."""
+    if _package_reference_parts(reference) is not None:
+        return _load_package_callable(build_path, str(reference))
+    restored = _restored_outside_copy(build_path, process_id, reference)
+    if restored is not None:
+        return _load_restored_outside_callable(str(reference), str(process_id), restored)
+    return _resolve_callable(reference)
+
+
+def _executor_code_identity(
+    processes: Iterable[Any], build_path: Path | None = None
+) -> dict[str, dict[str, Any]]:
     """Source identity of the study code a build's processes run.
 
     Computational and stochastic executors name ``module:attribute`` code that
@@ -910,9 +1311,17 @@ def _executor_code_identity(processes: Iterable[Any]) -> dict[str, dict[str, Any
     Each such process is recorded with the digest of the module file the
     reference names (modules that file imports are not covered). The module
     file is hashed, not wherever the attribute happens to be defined, so the
-    digest describes what the package points at. A reference that does not
-    resolve is recorded with no digest; the run then fails as it always did,
-    unless an override supplies the executor.
+    digest describes what the package points at.
+
+    A ``package:<module>:<function>`` reference names a file in the build's own
+    closure, so its digest is the sha256 of ``closure/code/<module>.py`` and the
+    build path locates it. When an entry of the closure's
+    ``code/declarations.yaml`` binds the reference, the record also carries
+    ``declaration_sha256``, the digest of that entry (see
+    ``_package_declaration_digest``). A reference that does not resolve is
+    recorded with no digest; the run then fails as it always did, unless an
+    override supplies the executor. Building the record never imports or runs
+    the code, and reading a declaration refuses nothing.
     """
     identity: dict[str, dict[str, Any]] = {}
     for process in processes:
@@ -922,11 +1331,155 @@ def _executor_code_identity(processes: Iterable[Any]) -> dict[str, dict[str, Any
         if not reference:
             continue
         try:
-            digest = _module_source_digest(reference.partition(":")[0])
+            digest = _executor_code_source_digest(
+                reference, build_path, process_id=str(process.get("id"))
+            )
         except Exception:  # noqa: BLE001 - a package must not break manifest building
             digest = None
-        identity[str(process.get("id"))] = {"reference": reference, "source_sha256": digest}
+        record: dict[str, Any] = {"reference": reference, "source_sha256": digest}
+        package = _package_reference_parts(reference)
+        if package is not None:
+            try:
+                declaration = _package_declaration_digest(build_path, *package)
+            except Exception:  # noqa: BLE001 - a package must not break manifest building
+                declaration = None
+            if declaration is not None:
+                record["declaration_sha256"] = declaration
+        identity[str(process.get("id"))] = record
     return identity
+
+
+def _used_extension_ids(build_path: Path | None) -> set[str]:
+    """The extension ids a build's ``processes.json`` binds.
+
+    Read only from the compiled build, so the manifest's extension record
+    describes what the run's processes name rather than what the workspace
+    happens to have registered. A build with no ``processes.json`` binds none.
+    """
+    if build_path is None:
+        return set()
+    processes_path = build_path / "processes.json"
+    if not processes_path.is_file():
+        return set()
+    processes = json.loads(processes_path.read_text())
+    used: set[str] = set()
+    for process in processes:
+        if not isinstance(process, Mapping):
+            continue
+        executor = process.get("executor")
+        if not isinstance(executor, Mapping):
+            continue
+        if executor.get("mode") != "extension":
+            continue
+        extension_ref = executor.get("extension_ref")
+        if isinstance(extension_ref, str) and extension_ref:
+            used.add(extension_ref)
+    return used
+
+
+def _changed_used_extensions(
+    manifest: Mapping[str, Any] | None,
+    used: set[str],
+    registry: ExtensionRegistry | None,
+) -> dict[str, str]:
+    """Used extensions whose frozen record no longer matches, by reason.
+
+    Only extensions both bound by the build (``used``, read from its
+    ``processes.json`` by ``_used_extension_ids``) and named in the frozen
+    ``manifest["extensions"]`` with a non-empty string ``integrity_hash`` are
+    compared. A record without the key -- a run frozen before #355 -- is not
+    compared, and an extension the record names but the build never bound is
+    not compared either, so a whole-registry record does not refuse a change to
+    an extension the run never used. Only the integrity hash is compared: the
+    version string does not pin code and may change alone.
+
+    Missing counts as changed: a used extension the registry no longer holds,
+    or a workspace with no registry at all, is refused by the same check.
+    """
+    if not isinstance(manifest, Mapping):
+        return {}
+    recorded = manifest.get("extensions")
+    if not isinstance(recorded, Mapping):
+        return {}
+    registered = (
+        {extension.id: extension for extension in registry.manifests()}
+        if registry is not None
+        else {}
+    )
+    changed: dict[str, str] = {}
+    for extension_id in sorted(used):
+        entry = recorded.get(extension_id)
+        if not isinstance(entry, Mapping):
+            continue
+        frozen_hash = entry.get("integrity_hash")
+        if not isinstance(frozen_hash, str) or not frozen_hash:
+            continue
+        extension = registered.get(extension_id)
+        if extension is None:
+            changed[extension_id] = "is no longer registered"
+        elif extension.integrity_hash != frozen_hash:
+            changed[extension_id] = "has changed"
+    return changed
+
+
+def _locate_module_source_in(root: Path, module_name: str) -> tuple[str, Path, list[Path]] | None:
+    """Locate a ``module:attribute`` reference's source under one root, importing nothing.
+
+    Returns ``("module", file, [file])`` for a module, and ``("package",
+    directory, files)`` for a package with an ``__init__.py``, whose files are
+    every ``*.py`` under it, sorted.
+    """
+    parts = module_name.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return None
+    target = root.joinpath(*parts)
+    if (target / "__init__.py").is_file():
+        files = sorted(path for path in target.rglob("*.py") if path.is_file())
+        return "package", target, files
+    module_file = target.with_suffix(".py")
+    if module_file.is_file():
+        return "module", module_file, [module_file]
+    return None
+
+
+def _locate_module_source(module_name: str) -> tuple[str, Path, list[Path]] | None:
+    """Locate the file or package a ``module:attribute`` reference names.
+
+    Walks ``sys.path`` without importing anything, because importing runs code.
+    Returns ``("module", file, [file])`` for a module, and ``("package",
+    directory, files)`` for a package with an ``__init__.py``, whose files are
+    every ``*.py`` under it, sorted.
+    """
+    for entry in sys.path:
+        located = _locate_module_source_in(Path(entry or "."), module_name)
+        if located is not None:
+            return located
+    return None
+
+
+def _located_source_contents(located: tuple[str, Path, list[Path]]) -> list[tuple[Path, bytes]]:
+    """Read each located file once, in the order the digest covers it."""
+    return [(path, path.read_bytes()) for path in located[2]]
+
+
+def _located_source_digest_from(
+    located: tuple[str, Path, list[Path]], contents: list[tuple[Path, bytes]]
+) -> str:
+    """The digest ``_module_source_digest`` computes over already-read source."""
+    kind, target, _files = located
+    if kind == "module":
+        return hashlib.sha256(contents[0][1]).hexdigest()
+    digest = hashlib.sha256()
+    for path, content in contents:
+        digest.update(str(path.relative_to(target)).encode())
+        digest.update(b"\0")
+        digest.update(content)
+    return digest.hexdigest()
+
+
+def _located_source_digest(located: tuple[str, Path, list[Path]]) -> str:
+    """The digest ``_module_source_digest`` computes over located source."""
+    return _located_source_digest_from(located, _located_source_contents(located))
 
 
 def _module_source_digest(module_name: str) -> str | None:
@@ -942,32 +1495,421 @@ def _module_source_digest(module_name: str) -> str | None:
     actually defines the executor unpinned: editing it changed no digest, and a
     resumed run or a replay was accepted under different rules.
     """
-    import sys
+    located = _locate_module_source(module_name)
+    return None if located is None else _located_source_digest(located)
 
-    parts = module_name.split(".")
-    if not all(part.isidentifier() for part in parts):
-        return None
-    for entry in sys.path:
-        root = Path(entry or ".")
-        target = root.joinpath(*parts)
-        if (target / "__init__.py").is_file():
-            files = sorted(path for path in target.rglob("*.py") if path.is_file())
-            digest = hashlib.sha256()
-            for path in files:
-                digest.update(str(path.relative_to(target)).encode())
-                digest.update(b"\0")
-                digest.update(path.read_bytes())
-            return digest.hexdigest()
-        module_file = target.with_suffix(".py")
-        if module_file.is_file():
-            return hashlib.sha256(module_file.read_bytes()).hexdigest()
-    return None
+
+def _is_clean_process_segment(process_id: str) -> bool:
+    """Whether a process id is one safe path segment for ``code/outside/``."""
+    return (
+        bool(process_id)
+        and "/" not in process_id
+        and "\\" not in process_id
+        and process_id
+        not in {
+            ".",
+            "..",
+        }
+    )
+
+
+def _write_outside_code_copy(
+    destination: Path,
+    process_id: str,
+    module_name: str,
+    located: tuple[str, Path, list[Path]],
+    contents: list[tuple[Path, bytes]],
+) -> list[str]:
+    """Write a carried outside copy under ``code/outside/<process-id>/``.
+
+    A module is written at its one file, and a package with every ``*.py`` under
+    it at its relative path, so a re-export writes the same layout a first
+    export does. The bytes written are the ones whose digest was checked.
+    """
+    kind, target, _files = located
+    module_base = Path(*module_name.split("."))
+    copies: list[tuple[str, bytes]] = []
+    if kind == "module":
+        copies.append((module_base.with_suffix(".py").as_posix(), contents[0][1]))
+    else:
+        for path, content in contents:
+            relative = (module_base / path.relative_to(target)).as_posix()
+            copies.append((relative, content))
+    paths: list[str] = []
+    for relative, content in copies:
+        target_path = destination / "code" / "outside" / process_id / relative
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(content)
+        paths.append(target_path.relative_to(destination).as_posix())
+    return sorted(paths)
+
+
+def _bundle_study_code_entry(
+    process_id: str,
+    record: Mapping[str, Any],
+    destination: Path,
+    build_path: Path | None = None,
+) -> dict[str, Any]:
+    """One reproducibility bundle's record of a process's study code.
+
+    A package entry only says ``carried`` when the bundle's closure copy hashes
+    to the run's recorded digest. An outside entry for a process the restored
+    build's ``outside_code.json`` lists reads only that build's restored copy:
+    an absent copy is ``not_located`` and a changed one ``digest_differs``,
+    never a replacement from ``sys.path``. Every other outside entry is located
+    on ``sys.path`` the way ``_module_source_digest`` locates it. In both cases
+    its bytes are copied only when their digest equals the recorded
+    ``source_sha256``. Nothing is imported or executed, and a copy that cannot
+    be shown to match is named missing.
+    """
+    reference = record.get("reference")
+    source_sha256 = record.get("source_sha256")
+    entry: dict[str, Any] = {"reference": reference, "source_sha256": source_sha256}
+    package = _package_reference_parts(reference if isinstance(reference, str) else None)
+    if package is not None:
+        entry["location"] = "package"
+        module = package[0]
+        relative = f"package/code/{module}.py" if module.isidentifier() else None
+        copy = destination / relative if relative is not None else None
+        if copy is not None and copy.is_file():
+            if _file_digest(copy) == source_sha256:
+                entry["status"] = "carried"
+                entry["paths"] = [relative]
+                return entry
+            entry["status"] = "missing"
+            entry["reason"] = "digest_differs"
+            return entry
+        entry["status"] = "missing"
+        entry["reason"] = "not_located"
+        return entry
+    entry["location"] = "outside"
+    if not _is_clean_process_segment(process_id):
+        entry["status"] = "missing"
+        entry["reason"] = "unsafe_path"
+        return entry
+    if not source_sha256:
+        entry["status"] = "missing"
+        entry["reason"] = "not_recorded"
+        return entry
+    module_name = (reference if isinstance(reference, str) else "").partition(":")[0]
+    # A process the restored build's record lists is read only from the copy
+    # under outside_code/<process-id>/; only an unlisted process (or a build
+    # without the record, as every compiled build is) reaches sys.path. Asking
+    # the record first also keeps an unreadable record a refusal rather than a
+    # silent fallback for exactly the processes it was meant to pin.
+    restored = _restored_outside_copy(
+        build_path, process_id, reference if isinstance(reference, str) else None
+    )
+    if restored is not None:
+        located = restored.located
+        if located is None:
+            entry["status"] = "missing"
+            entry["reason"] = "not_located"
+            return entry
+        # Read each file once: the digest is computed over the same bytes that
+        # are written, so a change between the two cannot make a carried copy
+        # differ from the run's recorded digest.
+        contents = _located_source_contents(located)
+        if _located_source_digest_from(located, contents) != source_sha256:
+            entry["status"] = "missing"
+            entry["reason"] = "digest_differs"
+            return entry
+        entry["status"] = "carried"
+        entry["paths"] = _write_outside_code_copy(
+            destination, process_id, module_name, located, contents
+        )
+        return entry
+    located = _locate_module_source(module_name)
+    if located is None:
+        entry["status"] = "missing"
+        entry["reason"] = "not_located"
+        return entry
+    # Read each file once: the digest is computed over the same bytes that are
+    # written, so a change between the two cannot make a carried copy differ
+    # from the run's recorded digest.
+    contents = _located_source_contents(located)
+    if _located_source_digest_from(located, contents) != source_sha256:
+        entry["status"] = "missing"
+        entry["reason"] = "digest_differs"
+        return entry
+    entry["status"] = "carried"
+    entry["paths"] = _write_outside_code_copy(
+        destination, process_id, module_name, located, contents
+    )
+    return entry
+
+
+def _bundle_executor_code_record(
+    manifest: Mapping[str, Any], destination: Path, build_path: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """The bundle manifest's record of every entry of the run's study code."""
+    identity = manifest.get("executor_code")
+    if not isinstance(identity, Mapping) or not identity:
+        return {}
+    record: dict[str, dict[str, Any]] = {}
+    for process_id, entry in identity.items():
+        source = entry if isinstance(entry, Mapping) else {}
+        record[str(process_id)] = _bundle_study_code_entry(
+            str(process_id), source, destination, build_path
+        )
+    return record
+
+
+_MISSING_CODE_REASONS = frozenset({"not_recorded", "not_located", "digest_differs", "unsafe_path"})
+
+
+def _refuse_code_mismatch(text: str) -> NoReturn:
+    raise ValueError(f"IMPORT_CODE_MISMATCH: {text}")
+
+
+def _validate_bundle_executor_code(
+    bundle_manifest: Mapping[str, Any], run_manifest: Mapping[str, Any], source_path: Path
+) -> None:
+    """Check a bundle's study-code record against the run it claims to carry.
+
+    A record that is present is validated whole: every run entry must appear,
+    every record entry must name a run entry, and every carried copy must match
+    the run's recorded ``source_sha256`` at the layout its reference names. No
+    study code is imported or executed. A bundle with no record is not checked
+    here, so older bundles import as they did.
+    """
+    if "executor_code" not in bundle_manifest:
+        return
+    record = bundle_manifest.get("executor_code")
+    identity = run_manifest.get("executor_code")
+    if not isinstance(identity, Mapping):
+        _refuse_code_mismatch("the run manifest's executor_code is not a mapping")
+    if not isinstance(record, Mapping):
+        _refuse_code_mismatch("the bundle manifest's executor_code record is not a mapping")
+    unknown = sorted(str(key) for key in set(record) - set(identity))
+    if unknown:
+        _refuse_code_mismatch(
+            f"the record names process '{unknown[0]}' that the run manifest's executor_code lacks"
+        )
+    absent = sorted(str(key) for key in set(identity) - set(record))
+    if absent:
+        _refuse_code_mismatch(
+            f"the record has no entry for process '{absent[0]}' of the run manifest"
+        )
+    named_paths: set[str] = set()
+    outside_root = source_path / "code" / "outside"
+    for key, entry in record.items():
+        process_id = str(key)
+        source = identity.get(key)
+        if not isinstance(entry, Mapping):
+            _refuse_code_mismatch(f"the record entry for process '{process_id}' is not a mapping")
+        if not isinstance(source, Mapping):
+            _refuse_code_mismatch(
+                f"the run manifest's executor_code entry for '{process_id}' is not a mapping"
+            )
+        for field in ("reference", "source_sha256", "location", "status"):
+            if field not in entry:
+                _refuse_code_mismatch(
+                    f"the record entry for process '{process_id}' lacks '{field}'"
+                )
+        if entry["reference"] != source.get("reference"):
+            _refuse_code_mismatch(
+                f"process '{process_id}' records a reference the run manifest does not"
+            )
+        if entry["source_sha256"] != source.get("source_sha256"):
+            _refuse_code_mismatch(
+                f"process '{process_id}' records a source_sha256 the run manifest does not"
+            )
+        status = entry["status"]
+        location = entry["location"]
+        if not isinstance(status, str) or status not in {"carried", "missing"}:
+            _refuse_code_mismatch(f"process '{process_id}' has unknown status {status!r}")
+        if not isinstance(location, str) or location not in {"package", "outside"}:
+            _refuse_code_mismatch(f"process '{process_id}' has unknown location {location!r}")
+        reference = entry["reference"]
+        package_parts = _package_reference_parts(reference if isinstance(reference, str) else None)
+        is_package = package_parts is not None
+        expected_location = "package" if is_package else "outside"
+        if location != expected_location:
+            _refuse_code_mismatch(
+                f"process '{process_id}' is recorded as {location} but its reference is "
+                f"{expected_location} code"
+            )
+        paths = entry.get("paths")
+        if status == "carried":
+            if not isinstance(paths, list) or not paths:
+                _refuse_code_mismatch(f"carried process '{process_id}' names no paths")
+            if len({str(path) for path in paths}) != len(paths):
+                _refuse_code_mismatch(f"process '{process_id}' names a path twice")
+            for path in paths:
+                if not isinstance(path, str) or not _is_contained_relative(path):
+                    _refuse_code_mismatch(f"process '{process_id}' names unsafe path '{path}'")
+            if package_parts is not None:
+                module = package_parts[0]
+                if not module.isidentifier():
+                    _refuse_code_mismatch(
+                        f"process '{process_id}' names a package reference that is "
+                        "not an identifier"
+                    )
+                expected = f"package/code/{module}.py"
+                if paths != [expected]:
+                    _refuse_code_mismatch(
+                        f"package process '{process_id}' does not name '{expected}'"
+                    )
+                if not (source_path / expected).is_file():
+                    _refuse_code_mismatch(
+                        f"package process '{process_id}' has no carried copy '{expected}'"
+                    )
+                if _file_digest(source_path / expected) != entry["source_sha256"]:
+                    _refuse_code_mismatch(
+                        f"package process '{process_id}' copy '{expected}' fails its "
+                        "recorded source_sha256"
+                    )
+                named_paths.add(expected)
+            else:
+                if not _is_clean_process_segment(process_id):
+                    _refuse_code_mismatch(
+                        f"outside process '{process_id}' is not one clean path segment"
+                    )
+                module_name = str(reference).partition(":")[0]
+                parts = module_name.split(".")
+                if not all(part.isidentifier() for part in parts):
+                    _refuse_code_mismatch(
+                        f"outside process '{process_id}' names a reference that is not a module"
+                    )
+                process_root = f"code/outside/{process_id}/"
+                module_path = "/".join(parts) + ".py"
+                exact = process_root + module_path
+                package_prefix = process_root + "/".join(parts) + "/"
+                strings = [str(path) for path in paths]
+                if strings == [exact]:
+                    copy = source_path / exact
+                    if not copy.is_file():
+                        _refuse_code_mismatch(
+                            f"outside process '{process_id}' has no carried copy '{exact}'"
+                        )
+                    if _file_digest(copy) != entry["source_sha256"]:
+                        _refuse_code_mismatch(
+                            f"outside process '{process_id}' copy '{exact}' fails its "
+                            "recorded source_sha256"
+                        )
+                    named_paths.add(exact)
+                elif all(path.startswith(package_prefix) for path in strings):
+                    digest = hashlib.sha256()
+                    for path in sorted(strings):
+                        copy = source_path / path
+                        if not copy.is_file():
+                            _refuse_code_mismatch(
+                                f"outside process '{process_id}' has no carried copy '{path}'"
+                            )
+                        relative = path[len(package_prefix) :]
+                        if not relative:
+                            _refuse_code_mismatch(
+                                f"outside process '{process_id}' names an empty package path"
+                            )
+                        digest.update(relative.encode())
+                        digest.update(b"\0")
+                        digest.update(copy.read_bytes())
+                        named_paths.add(path)
+                    if digest.hexdigest() != entry["source_sha256"]:
+                        _refuse_code_mismatch(
+                            f"outside package process '{process_id}' does not match its "
+                            "recorded source_sha256 at the layout of its reference"
+                        )
+                else:
+                    _refuse_code_mismatch(
+                        f"outside process '{process_id}' names a path outside the layout "
+                        f"of its reference: {', '.join(strings[:3])}"
+                    )
+        else:
+            if "paths" in entry:
+                _refuse_code_mismatch(f"missing process '{process_id}' names paths")
+            reason = entry.get("reason")
+            if not isinstance(reason, str) or reason not in _MISSING_CODE_REASONS:
+                _refuse_code_mismatch(
+                    f"missing process '{process_id}' has unknown reason {reason!r}"
+                )
+    if outside_root.is_dir():
+        for path in sorted(outside_root.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(source_path).as_posix()
+            if relative not in named_paths:
+                _refuse_code_mismatch(
+                    f"bundle carries code file '{relative}' that no carried record names"
+                )
+
+
+def _restore_bundle_outside_code(
+    source_path: Path, build_dir: Path, bundle_manifest: Mapping[str, Any] | None
+) -> None:
+    """Restore a bundle's verified outside copies into the reconstructed build.
+
+    Each carried ``outside`` entry of the bundle's ``executor_code`` record is
+    copied from ``code/outside/<process-id>/`` to
+    ``outside_code/<process-id>/`` at the same relative layout, and a
+    ``outside_code.json`` record names the reference, the run's
+    ``source_sha256`` and the sorted build-relative paths written. Nothing is
+    imported or executed. A bundle with no record, or with only ``missing`` and
+    package entries, restores nothing and writes no record.
+    """
+    if not isinstance(bundle_manifest, Mapping):
+        return
+    identity = bundle_manifest.get("executor_code")
+    if not isinstance(identity, Mapping):
+        return
+    record: dict[str, dict[str, Any]] = {}
+    for key, entry in identity.items():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("status") != "carried" or entry.get("location") != "outside":
+            continue
+        process_id = str(key)
+        reference = entry.get("reference")
+        source_sha256 = entry.get("source_sha256")
+        paths = entry.get("paths")
+        if (
+            not isinstance(reference, str)
+            or not isinstance(source_sha256, str)
+            or not isinstance(paths, list)
+        ):
+            raise ValueError(
+                f"IMPORT_BUILD: outside process '{process_id}' has an incomplete record"
+            )
+        process_root = f"code/outside/{process_id}/"
+        restored: list[str] = []
+        for path in paths:
+            if not isinstance(path, str) or not path.startswith(process_root):
+                raise ValueError(
+                    f"IMPORT_BUILD: outside process '{process_id}' names a path outside its layout"
+                )
+            relative = path[len(process_root) :]
+            if not _is_contained_relative(relative):
+                raise ValueError(f"IMPORT_BUILD: unsafe outside code path '{path}'")
+            # Read the member once and write those exact bytes: the import check
+            # verified this file against the run's recorded source_sha256.
+            content = (source_path / path).read_bytes()
+            target = build_dir / "outside_code" / process_id / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            restored.append(target.relative_to(build_dir).as_posix())
+        if restored:
+            record[process_id] = {
+                "reference": reference,
+                "source_sha256": source_sha256,
+                "paths": sorted(restored),
+            }
+    if not record:
+        return
+    (build_dir / "outside_code.json").write_text(
+        json.dumps(record, sort_keys=True, indent=2) + "\n"
+    )
 
 
 def _changed_executor_code(
     frozen: Mapping[str, Any], current: Mapping[str, Mapping[str, Any]]
 ) -> list[str]:
-    """Processes whose frozen, resolved study code no longer matches."""
+    """Processes whose frozen, resolved study code no longer matches.
+
+    The declaration is compared only when the frozen record carries
+    ``declaration_sha256``: a run frozen before declarations were recorded keeps
+    resuming and replaying as it did, whatever the closure's declarations say.
+    """
     changed: list[str] = []
     for process_id, record in frozen.items():
         if not isinstance(record, Mapping) or not record.get("source_sha256"):
@@ -977,9 +1919,154 @@ def _changed_executor_code(
             now is None
             or now.get("reference") != record.get("reference")
             or now.get("source_sha256") != record.get("source_sha256")
+            or (
+                record.get("declaration_sha256") is not None
+                and now.get("declaration_sha256") != record.get("declaration_sha256")
+            )
         ):
             changed.append(str(process_id))
     return sorted(changed)
+
+
+def _marked_process_ids(processes: Iterable[Any]) -> list[str]:
+    """Sorted ids of the build's deterministic processes supplied at run time.
+
+    Compile accepts such a process only with ``supplied_at_run_time: true``, and
+    only on ``deterministic``. The build's ``processes.json`` is the record the
+    run-start check and the replay child both read, so no compile or build
+    change is needed to find them.
+    """
+    marked: list[str] = []
+    for process in processes:
+        if not isinstance(process, Mapping):
+            continue
+        executor = process.get("executor")
+        if (
+            isinstance(executor, Mapping)
+            and executor.get("mode") == "deterministic"
+            and executor.get("supplied_at_run_time")
+        ):
+            marked.append(str(process.get("id")))
+    return sorted(marked)
+
+
+_OUTSIDE_CODE_LABELS: dict[str, Any] = {
+    "outside_code": True,
+    "opaque": True,
+    "supplied_by_caller": False,
+    "effects_checked": False,
+}
+_UNKNOWN_PACKAGE_CODE_LABELS: dict[str, Any] = {
+    "outside_code": False,
+    "opaque": "unknown",
+    "supplied_by_caller": False,
+    "effects_checked": False,
+}
+_UNDECLARED_PACKAGE_CODE_LABELS: dict[str, Any] = {
+    "outside_code": False,
+    "opaque": True,
+    "supplied_by_caller": False,
+    "effects_checked": False,
+}
+_DECLARED_PACKAGE_CODE_LABELS: dict[str, Any] = {
+    "outside_code": False,
+    "opaque": False,
+    "supplied_by_caller": False,
+    "effects_checked": True,
+}
+_CALLER_CODE_LABELS: dict[str, Any] = {
+    "outside_code": False,
+    "opaque": True,
+    "supplied_by_caller": True,
+    "effects_checked": False,
+}
+
+
+def _process_code_labels(
+    processes: Iterable[Any], build_path: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """The labels a run manifest states for each process whose code is study code.
+
+    A process qualifies when it has an ``executor_code`` entry -- a
+    computational or stochastic process with a non-empty reference -- or is a
+    ``deterministic`` process the build marks ``supplied_at_run_time: true``.
+    An outside ``module:attribute`` reference is code outside the package, and
+    no package declaration can name it, so it is opaque. A
+    ``package:<module>:<function>`` reference is package code: an entry of the
+    build's ``closure/code/declarations.yaml`` that binds it makes it declared
+    and not opaque, no binding entry makes it opaque, and a file that cannot be
+    read leaves ``opaque`` ``"unknown"`` rather than a guess. A marked process is
+    supplied by the caller and opaque.
+
+    ``effects_checked`` states whether the run's runtime applies the declared
+    ``writes`` to every result it commits for the process: ``True`` exactly for
+    declared package code, because that is the one case in which a binding entry
+    was read. It is ``False`` for outside code, undeclared package code,
+    caller-supplied code and an unreadable declarations file. A manifest
+    attached before this slice keeps its three-key entries; an absent
+    ``effects_checked`` means "not stated", never ``true`` or ``false``.
+
+    The labels are read from the build alone: the declaration is YAML data, so
+    nothing is imported, resolved or hashed, and nothing is refused. A reference
+    is classified from its text with the same ``_package_reference_parts`` test
+    the loader uses.
+    """
+    records = [process for process in processes if isinstance(process, Mapping)]
+    marked = set(_marked_process_ids(records))
+    labels: dict[str, dict[str, Any]] = {}
+    for process in records:
+        process_id = str(process.get("id"))
+        reference = executor_code_reference(process)
+        if not reference:
+            if process_id in marked:
+                labels[process_id] = dict(_CALLER_CODE_LABELS)
+            continue
+        package = _package_reference_parts(reference)
+        if package is None:
+            labels[process_id] = dict(_OUTSIDE_CODE_LABELS)
+            continue
+        readable, entry = _package_declaration_entry(build_path, *package)
+        if not readable:
+            labels[process_id] = dict(_UNKNOWN_PACKAGE_CODE_LABELS)
+        elif entry is not None:
+            labels[process_id] = dict(_DECLARED_PACKAGE_CODE_LABELS)
+        else:
+            labels[process_id] = dict(_UNDECLARED_PACKAGE_CODE_LABELS)
+    return labels
+
+
+def _declared_package_writes(
+    processes: Iterable[Any], build_path: Path | None = None
+) -> dict[str, Mapping[str, Any]]:
+    """The ``writes`` each declaration-bound process's entry names, read as YAML data.
+
+    A process is checked at run time exactly when an entry of the build's
+    ``closure/code/declarations.yaml`` binds its ``package:<module>:<function>``
+    reference -- the same lookup ``_process_code_labels`` makes, from the same
+    build and without importing or running anything. A bound entry with no
+    ``writes``, or with a non-mapping ``writes``, states that the function writes
+    nothing, so it is recorded as an empty mapping and admits no effect. Outside
+    code, undeclared package code and an unreadable declarations file are left
+    out, and the runtime does not check them.
+    """
+    declared: dict[str, Mapping[str, Any]] = {}
+    if build_path is None:
+        return declared
+    for process in processes:
+        if not isinstance(process, Mapping):
+            continue
+        reference = executor_code_reference(process)
+        if not reference:
+            continue
+        package = _package_reference_parts(reference)
+        if package is None:
+            continue
+        readable, entry = _package_declaration_entry(build_path, *package)
+        if not readable or entry is None:
+            continue
+        writes = entry.get("writes")
+        declared[str(process.get("id"))] = writes if isinstance(writes, Mapping) else {}
+    return declared
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -1481,6 +2568,54 @@ class _FrozenPrefixGuard:
         return self._fallback.execute(invocation)
 
 
+class _ConformanceExecutor:
+    """Record one declaration-bound executor's calls without changing them.
+
+    The wrapper calls the wrapped ``execute`` exactly once and puts the same
+    result back, or re-raises the same exception, so a watched run behaves as an
+    unwatched one. The entry is appended before the call so the list keeps the
+    order in which the calls were made; its result or error is filled in before
+    the runtime's effect check runs.
+    """
+
+    def __init__(
+        self,
+        executor: Any,
+        *,
+        calls: list[dict[str, Any]],
+        process_id: str,
+        declaration_id: str,
+        reference: str,
+    ):
+        self._executor = executor
+        self._calls = calls
+        self.process_id = process_id
+        self.declaration_id = declaration_id
+        self.reference = reference
+
+    def execute(self, invocation: ProcessInvocation) -> Any:
+        entry: dict[str, Any] = {
+            "process_id": self.process_id,
+            "declaration_id": self.declaration_id,
+            "reference": self.reference,
+            "phase": invocation.phase,
+            "actor_ids": tuple(invocation.actor_ids or ()),
+            "invocation_id": str(invocation.invocation_id),
+            "invocation": invocation,
+            "executor": self._executor,
+            "result": None,
+            "error": None,
+        }
+        self._calls.append(entry)
+        try:
+            result = self._executor.execute(invocation)
+        except BaseException as exc:
+            entry["error"] = exc
+            raise
+        entry["result"] = result
+        return result
+
+
 class _RecordedExecutor:
     """Replay substitution: returns recorded outputs without a provider call.
 
@@ -1536,6 +2671,20 @@ class _RecordedExecutor:
             source_run_id=self.source_run_id,
             process_id=self.process_id,
         )
+
+
+def _replay_resume_refusal(child_id: str, source_id: str, cause: str) -> str:
+    """The one message a replay child that cannot continue as a replay gets.
+
+    It names the child and its source and says how to make it resumable again,
+    because the child keeps its status: restoring or importing the source and
+    resuming once more is the recovery, not starting over.
+    """
+    return (
+        f"REPLAY_RESUME_REFUSED: replay child '{child_id}' of run '{source_id}' "
+        f"cannot continue as a replay: {cause}; restore or import run '{source_id}' "
+        "and resume it again, or start a new replay of a run in this workspace"
+    )
 
 
 def _origin(url: Any) -> tuple[str, str, int | None]:
@@ -1675,6 +2824,381 @@ def workspace_model_profile_warnings(
     return model_profile_warnings(profiles, models, processes)
 
 
+def run_estimated_cost_summary(
+    events: Iterable[Mapping[str, Any]], executions: Iterable[Any]
+) -> dict[str, Any]:
+    """Sum a run's estimated cost and count what was unpriced or of unknown cost.
+
+    A model-call event is one whose ``metadata`` is a mapping whose ``usage`` is
+    a mapping; its price is the ``estimated_cost`` beside them. One that carries
+    no numeric price (``bool`` is not a number here) is counted as unpriced.
+    Each execution entry's ``discarded_calls`` is read by the rule #211 wrote:
+    an entry that predates its keys, or one it cannot check, counts all its
+    calls as unknown; only a well-formed one adds its priced cost to the total.
+
+    ``total`` is ``None`` when nothing was priced, so a priced zero stays
+    distinguishable from no price at all. Nothing here raises on a record's
+    contents, and the events are consumed once, as they are read.
+    """
+    total: float | None = None
+    priced_results = 0
+    unpriced_results = 0
+    discarded_priced = 0
+    discarded_unpriced = 0
+    discarded_unknown = 0
+
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        metadata = event.get("metadata")
+        if not isinstance(metadata, Mapping) or not isinstance(metadata.get("usage"), Mapping):
+            continue
+        cost = metadata.get("estimated_cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            priced_results += 1
+            total = cost if total is None else total + cost
+        else:
+            unpriced_results += 1
+
+    for entry in executions:
+        if not isinstance(entry, Mapping):
+            continue
+        discarded = entry.get("discarded_calls")
+        if not isinstance(discarded, Mapping):
+            continue
+        calls = discarded.get("calls")
+        if not isinstance(calls, int) or isinstance(calls, bool) or calls < 0:
+            continue
+        priced = discarded.get("priced")
+        unpriced = discarded.get("unpriced")
+        estimated = discarded.get("estimated_cost")
+        if (
+            isinstance(priced, int)
+            and not isinstance(priced, bool)
+            and priced >= 0
+            and isinstance(unpriced, int)
+            and not isinstance(unpriced, bool)
+            and unpriced >= 0
+            and isinstance(estimated, (int, float))
+            and not isinstance(estimated, bool)
+            and priced + unpriced <= calls
+        ):
+            discarded_priced += priced
+            discarded_unpriced += unpriced
+            discarded_unknown += calls - priced - unpriced
+            total = estimated if total is None else total + estimated
+        else:
+            discarded_unknown += calls
+
+    return {
+        "total": total,
+        "priced_results": priced_results,
+        "unpriced_results": unpriced_results,
+        "discarded_priced": discarded_priced,
+        "discarded_unpriced": discarded_unpriced,
+        "discarded_unknown": discarded_unknown,
+        "incomplete": unpriced_results + discarded_unpriced + discarded_unknown > 0,
+    }
+
+
+# ---- a full replay's result comparison (Issue #333, note T6, d124) ----------
+
+# Engine row fields naming the run that made the row (T6, criterion 6). Only
+# these are reduced; every other value, study data included, is compared as
+# stored.
+_REPLAY_IDENTITY_FIELDS = (
+    "artifact_id",
+    "event_id",
+    "invocation_id",
+    "instance_id",
+    "producer_event",
+)
+_REPLAY_IDENTITY_LIST_FIELDS = ("lineage", "parent_events", "input_refs")
+
+
+class _ReplaySurfaceUnreadable(Exception):
+    """A surface the comparison could not read, with the side that failed."""
+
+    def __init__(self, surface: str, side: str, error: str):
+        super().__init__(error)
+        self.surface = surface
+        self.side = side
+        self.error = error
+
+
+def _replay_canonical(value: Any) -> str:
+    """Canonical JSON, so projections and rows compare and sort deterministically."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+_CONFORMANCE_COMPARED_FIELDS: tuple[str, ...] = (
+    "status",
+    "outputs",
+    "state_effects",
+    "events",
+    "scheduling_effects",
+)
+_CONFORMANCE_NOT_COMPARED_FIELDS: tuple[str, ...] = ("metadata",)
+
+
+def _conformance_canonical(value: Any) -> dict[str, Any]:
+    """The canonical form of one captured call's result or raised exception.
+
+    A ``ProcessResult`` -- or a mapping, which an executor returns as one -- is
+    reduced to the five compared fields, each the SHA-256 hex digest of its
+    canonical plain value. ``metadata`` is not compared: the runtime adds to it,
+    and it is not committed as state, outcome or dataset. An exception is
+    reduced to its type name and message. Two calls agree exactly when their
+    canonical forms are equal.
+    """
+    if isinstance(value, BaseException):
+        return {"exception": type(value).__name__, "message": str(value)}
+    if isinstance(value, Mapping):
+        value = ProcessResult(outputs=value)
+    return {
+        name: hashlib.sha256(_replay_canonical(_plain(getattr(value, name))).encode()).hexdigest()
+        for name in _CONFORMANCE_COMPARED_FIELDS
+    }
+
+
+def _conformance_differing_fields(first: Mapping[str, Any], second: Mapping[str, Any]) -> list[str]:
+    """The compared fields on which two canonical forms disagree.
+
+    An exception form names no compared field, so any difference involving one
+    is reported as ``["exception"]``: an exception never agrees with a result,
+    and two exceptions agree only when both type and message agree.
+    """
+    exception_form = {"exception", "message"}
+    if set(first) == exception_form or set(second) == exception_form:
+        return [] if first == second else ["exception"]
+    return [name for name in _CONFORMANCE_COMPARED_FIELDS if first[name] != second[name]]
+
+
+def _conformance_failed_by(child: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The child's last execution's ``failed_by`` reason, when it recorded one.
+
+    A fresh conformance child has one execution; on a resumed child the last
+    execution is the one that settled it, which is the reason it stopped.
+    """
+    executions = child.get("executions") or []
+    if not executions:
+        return None
+    last = executions[-1]
+    failed_by = last.get("failed_by") if isinstance(last, Mapping) else None
+    return failed_by if isinstance(failed_by, Mapping) else None
+
+
+def _conformance_status(
+    child: Mapping[str, Any], functions: list[dict[str, Any]]
+) -> tuple[str, str | None]:
+    """The Issue's ordered status table, read top to bottom.
+
+    Row 1 (a called function disagreed) is read before row 2 (the child's replay
+    mismatched), which is read before row 3 (the replay was not comparable, or
+    the child settled without one), row 4 (a declaration-bound process was never
+    called) and row 5 (conforms). Only row 5 returns ``conforms``.
+    """
+    if any(entry.get("disagreed") for entry in functions):
+        return "does_not_conform", "function_disagreed"
+    result = child.get("replay_result")
+    if isinstance(result, Mapping) and result.get("status") == "mismatched":
+        return "does_not_conform", "replay_mismatched"
+    child_status = str(child.get("status"))
+    failed_by = _conformance_failed_by(child)
+    settled_mismatch = (
+        child_status == "failed"
+        and isinstance(failed_by, Mapping)
+        and failed_by.get("kind") == _REPLAY_RESULT_MISMATCH
+    )
+    if (
+        (isinstance(result, Mapping) and result.get("status") == "not_comparable")
+        or result is None
+        or not (child_status == "completed" or settled_mismatch)
+    ):
+        return "incomplete", "replay_not_comparable"
+    if any(entry.get("calls") == 0 for entry in functions):
+        return "incomplete", "function_not_called"
+    return "conforms", None
+
+
+def _replay_reduce_identity(
+    value: Any,
+    identity: str,
+    catalog_ids: tuple[str, ...],
+    own_catalog_id: str | None = None,
+) -> Any:
+    """Reduce one engine id by its known format, using that side's identity.
+
+    The three formats are the engine's own (``_invocation_id_for`` and the
+    artifact stores): run-id first for an invocation, event or attempt artifact;
+    catalog id first for a declared artifact instance; otherwise the value is
+    compared as it is. Only engine identity fields reach here.
+    """
+    if not isinstance(value, str) or not identity:
+        return value
+    run_prefix = f"{identity}-"
+    if value.startswith(run_prefix):
+        return value[len(run_prefix) :]
+    candidates = (own_catalog_id,) if own_catalog_id else catalog_ids
+    for catalog_id in sorted(candidates, key=len, reverse=True):
+        marker = f"{catalog_id}-{identity}-"
+        if value.startswith(marker):
+            return f"{catalog_id}-{value[len(marker) :]}"
+    return value
+
+
+def _replay_identity_list(value: Any, identity: str, catalog_ids: tuple[str, ...]) -> Any:
+    """Reduce each element of a ``lineage``/``parent_events`` value.
+
+    A dataset row carries these as a JSON string (``_parquet_safe``), an event
+    row as a list; both are reduced element by element under the build's
+    artifact catalog, because a lineage element names a consumed input whose
+    catalog id may differ from the row's own.
+    """
+    items: Any = value
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return value
+        if not isinstance(decoded, list):
+            return value
+        items = decoded
+    if isinstance(items, (list, tuple)):
+        return [_replay_reduce_identity(item, identity, catalog_ids) for item in items]
+    return value
+
+
+def _replay_identity_exposures(value: Any, identity: str, catalog_ids: tuple[str, ...]) -> Any:
+    """Reduce each exposure's ``source_artifact_id`` by the engine's id formats.
+
+    A dataset row carries ``exposures`` as JSON text (``_parquet_safe``), an
+    event row as a list. Only the engine-written ``source_artifact_id`` is
+    reduced; every other key, ``recipient_ids`` included, is compared as stored.
+    """
+    items: Any = value
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return value
+        if not isinstance(decoded, list):
+            return value
+        items = decoded
+    if not isinstance(items, (list, tuple)):
+        return value
+    reduced: list[Any] = []
+    for item in items:
+        if isinstance(item, Mapping) and "source_artifact_id" in item:
+            mapped = dict(item)
+            mapped["source_artifact_id"] = _replay_reduce_identity(
+                item["source_artifact_id"], identity, catalog_ids
+            )
+            reduced.append(mapped)
+        else:
+            reduced.append(item)
+    return reduced
+
+
+def _replay_mapped_row(
+    row: Mapping[str, Any],
+    identity: str,
+    catalog_ids: tuple[str, ...],
+    study_fields: frozenset[str],
+) -> dict[str, Any]:
+    """One outcome or dataset row with its engine identity reduced.
+
+    ``study_fields`` are the names the dataset's ``fields`` step or the outcome's
+    declared output gives to study data: a value under one of them is compared
+    exactly even when its name is an identity field's. ``experiment_id`` is not
+    compared at all; ``size`` (the payload byte length) and ``context_hash`` (a
+    hash over the run's context) embed the run's identity and so cannot be equal
+    in a faithful replay.
+    """
+    declared = row.get("declared_artifact_id")
+    own_catalog_id = declared if isinstance(declared, str) and declared else None
+    mapped: dict[str, Any] = {}
+    for key, value in row.items():
+        # A declared study field is study data and is compared exactly, before
+        # any engine exclusion: an outcome or dataset may legitimately name a
+        # field ``size``, ``experiment_id``, ``context_hash`` or an identity list.
+        if key in study_fields:
+            mapped[key] = value
+            continue
+        if key in {"experiment_id", "size", "context_hash"}:
+            continue
+        if key == "run_id":
+            mapped[key] = "<run>" if isinstance(value, str) and value == identity else value
+        elif key in _REPLAY_IDENTITY_FIELDS:
+            own = own_catalog_id if key in {"artifact_id", "instance_id"} else None
+            mapped[key] = _replay_reduce_identity(value, identity, catalog_ids, own)
+        elif key in _REPLAY_IDENTITY_LIST_FIELDS:
+            mapped[key] = _replay_identity_list(value, identity, catalog_ids)
+        elif key == "exposures":
+            mapped[key] = _replay_identity_exposures(value, identity, catalog_ids)
+        else:
+            mapped[key] = value
+    return mapped
+
+
+def _replay_mapped_dictionary(entry: Any, study_fields: frozenset[str]) -> Any:
+    """A dataset dictionary entry with the engine's ``experiment_id`` column left out.
+
+    The column records the run's grouping, not its trajectory, and a replay's
+    ``experiment_id`` is null; a dataset that declares ``experiment_id`` as a
+    study field keeps it compared, as the row field already does.
+    """
+    if "experiment_id" in study_fields or not isinstance(entry, Mapping):
+        return entry
+    columns = entry.get("columns")
+    if not isinstance(columns, Mapping) or "experiment_id" not in columns:
+        return entry
+    mapped = dict(entry)
+    mapped["columns"] = {key: value for key, value in columns.items() if key != "experiment_id"}
+    return mapped
+
+
+def _replay_outcome_study_fields(
+    definition: Mapping[str, Any], schemas: Mapping[str, Any]
+) -> frozenset[str]:
+    """The names an outcome's declared output gives to study data (criterion 6)."""
+    names: set[str] = set()
+    aggregation = definition.get("aggregation")
+    if isinstance(aggregation, Mapping):
+        for key in ("field", "select"):
+            if isinstance(aggregation.get(key), str):
+                names.add(str(aggregation[key]))
+    grouping = definition.get("grouping")
+    if isinstance(grouping, list):
+        names.update(str(item) for item in grouping if isinstance(item, str))
+    for predicate in definition.get("filters") or []:
+        if isinstance(predicate, Mapping) and isinstance(predicate.get("field"), str):
+            names.add(str(predicate["field"]))
+    join = definition.get("join")
+    if isinstance(join, Mapping) and isinstance(join.get("on"), str):
+        names.add(str(join["on"]))
+    window = definition.get("window")
+    if isinstance(window, Mapping) and isinstance(window.get("time_field"), str):
+        names.add(str(window["time_field"]))
+    schema_ref = definition.get("output_schema")
+    if isinstance(schema_ref, str):
+        schema = schemas.get(schema_ref)
+        properties = schema.get("properties") if isinstance(schema, Mapping) else None
+        if isinstance(properties, Mapping):
+            names.update(str(key) for key in properties)
+    return frozenset(names)
+
+
+def _replay_dataset_study_fields(definition: Mapping[str, Any]) -> frozenset[str]:
+    """The names a dataset's declared ``fields`` step gives to study data."""
+    names = {
+        str(step["name"])
+        for step in definition.get("fields") or []
+        if isinstance(step, Mapping) and isinstance(step.get("name"), str)
+    }
+    return frozenset(names)
+
+
 class GenesisService:
     """Own a contained local workspace and all durable GENESIS mutations."""
 
@@ -1696,9 +3220,7 @@ class GenesisService:
         self._elicitation_engine = ElicitationEngine(
             self._workflow_registry, self._elicitation_store
         )
-        self._elicitation_assistant = ElicitationAssistant(
-            response_schema=_workflow_schema("assistant-evaluation.schema.json")
-        )
+        self._elicitation_assistant = ElicitationAssistant()
         self._patch_preview = PatchPreviewService(self)
         self.last_outcome_engine = "python"
         # A run's dataset tables, kept while its evidence is unchanged; see
@@ -1738,8 +3260,12 @@ class GenesisService:
         """
         if self._log_path is None:
             return
-        if "error" in fields:
+        if "error" in fields and not str(fields["error"]).startswith("RUN_PAUSE_NOT_RECORDED"):
+            # A pause that could not be recorded is GENESIS's own text, not a
+            # provider body, and the log carries the same reason as the record.
             fields["error"] = _own_words(str(fields["error"]))
+        elif "error" in fields:
+            fields["error"] = str(fields["error"])[:300]
         record = {"at": datetime.now(UTC).isoformat(), "event": event, **fields}
         try:
             with self._log_lock, self._log_path.open("a", encoding="utf-8") as handle:
@@ -2532,14 +4058,24 @@ class GenesisService:
             raise ValueError(f"SCHEMA_INVALID: {exc.code}: {exc}") from exc
 
     @contextmanager
-    def _package_transaction(self, specification_id: str) -> Iterator[None]:
-        """Restore files and registry rows if a package edit fails."""
+    def _package_transaction(
+        self, specification_id: str, *, guard: Callable[[], None] | None = None
+    ) -> Iterator[None]:
+        """Restore files and registry rows if a package edit fails.
+
+        ``guard`` runs once under the lock, before the backup is taken and before
+        any write, so a refusal from it leaves the directory exactly as its
+        caller found it (including an edit the guard itself made). A caller
+        without a guard gets the copy-yield-restore transaction as before.
+        """
         directory = self._specification_dir(specification_id)
         directory.parent.mkdir(parents=True, exist_ok=True)
         with (
             self.persistence._lock,
             tempfile.TemporaryDirectory(prefix=".package-edit-", dir=directory.parent) as temporary,
         ):
+            if guard is not None:
+                guard()
             backup = Path(temporary) / "before"
             if directory.exists():
                 shutil.copytree(directory, backup, symlinks=True)
@@ -2553,12 +4089,42 @@ class GenesisService:
                     backup.rename(directory)
                 raise
 
+    def _approval_code_guard(self, specification_id: str, expected: str) -> None:
+        """Refuse an approval whose live ``code/`` changed after the preview."""
+        live = code_digest(self._specification_dir(specification_id) / "code")
+        if live != expected:
+            raise ValueError(
+                "PATCH_BASE_STALE: the package code changed after the preview was generated; "
+                "regenerate the preview before approving"
+            )
+
+    def _write_approved_code(self, specification_id: str, operations: Iterable[Any]) -> None:
+        """Write the re-checked preview's code operations into the live ``code/``."""
+        code_dir = self._specification_dir(specification_id) / "code"
+        for operation in operations:
+            name = code_file_name(str(operation.path))
+            if name is None:
+                raise ValueError(
+                    f"PATCH_PATH_FORBIDDEN: operation path '{operation.path}' is not package code"
+                )
+            target = code_dir / name
+            if str(operation.op) == "remove":
+                target.unlink(missing_ok=True)
+            else:
+                code_dir.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(str(operation.value).encode("utf-8"))
+
     def create_specification(self, payload: dict[str, Any]) -> dict[str, Any]:
         specification_id = self._validate_specification_id(payload.get("id"))
         with self._package_transaction(specification_id):
             return self._create_specification(payload)
 
-    def _create_specification(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _create_specification(
+        self,
+        payload: dict[str, Any],
+        *,
+        provenance: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         specification_id = self._validate_specification_id(payload.get("id"))
         directory = self._specification_dir(specification_id)
         if directory.exists():
@@ -2572,6 +4138,8 @@ class GenesisService:
             "status": "draft",
             "form": dict(payload),
         }
+        if provenance is not None:
+            metadata["provenance"] = dict(provenance)
         (directory / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True))
         persist_checklist(directory, checklist_record(directory))
         metadata["snapshot_digest"] = self._snapshot_package(directory)
@@ -2997,10 +4565,14 @@ class GenesisService:
         *,
         specification_id: str | None = None,
     ) -> dict[str, Any]:
+        package_provenance: dict[str, Any] | None = None
         if specification_id:
             specification = self.get_specification(specification_id)
             if specification["status"] != "approved":
                 raise ValueError("SPECIFICATION_NOT_APPROVED: approve the draft before compilation")
+            record = specification.get("provenance")
+            if isinstance(record, Mapping):
+                package_provenance = dict(record)
             source = Path(".genesis/specifications") / specification_id
         if source is None:
             raise ValueError("VALIDATION_ERROR: source or specification_id is required")
@@ -3012,6 +4584,7 @@ class GenesisService:
             source_path,
             theory_templates=self._workflow_registry.theory_templates(),
             stored=bool(specification_id),
+            package_provenance=package_provenance,
         ).compile(output_path)
         try:
             package_version = 0
@@ -3023,38 +4596,45 @@ class GenesisService:
                 package_version = 0
             package_content_hash = self._package_content_hash(source_path)
             build_manifest_path = build.path / "build_manifest.json"
+            stamp_snapshot = False
+            snapshot_digest = ""
             if package_version:
                 for recorded in self.persistence.list_package_versions(str(build.study_id)):
                     if int(recorded["version"]) == int(package_version):
                         snapshot_digest = str(recorded.get("snapshot_digest", ""))
-                        if snapshot_digest and build_manifest_path.is_file():
-                            import stat as _stat
-
-                            build_manifest_path.chmod(
-                                _stat.S_IRUSR | _stat.S_IWUSR | _stat.S_IRGRP | _stat.S_IROTH
-                            )
-                            manifest_payload = json.loads(build_manifest_path.read_text())
-                            manifest_payload["package_snapshot"] = snapshot_digest
-                            build_manifest_path.write_text(
-                                json.dumps(manifest_payload, indent=2, sort_keys=True)
-                            )
-                            # Recompute integrity for the touched manifest so
-                            # verify_build remains consistent.
-                            self._recompute_build_integrity(build.path)
+                        stamp_snapshot = bool(snapshot_digest)
                         break
-            self.persistence.record_study_build(
-                {
-                    "build_hash": build.build_hash,
-                    "study_id": build.study_id,
-                    "package_version": package_version,
-                    "package_content_hash": package_content_hash,
-                    "compiler_version": build.compiler_version
-                    if hasattr(build, "compiler_version")
-                    else "1.0",
-                    "created_at": datetime.now(UTC).isoformat(),
-                    "path": str(build.path),
-                }
-            )
+            if (stamp_snapshot or package_provenance is not None) and build_manifest_path.is_file():
+                import stat as _stat
+
+                build_manifest_path.chmod(
+                    _stat.S_IRUSR | _stat.S_IWUSR | _stat.S_IRGRP | _stat.S_IROTH
+                )
+                manifest_payload = json.loads(build_manifest_path.read_text())
+                if stamp_snapshot:
+                    manifest_payload["package_snapshot"] = snapshot_digest
+                if package_provenance is not None:
+                    manifest_payload["package_provenance"] = package_provenance
+                build_manifest_path.write_text(
+                    json.dumps(manifest_payload, indent=2, sort_keys=True)
+                )
+                # Recompute integrity for the touched manifest so verify_build
+                # remains consistent.
+                self._recompute_build_integrity(build.path)
+            build_record = {
+                "build_hash": build.build_hash,
+                "study_id": build.study_id,
+                "package_version": package_version,
+                "package_content_hash": package_content_hash,
+                "compiler_version": build.compiler_version
+                if hasattr(build, "compiler_version")
+                else "1.0",
+                "created_at": datetime.now(UTC).isoformat(),
+                "path": str(build.path),
+            }
+            if package_provenance is not None:
+                build_record["package_provenance"] = package_provenance
+            self.persistence.record_study_build(build_record)
         except BaseException:
             # A build nothing recorded would hold its path against a retry.
             if not output_existed:
@@ -3157,6 +4737,21 @@ class GenesisService:
     def get_run(self, run_id: str) -> dict[str, Any]:
         return self.persistence.get_run(run_id)
 
+    def read_run(self, run_id: str) -> dict[str, Any]:
+        """The stored run record with its estimated cost summary added.
+
+        The summary is computed on each read from the committed events and then
+        the run-level ones, so it cannot go stale in the record. ``get_run``
+        stays the stored read callers that write the record back use, and does
+        not carry the computed key.
+        """
+        run = self.get_run(run_id)
+        summary = run_estimated_cost_summary(
+            itertools.chain(self.persistence.iter_events(run_id), run.get("events") or []),
+            run.get("executions") or [],
+        )
+        return {**run, "estimated_cost_summary": summary}
+
     def list_runs(self) -> list[dict[str, Any]]:
         return self.persistence.list_runs()
 
@@ -3167,6 +4762,32 @@ class GenesisService:
             return self.persistence.transition_run(run_id, "paused", current["version"])
         return self.persistence.transition_run(run_id, target, expected_version)
 
+    @staticmethod
+    def _run_package_provenance(build_manifest: Mapping[str, Any]) -> dict[str, Any]:
+        """The package's provenance label, stated in every run manifest.
+
+        The value is the build manifest's ``package_provenance`` mapping copied
+        key for key, with ``imported_without_elicitation_record`` derived from
+        its ``origin``: ``True`` for an imported package, ``False`` for one an
+        elicitation session wrote, and ``"unknown"`` for any other origin. A
+        derived value always replaces one the record carried, so the label can
+        never be a claim the record made rather than one derived from it.
+
+        The label is never guessed. A run with no build, or a build whose
+        manifest holds no mapping record (a path build, one compiled before
+        Issue #311, or a legacy unverified run), states exactly
+        ``{"imported_without_elicitation_record": "unknown"}``.
+        """
+        record = build_manifest.get("package_provenance")
+        if not isinstance(record, Mapping):
+            return {"imported_without_elicitation_record": "unknown"}
+        provenance = dict(record)
+        origin = provenance.get("origin")
+        provenance["imported_without_elicitation_record"] = (
+            True if origin == "imported" else False if origin == "elicitation" else "unknown"
+        )
+        return provenance
+
     def _build_run_manifest(self, run: dict[str, Any]) -> dict[str, Any]:
         """Freeze the complete configuration governing this run (REP-001, 21.6).
 
@@ -3176,7 +4797,14 @@ class GenesisService:
         the run's draws use: a new root starts on the current scheme, a new
         replay child records its lineage's scheme, and a manifest written
         without the key is read by its ``generated_at`` (see
-        ``_resolve_seed_scheme``).
+        ``_resolve_seed_scheme``). ``package_provenance`` states whether the
+        package was imported without an elicitation record, read only from the
+        build's frozen manifest and never from the specification's live one.
+        ``code_labels`` states, for each process with study code or a
+        caller-supplied marker, whether that code is outside the package, is
+        opaque, and is supplied by the caller, read only from the build's
+        ``processes.json`` and, for package code, ``closure/code/declarations.yaml``,
+        never from the specification or the editable package.
         """
         manifest: dict[str, Any] = {
             "run_id": run["id"],
@@ -3210,7 +4838,11 @@ class GenesisService:
             build_manifest = json.loads((build_path / "build_manifest.json").read_text())
             processes_path = build_path / "processes.json"
             if processes_path.is_file():
-                code_identity = _executor_code_identity(json.loads(processes_path.read_text()))
+                processes = json.loads(processes_path.read_text())
+                code_identity = _executor_code_identity(processes, build_path)
+                code_labels = _process_code_labels(processes, build_path)
+                if code_labels:
+                    manifest["code_labels"] = code_labels
             if code_identity:
                 manifest["executor_code"] = code_identity
             manifest["study_id"] = build_manifest.get("study_id")
@@ -3271,6 +4903,11 @@ class GenesisService:
                 manifest["outcome_plan_digest"] = outcome_plan_digest(
                     compile_outcome_plan(build_path)
                 )
+        # The package's provenance label travels with every run, read only from
+        # the build's integrity-covered manifest and never from the
+        # specification's live metadata. It is a top-level key and is never put
+        # inside ``execution``, so no run's identity or digest moves.
+        manifest["package_provenance"] = self._run_package_provenance(build_manifest)
         # Resolved runtime profile parameters plus the endpoint identity.
         resolved: dict[str, Any] = {}
         for profile_id in manifest.get("model_versions", {}):
@@ -3289,7 +4926,15 @@ class GenesisService:
         if resolved:
             manifest["resolved_profiles"] = resolved
         if self._extensions is not None:
-            manifests = self._extensions.manifests()
+            # Record only the extensions this build's processes bind, not every
+            # extension registered in the workspace, so a reader of the record
+            # can tell which extension ran. The ids come from the build's
+            # ``processes.json``, never from the specification or the editable
+            # package. A build that binds none records no ``extensions`` key.
+            used = _used_extension_ids(self.resolve_path(build_ref) if build_ref else None)
+            manifests = [
+                extension for extension in self._extensions.manifests() if extension.id in used
+            ]
             if manifests:
                 manifest["extensions"] = {
                     extension.id: {
@@ -3537,6 +5182,247 @@ class GenesisService:
                     )
         return frozen
 
+    def _prefix_invocation_coordinates(
+        self,
+        run_id: str,
+        *,
+        phase_boundary: int | None,
+        event_boundary: str | None,
+        frozen_processes: set[str],
+    ) -> set[tuple[str, tuple[str, ...], int | float]]:
+        """The invocation coordinates ``(process, actors, phase)`` inside a prefix.
+
+        The rule is the one ``_frozen_invocation_keys`` applies to recorded
+        attempts, but read from every committed row: an invocation that paused
+        after its last attempt has no committed artifact, and its marker must
+        still be found. An event boundary orders an invocation by its first
+        committed row, so all attempts of one invocation stay inside or outside
+        the prefix together.
+        """
+        if phase_boundary is None and event_boundary is None and not frozen_processes:
+            return set()
+        events = self.trace_run(run_id, evidence=False)
+        target_order: int | None = None
+        invocation_order: dict[str, int] = {}
+        if event_boundary is not None:
+            for order, event in enumerate(events):
+                if str(event.get("event_id", "")) == event_boundary:
+                    target_order = order
+                    break
+            if target_order is None:
+                raise ValueError(f"REPLAY_BOUNDARY: unknown source event '{event_boundary}'")
+            for order, event in enumerate(events):
+                invocation = str(event.get("invocation_id", ""))
+                if invocation and invocation not in invocation_order:
+                    invocation_order[invocation] = order
+        inside: set[tuple[str, tuple[str, ...], int | float]] = set()
+        for event in events:
+            process_id = str(event.get("process_id") or "")
+            if not process_id:
+                continue
+            if phase_boundary is not None:
+                if not int(event.get("phase", 0)) < phase_boundary:
+                    continue
+            elif frozen_processes and process_id not in frozen_processes:
+                continue
+            if event_boundary is not None:
+                invocation = str(event.get("invocation_id", ""))
+                first_order = invocation_order.get(invocation)
+                if first_order is None or target_order is None or first_order > target_order:
+                    continue
+            inside.add(
+                (
+                    process_id,
+                    tuple(str(actor) for actor in event.get("actors") or ()),
+                    event.get("phase", 0),
+                )
+            )
+        return inside
+
+    def _recorded_attempt_coordinates(
+        self, run_id: str
+    ) -> set[tuple[str, tuple[str, ...], int | float]]:
+        """Every invocation the source's trace records, whatever its outcome."""
+        coordinates: set[tuple[str, tuple[str, ...], int | float]] = set()
+        for event in self.trace_run(run_id, evidence=False):
+            process_id = str(event.get("process_id") or "")
+            if not process_id:
+                continue
+            coordinates.add(
+                (
+                    process_id,
+                    tuple(str(actor) for actor in event.get("actors") or ()),
+                    event.get("phase", 0),
+                )
+            )
+        return coordinates
+
+    def _stored_replay_lineage(self, run_id: str) -> dict[str, Any] | None:
+        """The non-empty replay lineage an import stored under the run's origin.
+
+        A local replay child keeps ``replay_of`` and no origin lineage; only an
+        imported run has this, so the ancestor refusal it enables stays off
+        every local replay.
+        """
+        origin = (self.get_run(run_id).get("manifest") or {}).get("origin")
+        if not isinstance(origin, Mapping):
+            return None
+        lineage = origin.get("replay_lineage")
+        if not isinstance(lineage, Mapping) or not lineage:
+            return None
+        return dict(lineage)
+
+    def _refuse_unreachable_prefix_attempts(
+        self,
+        run_id: str,
+        processes: list[Mapping[str, Any]],
+        *,
+        prefix: set[tuple[str, tuple[str, ...], int | float]],
+    ) -> None:
+        """Refuse a partial/branch replay whose records cannot reach a prefix success.
+
+        The frozen prefix re-executes failed attempts with no recording and no
+        provider, so it must be allowed the attempts the source earned by
+        pausing on invalid output. When the readable lineage grants fewer than
+        the attempt the source recorded as successful -- or carries a marker
+        with no recorded success at all -- the child would be created and fail
+        attempt after attempt with a divergence message. Refuse by name, before
+        the child exists, through the same limit rule the controller enforces.
+
+        An imported source has no ``replay_of`` to follow, so the grant its
+        ancestor earned is not in the workspace; the same shortfall names that
+        ancestor with ``REPLAY_ANCESTOR_MISSING`` instead.
+        """
+        if not prefix:
+            return
+        self._refuse_unreachable_attempts(run_id, processes, prefix)
+
+    def _refuse_unreachable_full_attempts(
+        self,
+        run_id: str,
+        processes: list[Mapping[str, Any]],
+    ) -> None:
+        """Refuse a FULL replay of an imported run its own records cannot carry.
+
+        Only a source with a stored lineage reaches this: a local full replay
+        has always replayed the whole trajectory from recordings and this rule
+        is not applied to it.
+        """
+        self._refuse_unreachable_attempts(
+            run_id, processes, self._recorded_attempt_coordinates(run_id)
+        )
+
+    def _refuse_unreachable_attempts(
+        self,
+        run_id: str,
+        processes: list[Mapping[str, Any]],
+        coordinates: set[tuple[str, tuple[str, ...], int | float]],
+    ) -> None:
+        """Apply the one reachability rule to the invocations served from records."""
+        if not coordinates:
+            return
+        lineage = self._stored_replay_lineage(run_id)
+        counts = self._replay_attempt_grant_counts(run_id)
+        max_attempts: dict[str, int] = {}
+        for process in processes:
+            retry_policy = process.get("retry_policy")
+            declared = (
+                retry_policy.get("max_attempts", 1) if isinstance(retry_policy, Mapping) else 1
+            )
+            max_attempts[str(process["id"])] = int(declared)
+        successes: dict[tuple[str, tuple[str, ...], int | float], int] = {}
+        for event in self.trace_run(run_id, evidence=False):
+            if event.get("kind") != "process_completed":
+                continue
+            process_id = str(event.get("process_id") or "")
+            if not process_id:
+                continue
+            key = (
+                process_id,
+                tuple(str(actor) for actor in event.get("actors") or ()),
+                event.get("phase", 0),
+            )
+            attempt = int(event.get("attempt", 1))
+            successes[key] = max(successes.get(key, 0), attempt)
+        for process_id, actors, phase in sorted(coordinates, key=str):
+            granted = counts.get((process_id, actors, phase), 0)
+            limit = _attempt_limit_for(max_attempts.get(process_id, 1), granted)
+            success = successes.get((process_id, actors, phase))
+            if success is None and not granted:
+                continue
+            if success is not None and success <= limit:
+                continue
+            if lineage is not None:
+                raise ValueError(
+                    self._ancestor_missing_message(
+                        run_id,
+                        lineage,
+                        process_id=process_id,
+                        actors=actors,
+                        phase=phase,
+                        success=success,
+                        granted=granted,
+                        limit=limit,
+                    )
+                )
+            if success is None:
+                raise ValueError(
+                    "REPLAY_ATTEMPTS_UNREACHABLE: the frozen prefix's invocation of "
+                    f"'{process_id}' at phase={phase} actors={list(actors)} has no "
+                    "recorded success, but its lineage carries an output_invalid "
+                    f"marker; the records give it {granted} grant(s) and a limit of "
+                    f"{limit}, which reaches no recorded success"
+                )
+            raise ValueError(
+                "REPLAY_ATTEMPTS_UNREACHABLE: the frozen prefix's invocation of "
+                f"'{process_id}' at phase={phase} actors={list(actors)} recorded "
+                f"success at attempt {success}, but the records give it {granted} "
+                f"grant(s) and a limit of {limit}; the replay would fail before "
+                "the attempt the source recorded"
+            )
+
+    @staticmethod
+    def _ancestor_missing_message(
+        run_id: str,
+        lineage: Mapping[str, Any],
+        *,
+        process_id: str,
+        actors: tuple[str, ...],
+        phase: int | float,
+        success: int | None,
+        granted: int,
+        limit: int,
+    ) -> str:
+        """Name the imported run, its missing ancestor and how to recover."""
+        source = str(lineage.get("source_run_id") or lineage.get("root_source_run_id") or "")
+        root = str(lineage.get("root_source_run_id") or "")
+        ancestor = f"replay source '{source}'" if source else "its replay source"
+        if root and root != source:
+            ancestor += f" (root source '{root}')"
+        if success is None:
+            facts = (
+                f"the invocation of '{process_id}' at phase={phase} "
+                f"actors={list(actors)} has no recorded success, but its records "
+                "carry an output_invalid marker; the records give it "
+                f"{granted} grant(s) and a limit of {limit}, which reaches no "
+                "recorded success"
+            )
+        else:
+            facts = (
+                f"the invocation of '{process_id}' at phase={phase} "
+                f"actors={list(actors)} recorded success at attempt {success}, "
+                f"but the records give it {granted} grant(s) and a limit of "
+                f"{limit}; the replay would fail before the attempt the source "
+                "recorded"
+            )
+        return (
+            f"REPLAY_ANCESTOR_MISSING: the imported run '{run_id}' cannot replay "
+            f"from its own records: {facts}. The attempt allowance this replay "
+            f"needs belongs to {ancestor}. Replay the source run in the workspace "
+            "that holds it, or import that run's reproducibility bundle and "
+            "replay it."
+        )
+
     def _build_executors(
         self,
         build_path: Path | None,
@@ -3569,11 +5455,19 @@ class GenesisService:
                 continue
             mode = str(binding.get("mode", "deterministic"))
             if mode == "stochastic":
-                function = _resolve_callable(binding.get("parameters", {}).get("function"))
+                function = _resolve_executor_callable(
+                    binding.get("parameters", {}).get("function"),
+                    build_path,
+                    process_id=str(process["id"]),
+                )
                 executors[process["id"]] = StochasticExecutor(function)
                 continue
             if mode == "computational":
-                entry = _resolve_callable(binding.get("parameters", {}).get("entry_point"))
+                entry = _resolve_executor_callable(
+                    binding.get("parameters", {}).get("entry_point"),
+                    build_path,
+                    process_id=str(process["id"]),
+                )
                 executors[process["id"]] = CallableExecutor(entry, "computational")
                 continue
             if mode == "rule":
@@ -3581,6 +5475,11 @@ class GenesisService:
                 continue
             if mode == "state-transition":
                 executors[process["id"]] = StateTransitionExecutor(binding.get("parameters", {}))
+                continue
+            if mode == "operations":
+                executors[process["id"]] = OperationsExecutor(
+                    binding.get("parameters", {}), process
+                )
                 continue
             if mode == "recorded_artifact":
                 declared = binding.get("parameters", {}).get("outputs")
@@ -3754,10 +5653,17 @@ class GenesisService:
     ) -> dict[str, Any]:
         """Execute a run; ``_attempt_grants`` is full replay's internal limit grant.
 
+        A run with ``replay_of`` executed again without caller-supplied executor
+        overrides is first given the replay executors and attempt allowance its
+        stored lineage and its source's committed rows build, so a resumed replay
+        child continues as a replay instead of calling a provider for a recorded
+        invocation. A record that cannot be rebuilt is refused with
+        ``REPLAY_RESUME_REFUSED`` before the run changes.
+
         ``_attempt_grants`` is keyword-only and private: it maps an invocation id
         of THIS run to the extra attempt sets its source recorded, and only
-        ``replay_run`` in ``ReplayMode.FULL`` builds it. No route, CLI flag or
-        run-record field reads it.
+        ``replay_run`` and the resume rebuild in ``_rebuild_replay_plan`` build
+        it. No route, CLI flag or run-record field reads it.
 
         ``_protocol_cell`` is keyword-only and private: only ``execute_protocol``'s
         two dispatch paths pass it, so a refusal there marks the cell failed with
@@ -3779,6 +5685,12 @@ class GenesisService:
             self._executing_runs.add(run_id)
         lease: _RunLease | None = None
         try:
+            # A replay child executed again without caller-supplied overrides
+            # (resume_run, the resume/execute routes, the CLI) is continued as
+            # the replay it started as. The rebuild runs before the claim and
+            # before any transition, so a refusal leaves the child as it was.
+            if executor_overrides is None and run.get("replay_of"):
+                executor_overrides, _attempt_grants = self._rebuild_replay_plan(run)
             # The in-process set cannot see another process. The lease can: a
             # script resuming a run that a server is still executing is refused
             # instead of writing a second execution into the same record.
@@ -3814,6 +5726,57 @@ class GenesisService:
                 f"run '{run_id}' is {run['status']}"
             )
         return self.execute_run(run_id, max_concurrency=max_concurrency)
+
+    def _rebuild_replay_plan(self, run: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+        """Rebuild a replay child's executors and grant, or refuse it by name.
+
+        A run with ``replay_of`` that is executed again without caller-supplied
+        overrides continues as the replay it started as: its stored mode and
+        boundary are resolved by the one builder against the source's committed
+        rows as they are at the resume. When the child's own record or its
+        source no longer resolves, the resume is refused with
+        ``REPLAY_RESUME_REFUSED`` before the run transitions, so the child keeps
+        its status, version, executions and ledger and stays resumable once the
+        source is back. The other replay refusals are raised unchanged.
+        """
+        child_id = str(run.get("id", ""))
+        source_id = str(run.get("replay_of") or "")
+        stored_mode = run.get("replay_mode")
+        try:
+            mode = ReplayMode(str(stored_mode))
+        except ValueError:
+            mode = None
+        if mode is None or mode not in {
+            ReplayMode.FULL,
+            ReplayMode.PARTIAL,
+            ReplayMode.BRANCH,
+        }:
+            raise ValueError(
+                _replay_resume_refusal(
+                    child_id,
+                    source_id,
+                    f"its stored replay mode {stored_mode!r} is not full, partial or branch",
+                )
+            )
+        try:
+            self.get_run(source_id)
+        except NotFoundError:
+            raise ValueError(
+                _replay_resume_refusal(
+                    child_id,
+                    source_id,
+                    f"run '{source_id}' is not in this workspace",
+                )
+            ) from None
+        try:
+            return self._replay_executor_plan(source_id, mode, run.get("replay_boundary"), child_id)
+        except ValueError as exc:
+            # A stored boundary that no longer resolves against the source is
+            # the child's own record failing, so it is reported as this refusal
+            # with the boundary error as its cause.
+            if not str(exc).startswith("REPLAY_BOUNDARY"):
+                raise
+            raise ValueError(_replay_resume_refusal(child_id, source_id, str(exc))) from exc
 
     def _execute_claimed_run(
         self,
@@ -3917,11 +5880,19 @@ class GenesisService:
         # becomes "running", so such a failure leaves the run as it was.
         self._check_build_unchanged(run)
         self._check_executor_code_unchanged(run)
+        self._check_used_extensions_unchanged(run)
         # Unpinned study code refuses the dispatch, so it belongs with the other
         # preflight checks. Raised from inside _dispatch_run it fired after the
         # transition, leaving the run persisted as failed and un-runnable --
         # the opposite of what the comment two lines above promises.
         self._check_run_code_pinned(run, executor_overrides)
+        # A build may mark a deterministic executor as supplied at run time.
+        # The marker is the author's statement that the caller supplies the
+        # callable, so a run that does not would execute the mode's inert
+        # executor and silently produce nothing. Checked before the transition,
+        # like the other preflight refusals, and exempted exactly for runs under
+        # a replay plan, which re-execute from recorded invocations.
+        self._check_marked_executors_supplied(run, executor_overrides)
         self._check_build_settings_current(run)
         # Profile drift refuses the dispatch; checked here it leaves the run as it
         # was, where raised inside the dispatch it left the run failed.
@@ -3956,15 +5927,10 @@ class GenesisService:
             latest = self.get_run(run_id)
             # A lost lease means another process holds the run: its status is that
             # process's to set, and marking it failed would end a run still going.
-            # A pause whose own status transition failed has already recorded why
-            # in this segment's execution; leaving the run running lets a resume
-            # retry the transition instead of turning a resumable pause into a
-            # failed run. A failure the dispatch already recorded is not recorded
-            # twice, and a rejected transition is never retried with a re-read
-            # version.
+            # A failure the dispatch already recorded is not recorded twice, and a
+            # rejected transition is never retried with a re-read version.
             if (
                 latest["status"] == "running"
-                and not isinstance(exc, _PauseTransitionFailed)
                 and not str(exc).startswith("RUN_LEASE_LOST")
                 and not failure.get("_handled")
             ):
@@ -4021,11 +5987,12 @@ class GenesisService:
         build_ref = run.get("build") or run.get("build_path")
         if not build_ref:
             return
-        processes_path = self.resolve_path(build_ref) / "processes.json"
+        build_path = self.resolve_path(build_ref)
+        processes_path = build_path / "processes.json"
         if not processes_path.is_file():
             return
         self._check_executor_code_pinned(
-            run, json.loads(processes_path.read_text()), executor_overrides
+            run, json.loads(processes_path.read_text()), executor_overrides, build_path
         )
 
     @staticmethod
@@ -4033,29 +6000,84 @@ class GenesisService:
         run: Mapping[str, Any],
         processes: Iterable[Any],
         executor_overrides: Mapping[str, Any] | None,
+        build_path: Path | None = None,
     ) -> None:
-        """Refuse to run study code that nothing pins.
+        """Refuse to run study code that nothing pins, and validate package code.
 
         A reference whose source could not be located is recorded without a
         digest, and a record without one is skipped by the change check for
         ever. The code still ran: a module that becomes importable later -- one
         a path change brings into view -- executed with nothing to compare it
         against, and no RUN_CODE_CHANGED could ever fire for it.
+
+        A reserved ``package:<module>:<function>`` reference is instead resolved
+        from the build's closure; a malformed, absent or non-callable one is
+        refused with ``EXECUTOR_UNAVAILABLE`` here, before the run changes
+        status, exactly as the dispatch would refuse it later. The load is the
+        one the run would do anyway, and the module is then cached under its
+        package-unique name.
         """
         overridden = set(executor_overrides or {})
+        for process in processes:
+            if not isinstance(process, Mapping) or str(process.get("id")) in overridden:
+                continue
+            reference = executor_code_reference(process)
+            if reference and _package_reference_parts(reference) is not None:
+                _load_package_callable(build_path, reference)
         unpinned = sorted(
             str(process.get("id"))
             for process in processes
             if isinstance(process, Mapping)
             and executor_code_reference(process)
             and str(process.get("id")) not in overridden
-            and not _module_source_digest(str(executor_code_reference(process)).partition(":")[0])
+            and not _executor_code_source_digest(
+                str(executor_code_reference(process)),
+                build_path,
+                process_id=str(process.get("id")),
+            )
         )
         if unpinned:
             raise ValueError(
                 f"RUN_CODE_UNPINNED: run '{run.get('id')}' would run study code whose source "
                 f"could not be located for {', '.join(unpinned)}; make the module importable "
                 "from a file, or supply the executor directly"
+            )
+
+    def _check_marked_executors_supplied(
+        self, run: Mapping[str, Any], executor_overrides: Mapping[str, Any] | None
+    ) -> None:
+        """Refuse a run that does not supply an executor its build marks for run time.
+
+        A ``deterministic`` process may carry ``supplied_at_run_time: true``: the
+        author's statement that the run supplies the callable through
+        ``executor_overrides``. Nothing else supplies it. A run without the
+        override would use the mode's own executor, which returns ``{}``, and
+        every declared output and effect would silently not happen.
+
+        A run under a replay plan is exempt (d110): its record carries
+        ``replay_of``, which only ``replay_run`` writes, and replay executes
+        from recorded invocations. Every other execution is checked here, in the
+        preflight every path reaches before the run changes.
+        """
+        if str(run.get("replay_of") or ""):
+            return
+        build_ref = run.get("build") or run.get("build_path")
+        if not build_ref:
+            return
+        processes_path = self.resolve_path(build_ref) / "processes.json"
+        if not processes_path.is_file():
+            return
+        overridden = set(executor_overrides or {})
+        unsupplied = sorted(
+            process_id
+            for process_id in _marked_process_ids(json.loads(processes_path.read_text()))
+            if process_id not in overridden
+        )
+        if unsupplied:
+            raise ValueError(
+                f"RUN_EXECUTOR_NOT_SUPPLIED: run '{run.get('id')}' was not supplied an "
+                f"executor for {', '.join(unsupplied)}, which the build marks "
+                "supplied_at_run_time; supply each through executor_overrides"
             )
 
     def _check_executor_code_unchanged(self, run: Mapping[str, Any]) -> None:
@@ -4071,11 +6093,34 @@ class GenesisService:
         if not isinstance(frozen, Mapping) or not frozen or not build_ref:
             return
         processes = json.loads((self.resolve_path(build_ref) / "processes.json").read_text())
-        changed = _changed_executor_code(frozen, _executor_code_identity(processes))
+        changed = _changed_executor_code(
+            frozen, _executor_code_identity(processes, self.resolve_path(build_ref))
+        )
         if changed:
             raise ValueError(
                 f"RUN_CODE_CHANGED: run '{run['id']}' was frozen against different study "
                 f"code for {', '.join(changed)}; restore that code or start a new run"
+            )
+
+    def _check_used_extensions_unchanged(self, run: Mapping[str, Any]) -> None:
+        """Refuse to continue a run whose used extension code changed or is gone.
+
+        The extension check reads the run's own frozen manifest. A replay
+        child's manifest is its own, so resuming a paused child compares the
+        extension record the child froze when it first ran, as a resume of the
+        source would. Called in the preflight, before the run changes status.
+        """
+        manifest = run.get("manifest")
+        build_ref = run.get("build") or run.get("build_path")
+        used = _used_extension_ids(self.resolve_path(build_ref) if build_ref else None)
+        changed = _changed_used_extensions(manifest, used, self._extensions)
+        if changed:
+            details = ", ".join(
+                f"{extension_id} {reason}" for extension_id, reason in changed.items()
+            )
+            raise ValueError(
+                f"RUN_CODE_CHANGED: run '{run['id']}' was frozen against used extensions "
+                f"that no longer match: {details}; restore them or start a new run"
             )
 
     def validate_execution_options(
@@ -4228,7 +6273,7 @@ class GenesisService:
             build_path = self.resolve_path(build_ref)
             StudyCompiler.verify_build(build_path)
             processes = json.loads((build_path / "processes.json").read_text())
-            self._check_executor_code_pinned(run, processes, executor_overrides)
+            self._check_executor_code_pinned(run, processes, executor_overrides, build_path)
             model_profiles_path = build_path / "model_profiles.json"
             model_profiles = {
                 profile["id"]: profile
@@ -4341,6 +6386,11 @@ class GenesisService:
                     )
         state_store = StateStore(state_schema, initial_state) if build_ref else None
         artifact_store = ArtifactStore(artifact_catalog) if build_ref else None
+        # The declared writes reach the one controller from the build's closure,
+        # read as data by the same helper the run manifest's labels use. The
+        # controller refuses a result that commits an effect its declaration
+        # does not name; a process no entry binds is not in the mapping.
+        declared_writes = _declared_package_writes(processes, build_path) if build_ref else {}
         # SCH-002: schema enforcement at the common output-commit boundary.
         # Every declared artifact output is validated against its declared
         # schema before any state or artifact commit, regardless of executor
@@ -4381,6 +6431,7 @@ class GenesisService:
             max_concurrency=concurrency_by_process,
             cancel_event=cancel_event,
             attempt_grants=_attempt_grants,
+            declared_writes=declared_writes,
         )
         try:
             # Randomness derives from the ROOT source's experiment,
@@ -4457,7 +6508,7 @@ class GenesisService:
             # here rather than left running for an owner that has nothing to do.
             latest = self.get_run(run_id)
             if latest["status"] == "running":
-                return self.persistence.transition_run(run_id, "completed", latest["version"])
+                return self._settle_completed_run(run_id, latest)
             return latest
         latest = self.get_run(run_id)
         if controller.status == "cancelled":
@@ -4469,17 +6520,113 @@ class GenesisService:
         if controller.status == "paused":
             if latest["status"] == "paused":
                 return latest
-            try:
-                return self.persistence.transition_run(run_id, "paused", latest["version"])
-            except Exception as exc:  # noqa: BLE001 - re-raised as the pause marker
-                # Only this branch may leave the run running: its pause is
-                # already in this segment's execution, and a resume retries the
-                # transition. Every other dispatch failure still fails the run.
-                raise _PauseTransitionFailed(
-                    f"RUN_PAUSE_NOT_RECORDED: run '{run_id}' paused, but its status "
-                    f"transition failed: {exc}"
-                ) from exc
+            return self._settle_pause(run_id, latest, controller, failure)
+        return self._settle_completed_run(run_id, latest)
+
+    def _settle_completed_run(self, run_id: str, latest: Mapping[str, Any]) -> dict[str, Any]:
+        """Move a run to ``completed`` in one write, with a full replay's result.
+
+        A full replay child's comparison result is computed inside the same
+        persistence transaction that writes ``completed``, so the two are never
+        visible apart (Issue #333, criterion 14). A ``mismatched`` result settles
+        the child ``failed`` with a ``replay_result_mismatch`` reason in that
+        same transaction; every other run is settled exactly as before
+        (Issue #339).
+        """
+        if str(latest.get("replay_of") or "") and str(latest.get("replay_mode") or "") == "full":
+            source_run_id = str(latest["replay_of"])
+            return self.persistence.complete_run_with_result(
+                run_id,
+                latest["version"],
+                lambda: self._compare_replay_result(run_id, source_run_id),
+                mismatch_reason=lambda result: self._replay_result_mismatch_reason(
+                    source_run_id, result
+                ),
+            )
         return self.persistence.transition_run(run_id, "completed", latest["version"])
+
+    def _settle_pause(
+        self,
+        run_id: str,
+        latest: Mapping[str, Any],
+        controller: Any,
+        failure: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Write the paused status and its reason in one transaction.
+
+        A rejected write is another writer's decision: nothing more is written
+        and the version is not re-read. Any other failure is followed by exactly
+        one ``fail_run`` naming the pause, with no reason-less status write; when
+        even that write fails, the run is left as a killed process leaves it.
+        Every path here marks the failure handled, so the outer handler writes
+        nothing more.
+        """
+        reason = getattr(controller, "pause_reason", None)
+        paused_by = {
+            **(dict(reason) if isinstance(reason, Mapping) else {}),
+            "at": datetime.now(UTC).isoformat(),
+        }
+        try:
+            return self.persistence.pause_run(run_id, int(latest["version"]), paused_by)
+        except Exception as exc:  # noqa: BLE001 - settled below or re-raised by name
+            failure["_handled"] = True
+            if str(exc).startswith(("EXPECTED_VERSION", "RUN_TRANSITION")):
+                raise RuntimeError(
+                    f"RUN_PAUSE_NOT_RECORDED: run '{run_id}' paused "
+                    f"{self._pause_description(paused_by)}, but another writer changed the run "
+                    "before its pause could be recorded"
+                ) from exc
+            message = (
+                f"RUN_PAUSE_NOT_RECORDED: run '{run_id}' paused "
+                f"{self._pause_description(paused_by)}, but its pause could not be recorded: "
+                f"{exc}"
+            )
+            recorded = self._failed_by(None, RuntimeError(message))
+            failure.update(
+                {
+                    "kind": recorded["kind"],
+                    "process_id": recorded["process_id"],
+                    "phase": recorded["phase"],
+                    "error": recorded["error"],
+                    "failed_by_recorded": False,
+                }
+            )
+            try:
+                self.persistence.fail_run(
+                    run_id,
+                    int(latest["version"]),
+                    recorded,
+                    append_segment=not bool(latest.get("executions")),
+                )
+                failure["failed_by_recorded"] = True
+            except Exception as unrecorded:  # noqa: BLE001 - the storage limit
+                limit = (
+                    f"RUN_PAUSE_NOT_RECORDED: run '{run_id}' paused "
+                    f"{self._pause_description(paused_by)}, and neither the pause nor the "
+                    f"failure recording it could be written: {unrecorded}"
+                )
+                limit_reason = self._failed_by(None, RuntimeError(limit))
+                failure.update(
+                    {
+                        "kind": limit_reason["kind"],
+                        "process_id": limit_reason["process_id"],
+                        "phase": limit_reason["phase"],
+                        "error": limit_reason["error"],
+                    }
+                )
+                raise RuntimeError(limit) from unrecorded
+            raise RuntimeError(message) from exc
+
+    @staticmethod
+    def _pause_description(paused_by: Mapping[str, Any]) -> str:
+        """Name the pause for the error a caller reads, with its process and phase."""
+        kind = paused_by.get("kind")
+        if kind == "output_invalid":
+            return (
+                f"({kind}) on process {paused_by.get('process_id')} "
+                f"at phase {paused_by.get('phase')}"
+            )
+        return f"({kind})"
 
     def _record_execution_outcome(self, run_id: str, controller: Any) -> None:
         """Add how each batched process ran, and any discarded calls (CON-013, CON-015)."""
@@ -4494,17 +6641,13 @@ class GenesisService:
             # truncated cell and a full one are indistinguishable in the record
             # and would be compared as though they were the same study.
             outcome["stopped_by"] = "max_events"
-        reason = getattr(controller, "pause_reason", None)
-        if reason:
-            # Why the run paused itself -- out of credit, a rejected key, an
-            # outage -- so the researcher knows what to fix before resuming.
-            outcome["paused_by"] = {**reason, "at": datetime.now(UTC).isoformat()}
+        # The pause reason is not written here: the paused status and its
+        # ``paused_by`` are written in one transaction by ``_settle_pause``, so a
+        # pause that cannot be recorded leaves nothing half-written.
         if not outcome:
             return
         try:
-            if (outcome.get("stopped_by") or outcome.get("paused_by")) and not self.get_run(
-                run_id
-            ).get("executions"):
+            if outcome.get("stopped_by") and not self.get_run(run_id).get("executions"):
                 # A study with no model profiles records no execution segment,
                 # and the merge below silently drops updates when there is none
                 # to merge into -- losing exactly the fact that matters most.
@@ -5627,6 +7770,17 @@ class GenesisService:
                 event_boundary=event_boundary,
             )
             checkpoint_available = bool(frozen_keys) and recorded_outputs
+        if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+            self._refuse_unreachable_prefix_attempts(
+                run_id,
+                processes,
+                prefix=self._prefix_invocation_coordinates(
+                    run_id,
+                    phase_boundary=phase_boundary,
+                    event_boundary=event_boundary,
+                    frozen_processes=frozen_processes,
+                ),
+            )
         return {
             "source_run_id": run_id,
             "mode": mode.value,
@@ -6055,6 +8209,10 @@ class GenesisService:
         ):
             if (source_path / name).is_file():
                 (build_dir / name).write_bytes((source_path / name).read_bytes())
+        # Restore the verified carried outside copies and their record. They are
+        # written before the closure so a refusal after they exist still leaves
+        # the build cleanup to remove them; nothing reads them yet.
+        _restore_bundle_outside_code(source_path, build_dir, bundle_manifest)
         # Restore the run-pinned package closure bytes from the bundle's
         # ``package/`` tree into ``closure/`` so the reconstructed build can be
         # re-exported in reproducibility mode (package_closure.json lists the
@@ -6090,7 +8248,11 @@ class GenesisService:
                     data_target.parent.mkdir(parents=True, exist_ok=True)
                     data_target.write_bytes(source_asset.read_bytes())
         # Regenerate the integrity manifest for the reconstructed build and
-        # verify it (mirrors the compiler's per-file digest table).
+        # verify it (mirrors the compiler's per-file digest table). The
+        # outside_code.json record is listed, so deleting or editing it is
+        # refused as BUILD_INTEGRITY. The copies under outside_code/ are not:
+        # the part that loads them authenticates each against the run's frozen
+        # source_sha256, so a changed copy is refused on identity, not integrity.
         integrity: dict[str, str] = {}
         for path in sorted(build_dir.rglob("*")):
             relative = path.relative_to(build_dir).as_posix()
@@ -6098,7 +8260,11 @@ class GenesisService:
             # it: the compiler writes the manifest before any reading exists, so
             # hashing one here would both diverge from the original build and
             # make a second reading invalidate the build it describes.
-            if path.is_file() and relative != "readback.json":
+            if (
+                path.is_file()
+                and relative != "readback.json"
+                and not relative.startswith("outside_code/")
+            ):
                 integrity[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
         if "build_manifest.json" in integrity:
             integrity["manifest_hash"] = integrity["build_manifest.json"]
@@ -6118,6 +8284,65 @@ class GenesisService:
             }
         )
         return str(build_dir.relative_to(self.workspace)), True
+
+    def _replay_child_payload(
+        self,
+        *,
+        source: Mapping[str, Any],
+        source_run_id: str,
+        build_ref: str,
+        child_run_id: str,
+        mode: ReplayMode,
+        boundary: str | None,
+        justification: str | None,
+        overrides: Mapping[str, Any] | None,
+        effective_factors: Mapping[str, Any],
+        effective_condition: Mapping[str, Any],
+        replication: int,
+        marked_process_ids: list[str],
+    ) -> dict[str, Any]:
+        """The run payload ``replay_run`` and the conformance check both create.
+
+        Building it once keeps every inherited field -- the condition, the
+        applied factors, the world, the cap and the unsupplied marked processes
+        -- the same in both children, so a check child is an ordinary full
+        replay child apart from its id and its in-memory watch.
+        """
+        return {
+            "id": child_run_id,
+            "study_id": source.get("study_id"),
+            "build": build_ref,
+            "replay_of": source_run_id,
+            "replay_mode": mode.value,
+            "replay_boundary": boundary,
+            "replay_justification": justification,
+            "replay_overrides": {
+                "requested": dict(overrides or {}),
+                "applied": dict(effective_factors),
+            },
+            # Effective-configuration inheritance (RPL-001): the branch keeps
+            # the source condition/factors/replication unless a branchable
+            # factor override produced a derived condition.
+            "condition_id": effective_condition["id"],
+            "condition": dict(effective_condition),
+            "replication": replication,
+            **({"replay_unsupplied_processes": marked_process_ids} if marked_process_ids else {}),
+            # The world and the cap are part of what was realised, so a
+            # branch that drops them re-runs a different configuration
+            # while claiming to reproduce this one: a replay of a
+            # world-b run was seeded from the package's world-a, and a
+            # replay of a capped run ran uncapped and read complete.
+            **(
+                {"initialization": dict(source["initialization"])}
+                if isinstance(source.get("initialization"), Mapping)
+                else {}
+            ),
+            **(
+                {"max_events": int(source["max_events"])}
+                if isinstance(source.get("max_events"), int)
+                else {}
+            ),
+        }
 
     def replay_run(
         self,
@@ -6213,6 +8438,10 @@ class GenesisService:
         build_path = self.resolve_path(build_ref)
         StudyCompiler.verify_build(build_path)
         processes = json.loads((build_path / "processes.json").read_text())
+        # A replay is not refused for a marked process it cannot supply (d110),
+        # but the child says which processes it could not reproduce: their
+        # executor is the build's own, which produces nothing.
+        marked_process_ids = _marked_process_ids(processes)
         # Every non-artifact replay re-executes study code live. Doing so under
         # code other than the source run's would present a different model as a
         # replay of the recorded one.
@@ -6221,13 +8450,27 @@ class GenesisService:
             source_manifest.get("executor_code") if isinstance(source_manifest, Mapping) else None
         )
         if isinstance(frozen_code, Mapping) and frozen_code:
-            changed_code = _changed_executor_code(frozen_code, _executor_code_identity(processes))
+            changed_code = _changed_executor_code(
+                frozen_code, _executor_code_identity(processes, build_path)
+            )
             if changed_code:
                 raise ValueError(
                     "REPLAY_CODE_CHANGED: the study code for "
                     f"{', '.join(changed_code)} differs from the code source run "
                     f"'{run_id}' ran; restore it to replay that run"
                 )
+        changed_extensions = _changed_used_extensions(
+            source_manifest, _used_extension_ids(build_path), self._extensions
+        )
+        if changed_extensions:
+            details = ", ".join(
+                f"{extension_id} {reason}" for extension_id, reason in changed_extensions.items()
+            )
+            raise ValueError(
+                "REPLAY_CODE_CHANGED: the used extensions differ from the record "
+                f"source run '{run_id}' froze ({details}); restore them to replay "
+                "that run"
+            )
         process_ids = {str(process["id"]) for process in processes}
         dependency_map = {
             str(process["id"]): list(process.get("dependencies", {}).get("after", []))
@@ -6301,148 +8544,6 @@ class GenesisService:
                     "configuration; re-run replay_preview and confirm"
                 )
         inherited_replication = int(source.get("replication", 1))
-        # Recorded substitution must cover every executor that invokes an
-        # LLM — generative AND semantic-evaluator — so FULL replay never makes
-        # a fresh provider call for either.
-        llm_ids = {
-            str(process["id"])
-            for process in processes
-            if process.get("executor", {}).get("mode") in {"generative", "semantic-evaluator"}
-        }
-        recorded = self._recorded_process_outputs(run_id, artifact_ids)
-        frozen_keys = self._frozen_invocation_keys(
-            run_id, recorded, phase_boundary=phase_boundary, event_boundary=event_boundary
-        )
-        # The phase up to which an unrecorded generative invocation counts as
-        # inside the frozen prefix. A phase boundary states it directly; an
-        # event boundary resolves to the phase that event was committed in.
-        guard_phase: int | None = phase_boundary
-        if guard_phase is None and event_boundary is not None:
-            for event in self.trace_run(run_id):
-                if str(event.get("event_id", "")) == event_boundary:
-                    guard_phase = int(event.get("phase", 0))
-                    break
-        executor_overrides: dict[str, Any] = {}
-        if mode == ReplayMode.FULL:
-            # FULL reuses recorded invocations for the complete
-            # trajectory and fails if required records are unavailable.
-            missing = sorted(llm_ids - set(recorded))
-            if missing:
-                raise ValueError(
-                    "REPLAY_EVIDENCE_INCOMPLETE: full replay requires recorded "
-                    "invocations for: " + ", ".join(missing)
-                )
-            for process_id in sorted(llm_ids):
-                executor_overrides[process_id] = _RecordedExecutor(
-                    recorded[process_id]
-                    if isinstance(recorded[process_id], list)
-                    else [
-                        {
-                            "outputs": recorded[process_id],
-                            "phase": 0,
-                            "attempt": 1,
-                            "actors": (),
-                            "order": 0,
-                        }
-                    ],
-                    source_run_id=run_id,
-                    process_id=process_id,
-                )
-        # Built lazily: the live executors a replay child would otherwise use.
-        live_executors: dict[str, Any] | None = None
-
-        def _live(process_id: str) -> Any:
-            nonlocal live_executors
-            if live_executors is None:
-                live_executors = self._build_executors(
-                    build_path,
-                    processes,
-                    self._build_schema_catalog(build_path),
-                    self._build_model_profiles(build_path),
-                    self._build_prompt_templates(build_path),
-                )
-            return live_executors.get(process_id)
-
-        for process in processes:
-            process_id = str(process["id"])
-            if mode == ReplayMode.FULL:
-                continue
-            guard_boundary = (
-                guard_phase
-                if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}
-                and guard_phase is not None
-                and process_id in llm_ids
-                else None
-            )
-            if process_id not in recorded:
-                # No recorded evidence at all. Its live executor would still be
-                # installed, so guard the frozen prefix explicitly.
-                if guard_boundary is not None:
-                    executor_overrides[process_id] = _FrozenPrefixGuard(
-                        _live(process_id),
-                        source_run_id=run_id,
-                        process_id=process_id,
-                        phase_boundary=guard_boundary,
-                        inclusive=phase_boundary is None,
-                    )
-                continue
-            if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
-                if phase_boundary is not None or event_boundary is not None:
-                    records = [dict(r) for r in recorded[process_id]]
-                    matching = [
-                        r
-                        for r in records
-                        if (process_id, r["phase"], r["attempt"], r["actors"]) in frozen_keys
-                    ]
-                    # Every invocation the SOURCE performed, frozen or not. An
-                    # invocation the source made after the boundary re-executes
-                    # live; one it never made is a divergence if it lands inside
-                    # the prefix. Source position does not survive a branch, so
-                    # a recorded suffix process is still bound by the boundary.
-                    known = {(r["phase"], r["attempt"], r["actors"]) for r in records}
-                    if not matching:
-                        if guard_boundary is not None:
-                            executor_overrides[process_id] = _SelectiveExecutor(
-                                [],
-                                frozen_keys=set(),
-                                fallback=_live(process_id),
-                                source_run_id=run_id,
-                                process_id=process_id,
-                                phase_boundary=guard_boundary,
-                                inclusive=phase_boundary is None,
-                                known_keys=known,
-                            )
-                        continue
-                    executor_overrides[process_id] = _SelectiveExecutor(
-                        matching,
-                        known_keys=known,
-                        phase_boundary=guard_boundary,
-                        inclusive=phase_boundary is None,
-                        frozen_keys={(r["phase"], r["attempt"], r["actors"]) for r in matching},
-                        fallback=_live(process_id),
-                        source_run_id=run_id,
-                        process_id=process_id,
-                    )
-                    continue
-                if process_id not in frozen_processes:
-                    continue
-            executor_overrides[process_id] = (
-                _RecordedExecutor(recorded[process_id], source_run_id=run_id, process_id=process_id)
-                if isinstance(recorded[process_id], list)
-                else _RecordedExecutor(
-                    [
-                        {
-                            "outputs": recorded[process_id],
-                            "phase": 0,
-                            "attempt": 1,
-                            "actors": (),
-                            "order": 0,
-                        }
-                    ],
-                    source_run_id=run_id,
-                    process_id=process_id,
-                )
-            )
         # RPL-T06: the child id is derived from the confirmed configuration, so a
         # duplicate confirmed submission returns the same child instead of a
         # fresh realization (idempotent retries).
@@ -6477,48 +8578,29 @@ class GenesisService:
                 break
             retry += 1
             replay_run_id = f"{run_id}-replay-{child_key}-retry{retry}"
-        # Only FULL reproduces the whole recorded trajectory from recordings.
-        # PARTIAL and BRANCH re-execute their suffix live, so a source marker in
-        # the frozen prefix says nothing about their own limit.
-        attempt_grants = (
-            self._replay_attempt_grants(run_id, replay_run_id) if mode == ReplayMode.FULL else {}
+        # One builder for both the first execution and every later one: the
+        # recorded executors and the attempt allowance are read from the
+        # source's committed rows, so an interrupted child resumed later is
+        # given what replay_run gave it (Issue #203).
+        executor_overrides, attempt_grants = self._replay_executor_plan(
+            run_id, mode, boundary, replay_run_id
         )
         try:
             self.create_run(
-                {
-                    "id": replay_run_id,
-                    "study_id": source.get("study_id"),
-                    "build": build_ref,
-                    "replay_of": run_id,
-                    "replay_mode": mode.value,
-                    "replay_boundary": boundary,
-                    "replay_justification": justification,
-                    "replay_overrides": {
-                        "requested": dict(overrides or {}),
-                        "applied": dict(effective_factors),
-                    },
-                    # Effective-configuration inheritance (RPL-001): the branch keeps
-                    # the source condition/factors/replication unless a branchable
-                    # factor override produced a derived condition.
-                    "condition_id": effective_condition["id"],
-                    "condition": dict(effective_condition),
-                    "replication": inherited_replication,
-                    # The world and the cap are part of what was realised, so a
-                    # branch that drops them re-runs a different configuration
-                    # while claiming to reproduce this one: a replay of a
-                    # world-b run was seeded from the package's world-a, and a
-                    # replay of a capped run ran uncapped and read complete.
-                    **(
-                        {"initialization": dict(source["initialization"])}
-                        if isinstance(source.get("initialization"), Mapping)
-                        else {}
-                    ),
-                    **(
-                        {"max_events": int(source["max_events"])}
-                        if isinstance(source.get("max_events"), int)
-                        else {}
-                    ),
-                }
+                self._replay_child_payload(
+                    source=source,
+                    source_run_id=run_id,
+                    build_ref=build_ref,
+                    child_run_id=replay_run_id,
+                    mode=mode,
+                    boundary=boundary,
+                    justification=justification,
+                    overrides=overrides,
+                    effective_factors=effective_factors,
+                    effective_condition=effective_condition,
+                    replication=inherited_replication,
+                    marked_process_ids=marked_process_ids,
+                )
             )
         except Exception as exc:
             if "ALREADY_EXISTS" in str(exc):
@@ -6534,6 +8616,8 @@ class GenesisService:
                         executor_overrides=executor_overrides,
                         _attempt_grants=attempt_grants or None,
                     )
+                    # The child just ran: its record, and so its result, is new.
+                    existing = self.get_run(replay_run_id)
                 return {
                     "run_id": replay_run_id,
                     "source_run_id": run_id,
@@ -6547,6 +8631,18 @@ class GenesisService:
                         "justification": justification,
                         "effective_condition": dict(existing.get("condition", {})),
                         "replication": int(existing.get("replication", 1)),
+                        **(
+                            {"replay_unsupplied_processes": existing["replay_unsupplied_processes"]}
+                            if "replay_unsupplied_processes" in existing
+                            else {}
+                        ),
+                        # A repeated full request returns the stored result and
+                        # does not compare again (Issue #333, criterion 11).
+                        **(
+                            {"replay_result": existing["replay_result"]}
+                            if "replay_result" in existing
+                            else {}
+                        ),
                     },
                 }
             raise
@@ -6555,6 +8651,7 @@ class GenesisService:
             executor_overrides=executor_overrides,
             _attempt_grants=attempt_grants or None,
         )
+        child = self.get_run(replay_run_id)
         return {
             "run_id": replay_run_id,
             "source_run_id": run_id,
@@ -6568,8 +8665,1032 @@ class GenesisService:
                 "justification": justification,
                 "effective_condition": dict(effective_condition),
                 "replication": inherited_replication,
+                **(
+                    {"replay_unsupplied_processes": marked_process_ids}
+                    if marked_process_ids
+                    else {}
+                ),
+                # The child's record and the returned lineage carry the same
+                # result (Issue #333, criterion 1).
+                **({"replay_result": child["replay_result"]} if "replay_result" in child else {}),
             },
         }
+
+    def check_conformance(self, run_id: str) -> dict[str, Any]:
+        """Compare a completed run with its own full replay's declared calls.
+
+        The check's own full replay child is made first. Only once that child has
+        settled -- ``completed`` or ``failed`` -- does every captured call of a
+        declaration-bound function get made again, in captured order, with the
+        same invocation and executor. Each pair is compared on its canonical
+        form and the ordered status table decides the report, which is plain
+        JSON-serialisable data.
+
+        The source refusals ``_conformance_replay`` raises propagate before any
+        child is made. A child that did not settle is not an error: no captured
+        call is made again and the table reports it ``incomplete``.
+        """
+        replay = self._conformance_replay(run_id)
+        child = replay["child"]
+        source = self.get_run(str(replay["source_run_id"]))
+        build_ref = source.get("build") or source.get("build_path")
+        build_path = self.resolve_path(str(build_ref)) if build_ref else None
+        processes = json.loads((build_path / "processes.json").read_text()) if build_path else []
+        declared = _declared_package_writes(processes, build_path)
+
+        functions: dict[str, dict[str, Any]] = {}
+        for process in processes:
+            if not isinstance(process, Mapping):
+                continue
+            process_id = str(process.get("id"))
+            if process_id not in declared:
+                continue
+            reference = executor_code_reference(process) or ""
+            package = _package_reference_parts(reference)
+            declaration_id = ""
+            if package is not None:
+                _, entry = _package_declaration_entry(build_path, *package)
+                if isinstance(entry, Mapping):
+                    declaration_id = str(entry.get("id", ""))
+            functions[process_id] = {
+                "process_id": process_id,
+                "declaration_id": declaration_id,
+                "reference": reference,
+                "calls": 0,
+                "agreed": 0,
+                "disagreed": 0,
+                "disagreements": [],
+            }
+
+        # Second calls happen only after the child settled: an unsettled child
+        # may still own its execution elsewhere, and the report has no way to
+        # say that a captured call was left uncompared without breaking
+        # ``agreed + disagreed == calls``. The table still reports it incomplete.
+        settled = str(child.get("status")) in {"completed", "failed"}
+        for call in replay["calls"] if settled else ():
+            function = functions.get(str(call["process_id"]))
+            if function is None:
+                continue
+            function["calls"] += 1
+            error = call.get("error")
+            first = _conformance_canonical(error if error is not None else call["result"])
+            try:
+                again = call["executor"].execute(call["invocation"])
+            except Exception as exc:  # noqa: BLE001 - a raised second call is compared
+                second = _conformance_canonical(exc)
+            else:
+                second = _conformance_canonical(again)
+            fields = _conformance_differing_fields(first, second)
+            if not fields:
+                function["agreed"] += 1
+                continue
+            function["disagreed"] += 1
+            function["disagreements"].append(
+                {
+                    "invocation_id": str(call["invocation_id"]),
+                    "phase": call["phase"],
+                    "actor_ids": list(call["actor_ids"]),
+                    "fields": fields,
+                    "first": first,
+                    "second": second,
+                }
+            )
+
+        ordered = [functions[process_id] for process_id in sorted(functions)]
+        labels = _process_code_labels(processes, build_path)
+        not_checked: list[dict[str, str]] = []
+        for process_id in sorted(labels):
+            if process_id in declared:
+                continue
+            label = labels[process_id]
+            if label.get("supplied_by_caller"):
+                not_checked_reason = "supplied_at_run_time"
+            elif label.get("opaque") == "unknown":
+                not_checked_reason = "declarations_unreadable"
+            elif label.get("outside_code"):
+                not_checked_reason = "outside_code"
+            else:
+                not_checked_reason = "undeclared_package_code"
+            not_checked.append({"process_id": process_id, "reason": not_checked_reason})
+
+        status, reason = _conformance_status(child, ordered)
+        return {
+            "run_id": str(replay["source_run_id"]),
+            "child_run_id": str(replay["child_run_id"]),
+            "child_status": str(child.get("status")),
+            "replay_result": child.get("replay_result"),
+            "status": status,
+            "reason": reason,
+            "compared_fields": list(_CONFORMANCE_COMPARED_FIELDS),
+            "not_compared": list(_CONFORMANCE_NOT_COMPARED_FIELDS),
+            "functions": ordered,
+            "not_checked": not_checked,
+        }
+
+    def _conformance_replay(self, run_id: str) -> dict[str, Any]:
+        """Run a fresh full replay child of a completed run, watching declared calls.
+
+        The child is an ordinary full replay child apart from its id and the
+        in-memory watch: it is created from the same source, executed with the
+        same recorded generative executors and attempt grants, and settled with
+        the same comparison. Each declaration-bound package executor is wrapped
+        only here, and the wrapper records the invocation before calling it,
+        then the result or the raised exception, before re-raising. The source
+        is never written and no provider is called.
+
+        Returns the source and child ids, the child's record as ``get_run``
+        reads it (still ``created`` when its execution was refused before it
+        ran), and the captured calls in execution order.
+        """
+        source = self.get_run(run_id)
+        if str(source.get("status")) != "completed":
+            raise ValueError(
+                f"CONFORMANCE_SOURCE_NOT_COMPLETED: run '{run_id}' is "
+                f"{source.get('status')!r}; a conformance check needs a completed run"
+            )
+        build_ref = source.get("build") or source.get("build_path")
+        if not build_ref:
+            raise ValueError(
+                f"CONFORMANCE_SOURCE_MISSING: run '{run_id}' has no compiled build; "
+                "a conformance check needs a compiled build"
+            )
+        try:
+            build_path = self.resolve_path(build_ref)
+            StudyCompiler.verify_build(build_path)
+        except Exception as exc:
+            raise ValueError(
+                f"CONFORMANCE_SOURCE_MISSING: run '{run_id}' names build "
+                f"'{build_ref}', which is not a compiled build a conformance check "
+                f"can replay: {exc}"
+            ) from exc
+        processes = json.loads((build_path / "processes.json").read_text())
+        protocol = json.loads((build_path / "protocol.json").read_text())
+        source_manifest = source.get("manifest")
+        frozen_code = (
+            source_manifest.get("executor_code") if isinstance(source_manifest, Mapping) else None
+        )
+        if isinstance(frozen_code, Mapping) and frozen_code:
+            changed_code = _changed_executor_code(
+                frozen_code, _executor_code_identity(processes, build_path)
+            )
+            if changed_code:
+                raise ValueError(
+                    "REPLAY_CODE_CHANGED: the study code for "
+                    f"{', '.join(changed_code)} differs from the code source run "
+                    f"'{run_id}' ran; restore it to replay that run"
+                )
+        changed_extensions = _changed_used_extensions(
+            source_manifest, _used_extension_ids(build_path), self._extensions
+        )
+        if changed_extensions:
+            details = ", ".join(
+                f"{extension_id} {reason}" for extension_id, reason in changed_extensions.items()
+            )
+            raise ValueError(
+                "REPLAY_CODE_CHANGED: the used extensions differ from the record "
+                f"source run '{run_id}' froze ({details}); restore them to replay "
+                "that run"
+            )
+        # A new child every time: a repeated ordinary replay returns its stored
+        # matched child (#333), which would have made no call to watch.
+        child_run_id = ""
+        while not child_run_id:
+            candidate = f"{run_id}-conformance-{uuid.uuid4().hex[:12]}"
+            try:
+                self.get_run(candidate)
+            except NotFoundError:
+                child_run_id = candidate
+        executor_overrides, attempt_grants = self._replay_executor_plan(
+            run_id, ReplayMode.FULL, None, child_run_id
+        )
+        calls: list[dict[str, Any]] = []
+        declared = _declared_package_writes(processes, build_path)
+        watched = [
+            process
+            for process in processes
+            if isinstance(process, Mapping) and str(process.get("id")) in declared
+        ]
+        if watched:
+            live = self._build_executors(
+                build_path,
+                watched,
+                self._build_schema_catalog(build_path),
+                self._build_model_profiles(build_path),
+                self._build_prompt_templates(build_path),
+            )
+            for process in watched:
+                process_id = str(process["id"])
+                executor = live.get(process_id)
+                if not isinstance(executor, CallableExecutor | StochasticExecutor):
+                    continue
+                reference = executor_code_reference(process)
+                package = _package_reference_parts(reference)
+                if package is None:
+                    continue
+                _, entry = _package_declaration_entry(build_path, *package)
+                declaration_id = str(entry.get("id", "")) if isinstance(entry, Mapping) else ""
+                executor_overrides[process_id] = _ConformanceExecutor(
+                    executor,
+                    calls=calls,
+                    process_id=process_id,
+                    declaration_id=declaration_id,
+                    reference=str(reference),
+                )
+        marked_process_ids = _marked_process_ids(processes)
+        source_condition = {
+            "id": str(source.get("condition_id", "base")),
+            "factors": dict((source.get("condition") or {}).get("factors", {})),
+        }
+        effective_factors = self._branch_factors(protocol, source_condition, {})
+        effective_condition = dict(source_condition)
+        inherited_replication = int(source.get("replication", 1))
+        self.create_run(
+            self._replay_child_payload(
+                source=source,
+                source_run_id=run_id,
+                build_ref=build_ref,
+                child_run_id=child_run_id,
+                mode=ReplayMode.FULL,
+                boundary=None,
+                justification=None,
+                overrides=None,
+                effective_factors=effective_factors,
+                effective_condition=effective_condition,
+                replication=inherited_replication,
+                marked_process_ids=marked_process_ids,
+            )
+        )
+        try:
+            self.execute_run(
+                child_run_id,
+                executor_overrides=executor_overrides,
+                _attempt_grants=attempt_grants or None,
+            )
+        except Exception:
+            # A failed replay child settles ``failed`` and raises; a child that
+            # did not settle stays ``created``. Both are returned with the child
+            # record, so ``check_conformance`` can report which happened instead
+            # of losing a child that never executed to an error.
+            pass
+        return {
+            "source_run_id": run_id,
+            "child_run_id": child_run_id,
+            "child": self.get_run(child_run_id),
+            "calls": calls,
+        }
+
+    def _compare_replay_result(self, child_run_id: str, source_run_id: str) -> dict[str, Any]:
+        """Compare a completed full replay child with its source (note T6, d124).
+
+        The result is ``matched`` only when every surface was read on both sides
+        and compared equal, on a source that did not change while it was read.
+        Each early exit returns ``not_comparable`` with its reason: the child's
+        recorded unsupplied processes, a source that is not completed, a source
+        with no committed state (an imported source, d124), a surface that
+        cannot be read, and a source that changed. A read error never reaches
+        the caller and never changes the child's status (Issue #333).
+        """
+        try:
+            child = self._replay_read("state", "child", lambda: self.get_run(child_run_id))
+            source = self._replay_read("state", "source", lambda: self.get_run(source_run_id))
+        except _ReplaySurfaceUnreadable as exc:
+            return {
+                "status": "not_comparable",
+                "reason": "surface_unreadable",
+                "surface": exc.surface,
+                "side": exc.side,
+                "error": exc.error,
+                "surfaces_compared": [],
+                "differences": [],
+            }
+        manifest = source.get("manifest")
+        origin = manifest.get("origin") if isinstance(manifest, Mapping) else None
+        source_imported = isinstance(origin, Mapping)
+        origin_id = origin.get("source_run_id") if isinstance(origin, Mapping) else None
+        source_identity = (
+            str(origin_id) if isinstance(origin_id, str) and origin_id else source_run_id
+        )
+        if "replay_unsupplied_processes" in child:
+            listed = child["replay_unsupplied_processes"]
+            return {
+                "status": "not_comparable",
+                "reason": "unsupplied_processes",
+                "unsupplied_processes": (
+                    sorted(str(item) for item in listed) if isinstance(listed, list | tuple) else []
+                ),
+                "source_imported": source_imported,
+                "surfaces_compared": [],
+            }
+        if source.get("status") != "completed":
+            return {
+                "status": "not_comparable",
+                "reason": "source_not_completed",
+                "source_status": source.get("status"),
+                "source_imported": source_imported,
+                "surfaces_compared": [],
+            }
+
+        differences: list[dict[str, Any]] = []
+        compared: list[str] = []
+        state_missing = False
+        current_surface, current_side = "state", "source"
+        try:
+            build_ref = source.get("build") or source.get("build_path")
+            build_path = (
+                self._replay_read("outcomes", "source", lambda: self.resolve_path(str(build_ref)))
+                if build_ref
+                else None
+            )
+            version_before = self._replay_read(
+                "state", "source", lambda: self.get_run(source_run_id).get("version")
+            )
+            marker_before = self._replay_read(
+                "events", "source", lambda: self.persistence.event_marker(source_run_id)
+            )
+
+            source_state = self._replay_read(
+                "state", "source", lambda: self.persistence.latest_state(source_run_id)
+            )
+            if source_state is None:
+                state_missing = True
+            else:
+                child_state = self._replay_read(
+                    "state", "child", lambda: self.persistence.latest_state(child_run_id)
+                )
+                compared.append("state")
+                if (
+                    child_state is None
+                    or child_state[0] != source_state[0]
+                    or child_state[1] != source_state[1]
+                ):
+                    differences.append(
+                        {
+                            "surface": "state",
+                            "source_state_version": source_state[0],
+                            "child_state_version": (
+                                None if child_state is None else child_state[0]
+                            ),
+                        }
+                    )
+
+            current_surface, current_side = "outcomes", "source"
+            plan = self._replay_read("outcomes", "source", lambda: self._replay_plan(build_path))
+            schemas = self._replay_read(
+                "outcomes", "source", lambda: self._replay_build_schemas(build_path)
+            )
+            catalog_ids = self._replay_read(
+                "datasets", "source", lambda: self._replay_artifact_catalog(build_path)
+            )
+
+            source_rows = self._replay_read(
+                "outcomes", "source", lambda: self.evaluate_outcomes(source_run_id)
+            )
+            child_rows = self._replay_read(
+                "outcomes", "child", lambda: self.evaluate_outcomes(child_run_id)
+            )
+            compared.append("outcomes")
+            differences.extend(
+                self._compare_replay_outcomes(
+                    plan,
+                    schemas,
+                    source_rows,
+                    child_rows,
+                    source_identity,
+                    child_run_id,
+                    catalog_ids,
+                )
+            )
+
+            current_surface, current_side = "datasets", "source"
+            source_datasets = self._replay_read(
+                "datasets", "source", lambda: self.run_datasets(source_run_id)
+            )
+            child_datasets = self._replay_read(
+                "datasets", "child", lambda: self.run_datasets(child_run_id)
+            )
+            compared.append("datasets")
+            differences.extend(
+                self._compare_replay_datasets(
+                    plan,
+                    source_datasets,
+                    child_datasets,
+                    source_identity,
+                    child_run_id,
+                    catalog_ids,
+                )
+            )
+
+            current_surface, current_side = "events", "source"
+            source_events = self._replay_read(
+                "events",
+                "source",
+                lambda: self._replay_event_projections(source_run_id, "source"),
+            )
+            child_events = self._replay_read(
+                "events",
+                "child",
+                lambda: self._replay_event_projections(child_run_id, "child"),
+            )
+            compared.append("events")
+            differences.extend(self._compare_replay_events(source_events, child_events))
+
+            current_surface, current_side = "state", "source"
+            version_after = self._replay_read(
+                "state", "source", lambda: self.get_run(source_run_id).get("version")
+            )
+            current_surface, current_side = "events", "source"
+            marker_after = self._replay_read(
+                "events", "source", lambda: self.persistence.event_marker(source_run_id)
+            )
+            if version_after != version_before or marker_after != marker_before:
+                return {
+                    "status": "not_comparable",
+                    "reason": "source_changed",
+                    "source_imported": source_imported,
+                    "surfaces_compared": compared,
+                    "differences": differences,
+                }
+        except _ReplaySurfaceUnreadable as exc:
+            return {
+                "status": "not_comparable",
+                "reason": "surface_unreadable",
+                "surface": exc.surface,
+                "side": exc.side,
+                "error": exc.error,
+                "source_imported": source_imported,
+                "surfaces_compared": compared,
+                "differences": differences,
+            }
+        except Exception as exc:  # noqa: BLE001 - a comparison error must not fail the child
+            return {
+                "status": "not_comparable",
+                "reason": "surface_unreadable",
+                "surface": current_surface,
+                "side": current_side,
+                "error": str(exc),
+                "source_imported": source_imported,
+                "surfaces_compared": compared,
+                "differences": differences,
+            }
+
+        if state_missing:
+            return {
+                "status": "not_comparable",
+                "reason": "source_state_missing",
+                "source_imported": source_imported,
+                "surfaces_compared": compared,
+                "differences": differences,
+            }
+        if differences:
+            return {
+                "status": "mismatched",
+                "source_imported": source_imported,
+                "surfaces_compared": compared,
+                "differences": differences,
+            }
+        return {
+            "status": "matched",
+            "source_imported": source_imported,
+            "surfaces_compared": compared,
+            "differences": [],
+        }
+
+    def _replay_result_mismatch_reason(
+        self, source_run_id: str, result: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The ``failed_by`` a ``mismatched`` full replay child records.
+
+        The error names the source run and the first difference of each surface,
+        and states how many differences the result holds; the full list stays in
+        ``replay_result``. It is bounded to the 300 characters every
+        ``failed_by`` error is cut to, so the count and the source id come first.
+        """
+        differences = [
+            entry for entry in result.get("differences") or [] if isinstance(entry, Mapping)
+        ]
+        parts = [f"source '{source_run_id}' differs on {len(differences)} differences"]
+        for surface in ("state", "outcomes", "datasets", "events"):
+            entry = next((item for item in differences if item.get("surface") == surface), None)
+            if entry is None:
+                continue
+            if surface == "state":
+                parts.append(f"state version {entry.get('source_state_version')}")
+            elif surface == "outcomes":
+                parts.append(f"outcome {entry.get('outcome_id')}")
+            elif surface == "datasets":
+                parts.append(f"dataset {entry.get('dataset_id')}")
+            else:
+                parts.append(f"event {entry.get('process_id')} phase {entry.get('phase')}")
+        reason = self._failed_by(None, RuntimeError("REPLAY_RESULT_MISMATCH: " + "; ".join(parts)))
+        reason["kind"] = _REPLAY_RESULT_MISMATCH
+        return reason
+
+    @staticmethod
+    def _replay_read(surface: str, side: str, reader: Callable[[], Any]) -> Any:
+        """Run one comparison read, naming its surface and side when it fails."""
+        try:
+            return reader()
+        except _ReplaySurfaceUnreadable:
+            raise
+        except Exception as exc:
+            raise _ReplaySurfaceUnreadable(surface, side, str(exc)) from exc
+
+    @staticmethod
+    def _replay_plan(build_path: Path | None) -> dict[str, Any]:
+        if build_path is None:
+            return {"outcomes": [], "datasets": []}
+        return compile_outcome_plan(build_path)
+
+    @staticmethod
+    def _replay_build_schemas(build_path: Path | None) -> dict[str, Any]:
+        if build_path is None:
+            return {}
+        path = build_path / "schemas.json"
+        if not path.is_file():
+            return {}
+        schemas = json.loads(path.read_text())
+        return schemas if isinstance(schemas, dict) else {}
+
+    @staticmethod
+    def _replay_artifact_catalog(build_path: Path | None) -> tuple[str, ...]:
+        if build_path is None:
+            return ()
+        path = build_path / "artifact_catalog.json"
+        if not path.is_file():
+            return ()
+        entries = json.loads(path.read_text())
+        return tuple(
+            sorted(
+                {
+                    str(entry["id"])
+                    for entry in entries
+                    if isinstance(entry, Mapping) and entry.get("id")
+                }
+            )
+        )
+
+    @staticmethod
+    def _compare_replay_outcomes(
+        plan: Mapping[str, Any],
+        schemas: Mapping[str, Any],
+        source_rows: Iterable[Mapping[str, Any]],
+        child_rows: Iterable[Mapping[str, Any]],
+        source_identity: str,
+        child_identity: str,
+        catalog_ids: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Compare outcome relations by their declared id, in returned order."""
+        definitions = [
+            definition
+            for definition in plan.get("outcomes") or []
+            if isinstance(definition, Mapping) and definition.get("id")
+        ]
+        declared = {str(definition["id"]) for definition in definitions}
+        study_fields = {
+            str(definition["id"]): _replay_outcome_study_fields(definition, schemas)
+            for definition in definitions
+        }
+
+        def grouped(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+            relations: dict[str, list[Mapping[str, Any]]] = {}
+            for row in rows or []:
+                if not isinstance(row, Mapping):
+                    continue
+                relations.setdefault(str(row.get("outcome_id") or ""), []).append(row)
+            return relations
+
+        left = grouped(source_rows)
+        right = grouped(child_rows)
+        differences: list[dict[str, Any]] = []
+        for outcome_id in sorted(declared | set(left) | set(right)):
+            fields = study_fields.get(outcome_id, frozenset())
+            try:
+                source_relation = [
+                    _replay_mapped_row(row, source_identity, catalog_ids, fields)
+                    for row in left.get(outcome_id, [])
+                ]
+            except Exception as exc:  # noqa: BLE001 - name the side that failed
+                raise _ReplaySurfaceUnreadable("outcomes", "source", str(exc)) from exc
+            try:
+                child_relation = [
+                    _replay_mapped_row(row, child_identity, catalog_ids, fields)
+                    for row in right.get(outcome_id, [])
+                ]
+            except Exception as exc:  # noqa: BLE001 - name the side that failed
+                raise _ReplaySurfaceUnreadable("outcomes", "child", str(exc)) from exc
+            if source_relation == child_relation:
+                continue
+            entry: dict[str, Any] = {"surface": "outcomes", "outcome_id": outcome_id}
+            if source_relation and not child_relation:
+                entry["side"] = "source"
+            elif child_relation and not source_relation:
+                entry["side"] = "child"
+            differences.append(entry)
+        return differences
+
+    @staticmethod
+    def _compare_replay_datasets(
+        plan: Mapping[str, Any],
+        source_pair: tuple[Mapping[str, list[dict[str, Any]]], Mapping[str, Any]],
+        child_pair: tuple[Mapping[str, list[dict[str, Any]]], Mapping[str, Any]],
+        source_identity: str,
+        child_identity: str,
+        catalog_ids: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Compare dataset tables and their dictionary entries by dataset id."""
+        definitions = {
+            str(definition["id"]): definition
+            for definition in plan.get("datasets") or []
+            if isinstance(definition, Mapping) and definition.get("id")
+        }
+        source_tables, source_dictionary = source_pair
+        child_tables, child_dictionary = child_pair
+        differences: list[dict[str, Any]] = []
+        for dataset_id in sorted(set(source_tables) | set(child_tables)):
+            if (dataset_id in source_tables) != (dataset_id in child_tables):
+                differences.append({"surface": "datasets", "dataset_id": dataset_id})
+                continue
+            fields = _replay_dataset_study_fields(definitions.get(dataset_id, {}))
+            try:
+                source_rows = [
+                    _replay_mapped_row(row, source_identity, catalog_ids, fields)
+                    for row in source_tables.get(dataset_id, [])
+                    if isinstance(row, Mapping)
+                ]
+            except Exception as exc:  # noqa: BLE001 - name the side that failed
+                raise _ReplaySurfaceUnreadable("datasets", "source", str(exc)) from exc
+            try:
+                child_rows = [
+                    _replay_mapped_row(row, child_identity, catalog_ids, fields)
+                    for row in child_tables.get(dataset_id, [])
+                    if isinstance(row, Mapping)
+                ]
+            except Exception as exc:  # noqa: BLE001 - name the side that failed
+                raise _ReplaySurfaceUnreadable("datasets", "child", str(exc)) from exc
+            if source_rows != child_rows:
+                differences.append({"surface": "datasets", "dataset_id": dataset_id})
+                continue
+            source_entry = _replay_mapped_dictionary(source_dictionary.get(dataset_id), fields)
+            child_entry = _replay_mapped_dictionary(child_dictionary.get(dataset_id), fields)
+            if source_entry != child_entry:
+                differences.append({"surface": "datasets", "dataset_id": dataset_id})
+        return differences
+
+    def _replay_event_projections(self, run_id: str, side: str) -> list[dict[str, Any]]:
+        """Each committed event on its six-part projection (Issue #333, criterion 5)."""
+        artifacts = self.persistence.list_artifacts(run_id)
+        payloads: dict[str, Mapping[str, Any]] = {}
+        declared: list[tuple[str, Mapping[str, Any]]] = []
+        for artifact in artifacts:
+            artifact_id = str(artifact.get("artifact_id") or "")
+            raw = artifact.get("payload")
+            payload: Any
+            try:
+                if isinstance(raw, Mapping):
+                    payload = dict(raw)
+                elif isinstance(raw, str | bytes | bytearray):
+                    payload = json.loads(raw)
+                else:
+                    raise ValueError("payload is not an object")
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise _ReplaySurfaceUnreadable(
+                    "events", side, f"artifact {artifact_id!r} could not be read: {exc}"
+                ) from exc
+            if not isinstance(payload, Mapping):
+                raise _ReplaySurfaceUnreadable(
+                    "events", side, f"artifact {artifact_id!r} is not an object"
+                )
+            payloads[artifact_id] = payload
+            catalog_id = payload.get("declared_artifact_id")
+            if isinstance(catalog_id, str):
+                declared.append((catalog_id, payload))
+        declared.sort(key=lambda item: item[0])
+        projections: list[dict[str, Any]] = []
+        events = self.persistence.iter_events(
+            run_id,
+            exclude_fields=(
+                "state_delta",
+                "metadata",
+                "context",
+                "events",
+                "scheduling_effects",
+            ),
+        )
+        for event in events:
+            kind = str(event.get("kind") or "")
+            output_digest: str | None = None
+            if kind == "process_completed":
+                event_id = str(event.get("event_id") or "")
+                attempt = payloads.get(event_id)
+                outputs = attempt.get("outputs") if attempt is not None else None
+                if not isinstance(outputs, Mapping):
+                    raise _ReplaySurfaceUnreadable(
+                        "events",
+                        side,
+                        f"process_completed event {event_id!r} has no attempt artifact",
+                    )
+                combined: dict[str, Any] = {"outputs": dict(outputs)}
+                for catalog_id, payload in declared:
+                    if str(payload.get("producer_event") or "") == event_id:
+                        combined[catalog_id] = payload.get("value")
+                output_digest = hashlib.sha256(_replay_canonical(combined).encode()).hexdigest()
+            actors = event.get("actors")
+            projections.append(
+                {
+                    "process_id": event.get("process_id"),
+                    "actors": list(actors) if isinstance(actors, list | tuple) else [],
+                    "phase": event.get("phase"),
+                    "kind": kind,
+                    "state_version": event.get("state_version"),
+                    "output_digest": output_digest,
+                }
+            )
+        return sorted(projections, key=_replay_canonical)
+
+    @staticmethod
+    def _compare_replay_events(
+        source_projections: list[dict[str, Any]],
+        child_projections: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Compare the sorted projections; name what only one side committed."""
+        try:
+            source_keys = [_replay_canonical(item) for item in source_projections]
+        except Exception as exc:  # noqa: BLE001 - name the side that failed
+            raise _ReplaySurfaceUnreadable("events", "source", str(exc)) from exc
+        try:
+            child_keys = [_replay_canonical(item) for item in child_projections]
+        except Exception as exc:  # noqa: BLE001 - name the side that failed
+            raise _ReplaySurfaceUnreadable("events", "child", str(exc)) from exc
+        if source_keys == child_keys:
+            return []
+
+        def counts(keys: Iterable[str]) -> dict[str, int]:
+            counted: dict[str, int] = {}
+            for key in keys:
+                counted[key] = counted.get(key, 0) + 1
+            return counted
+
+        source_counts = counts(source_keys)
+        child_counts = counts(child_keys)
+        differences: list[dict[str, Any]] = []
+        for projection, key in zip(source_projections, source_keys, strict=True):
+            if source_counts[key] > child_counts.get(key, 0):
+                differences.append(
+                    {
+                        "surface": "events",
+                        "process_id": projection.get("process_id"),
+                        "phase": projection.get("phase"),
+                        "side": "source",
+                    }
+                )
+        for projection, key in zip(child_projections, child_keys, strict=True):
+            if child_counts[key] > source_counts.get(key, 0):
+                differences.append(
+                    {
+                        "surface": "events",
+                        "process_id": projection.get("process_id"),
+                        "phase": projection.get("phase"),
+                        "side": "child",
+                    }
+                )
+        return differences
+
+    def _replay_executor_plan(
+        self,
+        source_run_id: str,
+        mode: ReplayMode,
+        boundary: str | None,
+        child_run_id: str,
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        """Build a replay child's executor overrides and attempt grants.
+
+        The one builder both ``replay_run`` and a later execution of a replay
+        child use: the recorded outputs, the frozen keys, the prefix and the
+        grant are read from the source's committed rows, so a child continued
+        after an interruption runs with what it was started with. A stored
+        boundary that no longer resolves against the source raises the
+        ``REPLAY_BOUNDARY…`` refusal ``replay_run`` raises today; the caller
+        decides how to report it.
+        """
+        if mode not in {ReplayMode.FULL, ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+            raise ValueError(
+                f"REPLAY_CONFIGURATION_INVALID: {mode.value} replay makes no replay child"
+            )
+        if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH} and not boundary:
+            raise ValueError(
+                f"REPLAY_CONFIGURATION_INVALID: {mode.value} replay requires a boundary"
+            )
+        source = self.get_run(source_run_id)
+        build_ref = source.get("build") or source.get("build_path")
+        if not build_ref:
+            raise ValueError("REPLAY_SOURCE_MISSING: source run has no compiled build")
+        build_path = self.resolve_path(build_ref)
+        StudyCompiler.verify_build(build_path)
+        processes = json.loads((build_path / "processes.json").read_text())
+        process_ids = {str(process["id"]) for process in processes}
+        dependency_map = {
+            str(process["id"]): list(process.get("dependencies", {}).get("after", []))
+            for process in processes
+        }
+        _, phase_boundary, event_boundary, frozen_processes = self._normalize_boundary(
+            mode, boundary, process_ids, dependency_map
+        )
+        # A phase boundary beyond the source's executed phases has no retained
+        # evidence; the source can only gain phases, so a boundary valid when
+        # the child was made still holds, and one that does not is refused the
+        # same way replay_run refuses it.
+        if phase_boundary is not None and mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+            executed_phases = {int(e.get("phase", 0)) for e in self.trace_run(source_run_id)}
+            if not executed_phases:
+                raise ValueError(
+                    "REPLAY_BOUNDARY_UNSUPPORTED: source run has no executed "
+                    f"phases; there is no checkpoint evidence for phase boundary {phase_boundary}"
+                )
+            if phase_boundary > (max(executed_phases) + 1):
+                raise ValueError(
+                    "REPLAY_BOUNDARY_UNSUPPORTED: phase boundary "
+                    f"{phase_boundary} is beyond the source run's executed phases "
+                    f"(max {max(executed_phases)})"
+                )
+        # Recorded substitution must cover every executor that invokes an
+        # LLM — generative AND semantic-evaluator — so FULL replay never makes
+        # a fresh provider call for either.
+        llm_ids = {
+            str(process["id"])
+            for process in processes
+            if process.get("executor", {}).get("mode") in {"generative", "semantic-evaluator"}
+        }
+        recorded = self._recorded_process_outputs(source_run_id, ())
+        frozen_keys = self._frozen_invocation_keys(
+            source_run_id,
+            recorded,
+            phase_boundary=phase_boundary,
+            event_boundary=event_boundary,
+        )
+        # The invocations a partial or branch replay serves from recordings. The
+        # prefix gets the same allowance full replay computes, but only for
+        # these; the live suffix starts at the declared limit. An invocation the
+        # records cannot carry as far as the source got is refused here, before
+        # any child run exists.
+        prefix: set[tuple[str, tuple[str, ...], int | float]] = set()
+        if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+            prefix = self._prefix_invocation_coordinates(
+                source_run_id,
+                phase_boundary=phase_boundary,
+                event_boundary=event_boundary,
+                frozen_processes=frozen_processes,
+            )
+            self._refuse_unreachable_prefix_attempts(source_run_id, processes, prefix=prefix)
+        if mode == ReplayMode.FULL and self._stored_replay_lineage(source_run_id) is not None:
+            # An imported replay child has no replay_of to follow for the grant
+            # its ancestor earned, so a FULL replay must be refused by the
+            # ancestor's name before any child or executor exists.
+            self._refuse_unreachable_full_attempts(source_run_id, processes)
+        # The phase up to which an unrecorded generative invocation counts as
+        # inside the frozen prefix. A phase boundary states it directly; an
+        # event boundary resolves to the phase that event was committed in.
+        guard_phase: int | None = phase_boundary
+        if guard_phase is None and event_boundary is not None:
+            for event in self.trace_run(source_run_id):
+                if str(event.get("event_id", "")) == event_boundary:
+                    guard_phase = int(event.get("phase", 0))
+                    break
+        executor_overrides: dict[str, Any] = {}
+        if mode == ReplayMode.FULL:
+            # FULL reuses recorded invocations for the complete
+            # trajectory and fails if required records are unavailable.
+            missing = sorted(llm_ids - set(recorded))
+            if missing:
+                raise ValueError(
+                    "REPLAY_EVIDENCE_INCOMPLETE: full replay requires recorded "
+                    "invocations for: " + ", ".join(missing)
+                )
+            for process_id in sorted(llm_ids):
+                executor_overrides[process_id] = _RecordedExecutor(
+                    recorded[process_id]
+                    if isinstance(recorded[process_id], list)
+                    else [
+                        {
+                            "outputs": recorded[process_id],
+                            "phase": 0,
+                            "attempt": 1,
+                            "actors": (),
+                            "order": 0,
+                        }
+                    ],
+                    source_run_id=source_run_id,
+                    process_id=process_id,
+                )
+        # Built lazily: the live executors a replay child would otherwise use.
+        live_executors: dict[str, Any] | None = None
+
+        def _live(process_id: str) -> Any:
+            nonlocal live_executors
+            if live_executors is None:
+                live_executors = self._build_executors(
+                    build_path,
+                    processes,
+                    self._build_schema_catalog(build_path),
+                    self._build_model_profiles(build_path),
+                    self._build_prompt_templates(build_path),
+                )
+            return live_executors.get(process_id)
+
+        for process in processes:
+            process_id = str(process["id"])
+            if mode == ReplayMode.FULL:
+                continue
+            guard_boundary = (
+                guard_phase
+                if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}
+                and guard_phase is not None
+                and process_id in llm_ids
+                else None
+            )
+            if process_id not in recorded:
+                # No recorded evidence at all. Its live executor would still be
+                # installed, so guard the frozen prefix explicitly.
+                if guard_boundary is not None:
+                    executor_overrides[process_id] = _FrozenPrefixGuard(
+                        _live(process_id),
+                        source_run_id=source_run_id,
+                        process_id=process_id,
+                        phase_boundary=guard_boundary,
+                        inclusive=phase_boundary is None,
+                    )
+                continue
+            if mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+                if phase_boundary is not None or event_boundary is not None:
+                    records = [dict(r) for r in recorded[process_id]]
+                    matching = [
+                        r
+                        for r in records
+                        if (process_id, r["phase"], r["attempt"], r["actors"]) in frozen_keys
+                    ]
+                    # Every invocation the SOURCE performed, frozen or not. An
+                    # invocation the source made after the boundary re-executes
+                    # live; one it never made is a divergence if it lands inside
+                    # the prefix. Source position does not survive a branch, so
+                    # a recorded suffix process is still bound by the boundary.
+                    known = {(r["phase"], r["attempt"], r["actors"]) for r in records}
+                    if not matching:
+                        if guard_boundary is not None:
+                            executor_overrides[process_id] = _SelectiveExecutor(
+                                [],
+                                frozen_keys=set(),
+                                fallback=_live(process_id),
+                                source_run_id=source_run_id,
+                                process_id=process_id,
+                                phase_boundary=guard_boundary,
+                                inclusive=phase_boundary is None,
+                                known_keys=known,
+                            )
+                        continue
+                    executor_overrides[process_id] = _SelectiveExecutor(
+                        matching,
+                        known_keys=known,
+                        phase_boundary=guard_boundary,
+                        inclusive=phase_boundary is None,
+                        frozen_keys={(r["phase"], r["attempt"], r["actors"]) for r in matching},
+                        fallback=_live(process_id),
+                        source_run_id=source_run_id,
+                        process_id=process_id,
+                    )
+                    continue
+                if process_id not in frozen_processes:
+                    continue
+            executor_overrides[process_id] = (
+                _RecordedExecutor(
+                    recorded[process_id],
+                    source_run_id=source_run_id,
+                    process_id=process_id,
+                )
+                if isinstance(recorded[process_id], list)
+                else _RecordedExecutor(
+                    [
+                        {
+                            "outputs": recorded[process_id],
+                            "phase": 0,
+                            "attempt": 1,
+                            "actors": (),
+                            "order": 0,
+                        }
+                    ],
+                    source_run_id=source_run_id,
+                    process_id=process_id,
+                )
+            )
+        # FULL reproduces the whole recorded trajectory from recordings, so its
+        # grant covers every invocation. PARTIAL and BRANCH replay only the
+        # frozen prefix, so they get the same allowance restricted to it; the
+        # suffix is re-executed live and starts at the declared limit.
+        if mode == ReplayMode.FULL:
+            attempt_grants = self._replay_attempt_grants(source_run_id, child_run_id)
+        elif mode in {ReplayMode.PARTIAL, ReplayMode.BRANCH}:
+            attempt_grants = self._replay_attempt_grants(source_run_id, child_run_id, prefix=prefix)
+        else:
+            attempt_grants = {}
+        return executor_overrides, attempt_grants
 
     def _recorded_process_outputs(
         self, run_id: str, artifact_ids: tuple[str, ...]
@@ -6607,7 +9728,13 @@ class GenesisService:
             recorded.setdefault(process_id, []).append(entry)
         return recorded
 
-    def _replay_attempt_grants(self, run_id: str, child_run_id: str) -> dict[str, int]:
+    def _replay_attempt_grants(
+        self,
+        run_id: str,
+        child_run_id: str,
+        *,
+        prefix: set[tuple[str, tuple[str, ...], int | float]] | None = None,
+    ) -> dict[str, int]:
         """The lineage's attempt grants, keyed by the replay child's invocation ids.
 
         An invocation that exhausted its attempts on invalid output committed
@@ -6618,20 +9745,95 @@ class GenesisService:
         be allowed as far as the source got.
 
         A replay child is a new run whose ledger has no marker of its own, so
-        replaying that child must find the allowance the root earned. The count
-        is therefore read along the whole chain of ``full`` replay links, from
-        the source back through its ancestors: a full replay child was itself
-        granted whatever its own lineage earned. The walk follows ``replay_of``
-        only while a visited run is a FULL replay; a partial, branch or artifact
-        child re-executes its suffix live, so its own markers are all it can
-        claim. A cyclic lineage is refused, and a missing ancestor ends the walk,
-        as for ``_resolve_seed_scheme``. Only committed rows are read; the child
+        replaying that child must find the allowance its ancestors earned. The
+        count is therefore read along the whole chain of ``replay_of`` links,
+        from the source back through its ancestors. A ``full`` link passes on
+        the parent's lineage whole: a full replay child was granted whatever its
+        own lineage earned. A ``partial`` or ``branch`` link re-executed only
+        its frozen prefix from recordings and its suffix live, so it passes on
+        the parent's lineage restricted to the invocations inside that link's
+        prefix; a marker the link's own live suffix earned is its own and no
+        marker of the parent's is added for it. Restrictions compose: a count
+        from far up the lineage reaches the child only if it lies inside every
+        partial or branch prefix between them. An ``artifact`` link, a missing
+        parent and a boundary that cannot be resolved against its parent
+        contribute nothing and end the walk, as for ``_resolve_seed_scheme``; a
+        cyclic lineage is refused. Only committed rows are read; the child
         writes no marker, and ``RunController._attempt_limit`` remains the one
         rule that reads the result.
+
+        A partial or branch replay's frozen prefix re-executes from recordings,
+        so it gets that same allowance, restricted by ``prefix`` to the
+        invocations inside its own boundary: an invocation the child re-executes
+        live is a new realisation and starts at the declared limit.
+        """
+        counts = self._replay_attempt_grant_counts(run_id)
+        if prefix is not None:
+            counts = {key: count for key, count in counts.items() if key in prefix}
+        return {
+            _invocation_id_for(child_run_id, process_id, actors, phase): count
+            for (process_id, actors, phase), count in counts.items()
+        }
+
+    def _replay_link_prefix(
+        self, link: Mapping[str, Any], parent_id: str
+    ) -> set[tuple[str, tuple[str, ...], int | float]] | None:
+        """The invocations a stored partial or branch link copied from its parent.
+
+        The link's stored ``replay_mode`` and ``replay_boundary`` are parsed by
+        the one boundary parser, and its prefix is read from the parent's
+        committed rows by the one prefix rule. ``None`` means the link cannot be
+        resolved against its parent -- the parent's record is gone, or its
+        boundary names an event the parent's trace does not hold -- so the link
+        contributes nothing and ends the walk. The walk never raises a boundary
+        error of its own.
+        """
+        boundary = link.get("replay_boundary")
+        if not isinstance(boundary, str) or not boundary:
+            return None
+        try:
+            mode = ReplayMode(str(link.get("replay_mode")))
+        except ValueError:
+            return None
+        try:
+            self.get_run(parent_id)
+        except NotFoundError:
+            return None
+        # A process selection is dependency-closed when the link is made, and
+        # its names are the processes the prefix freezes. Parsing the boundary
+        # here only has to recover its parts, not re-validate the link.
+        process_ids = {name.strip() for name in boundary.split(",") if name.strip()}
+        try:
+            _, phase_boundary, event_boundary, frozen_processes = self._normalize_boundary(
+                mode, boundary, process_ids
+            )
+            return self._prefix_invocation_coordinates(
+                parent_id,
+                phase_boundary=phase_boundary,
+                event_boundary=event_boundary,
+                frozen_processes=frozen_processes,
+            )
+        except ValueError:
+            return None
+
+    def _replay_attempt_grant_counts(
+        self, run_id: str
+    ) -> dict[tuple[str, tuple[str, ...], int | float], int]:
+        """Count each invocation's ``output_invalid`` markers along the readable lineage.
+
+        A ``full`` link passes on its parent's lineage whole; a ``partial`` or
+        ``branch`` link passes on only the part inside its own frozen prefix,
+        and the prefixes compose along the chain. A missing ancestor, an
+        artifact link or an unresolvable boundary ends the walk, and a cyclic
+        lineage is refused.
         """
         counts: dict[tuple[str, tuple[str, ...], int | float], int] = {}
         current_id = run_id
         seen: set[str] = set()
+        # The coordinates an ancestor may contribute: ``None`` until a partial
+        # or branch link restricts them, then the intersection of every such
+        # link's prefix between the child and that ancestor.
+        allowed: set[tuple[str, tuple[str, ...], int | float]] | None = None
         while True:
             if current_id in seen:
                 raise ValueError("REPLAY_LINEAGE_INVALID: cyclic attempt-grant lineage")
@@ -6657,15 +9859,27 @@ class GenesisService:
                     tuple(str(actor) for actor in event.get("actors") or ()),
                     event.get("phase", 0),
                 )
+                if allowed is not None and key not in allowed:
+                    continue
                 counts[key] = counts.get(key, 0) + 1
             parent = str(current.get("replay_of") or "")
-            if not parent or current.get("replay_mode") != ReplayMode.FULL.value:
+            if not parent:
                 break
-            current_id = parent
-        return {
-            _invocation_id_for(child_run_id, process_id, actors, phase): count
-            for (process_id, actors, phase), count in counts.items()
-        }
+            mode = str(current.get("replay_mode") or "")
+            if mode == ReplayMode.FULL.value:
+                current_id = parent
+                continue
+            if mode in {ReplayMode.PARTIAL.value, ReplayMode.BRANCH.value}:
+                if parent in seen:
+                    raise ValueError("REPLAY_LINEAGE_INVALID: cyclic attempt-grant lineage")
+                prefix = self._replay_link_prefix(current, parent)
+                if prefix is None:
+                    break
+                allowed = prefix if allowed is None else allowed & prefix
+                current_id = parent
+                continue
+            break
+        return counts
 
     def _committed_effects(self, run_id: str) -> dict[tuple[str, int], dict[str, Any]]:
         """The consequences each recorded invocation actually committed.
@@ -7499,14 +10713,42 @@ class GenesisService:
             ),
         )
 
-    def _approved_upstream_projections(self, session: Any) -> dict[str, str]:
+    def _load_stored_package(self, specification_id: str) -> dict[str, Any] | None:
+        """The stored canonical package, or None when it cannot be read.
+
+        A request is not the place to refuse a package: a missing, partial or
+        invalid stored package gives the "none" form of the theory sections and
+        leaves the upstream projections empty, as they were before any stage
+        was approved.
+        """
         from genesis.compiler import StudyCompiler
 
-        directory = self._specification_dir(session.specification_id)
+        directory = self._specification_dir(specification_id)
         if not (directory / "metadata.json").is_file():
+            return None
+        try:
+            return StudyCompiler(directory, stored=True)._load()
+        except Exception:  # noqa: BLE001 - an unreadable package must not fail a request
+            return None
+
+    def _declared_theory_inputs(self, session: Any) -> tuple[dict[str, list[str]], set[str]]:
+        """The edges openness declares and the mechanism ids the domain declares."""
+        from genesis.compiler import read_declared_theory_inputs
+
+        loaded = self._load_stored_package(session.specification_id)
+        if loaded is None:
+            return {}, set()
+        return read_declared_theory_inputs(loaded)
+
+    def _approved_upstream_projections(self, session: Any) -> dict[str, str]:
+        loaded = self._load_stored_package(session.specification_id)
+        if loaded is None:
             return {}
-        loaded = StudyCompiler(directory, stored=True)._load()
-        workflow = self._workflow_registry.get(session.workflow_id)
+        canonical = {
+            name: model.model_dump(mode="json") if hasattr(model, "model_dump") else model
+            for name, model in loaded.items()
+        }
+        workflow = self._elicitation_engine.workflow_for(session)
         projections: dict[str, str] = {}
         for stage in workflow.stages:
             if stage.id == session.current_stage:
@@ -7516,13 +10758,31 @@ class GenesisService:
                 continue
             for owned in stage.owned_paths:
                 section = owned.strip("/") or ""
-                if section not in loaded:
+                parts = [part for part in section.split("/") if part]
+                if not parts:
                     continue
-                value = loaded[section]
-                if hasattr(value, "model_dump"):
-                    value = value.model_dump(mode="json")
-                if isinstance(value, dict):
-                    projections[section] = yaml.safe_dump(value, sort_keys=False)
+                value: Any = canonical
+                found = True
+                for part in parts:
+                    if isinstance(value, Mapping) and part in value:
+                        value = value[part]
+                    elif isinstance(value, list) and part.removeprefix("-").isdigit():
+                        index = int(part)
+                        if not -len(value) <= index < len(value):
+                            found = False
+                            break
+                        value = value[index]
+                    else:
+                        found = False
+                        break
+                if not found:
+                    continue
+                # The whole-section projections shown today are mappings; a
+                # nested owned path such as /protocol/factors may be any
+                # canonical value, and a list (even an empty one) is shown too.
+                if len(parts) == 1 and not isinstance(value, dict):
+                    continue
+                projections[section] = yaml.safe_dump(value, sort_keys=False)
         return projections
 
     def _checklist_state(self, specification_id: str) -> dict[str, Any]:
@@ -7539,12 +10799,31 @@ class GenesisService:
         researcher_id = str(payload.get("researcher_id", "researcher"))
         if not specification_id or not model_profile_id:
             raise ValueError("VALIDATION_ERROR: specification_id and model_profile_id are required")
+        mode = payload.get("mode", "guided")
+        if mode not in {"guided", "agent"}:
+            raise ValueError("VALIDATION_ERROR: mode must be 'guided' or 'agent'")
+        agent_id: str | None = None
+        if mode == "agent":
+            raw_agent_id = payload.get("agent_id")
+            if not isinstance(raw_agent_id, str) or not raw_agent_id.strip():
+                raise ValueError(
+                    "VALIDATION_ERROR: agent_id is required and must be non-blank "
+                    "for an agent session"
+                )
+            if raw_agent_id in {researcher_id, "assistant", model_profile_id}:
+                raise ValueError(
+                    "VALIDATION_ERROR: agent_id must differ from researcher_id, "
+                    "'assistant' and model_profile_id"
+                )
+            agent_id = raw_agent_id
         try:
             self.get_model_profile(model_profile_id)
         except KeyError as exc:
             raise ValueError(
                 f"PROFILE_NOT_FOUND: unknown model profile '{model_profile_id}'"
             ) from exc
+        created_session_id: str | None = None
+        session: Any = None
         try:
             base_version = int(
                 payload.get(
@@ -7555,22 +10834,57 @@ class GenesisService:
         except KeyError:
             # A missing specification starts as a minimal canonical draft so the
             # browser flow can preview and approve the first stage immediately.
-            self.create_specification(
-                {
-                    "id": specification_id,
-                    "title": specification_id,
-                    "description": "Initialized by the interactive elicitation session.",
-                }
+            # The session is started inside that same transaction: if the engine
+            # refuses, the specification this call created is rolled back, so no
+            # record can name a session that never created it.
+            created_session_id = str(payload.get("session_id") or uuid.uuid4())
+            try:
+                with self._package_transaction(specification_id):
+                    self._create_specification(
+                        {
+                            "id": specification_id,
+                            "title": specification_id,
+                            "description": ("Initialized by the interactive elicitation session."),
+                        },
+                        provenance={
+                            "origin": "elicitation",
+                            "sessions": [created_session_id],
+                        },
+                    )
+                    session = self._elicitation_engine.start_session(
+                        specification_id=specification_id,
+                        workflow_id=workflow_id,
+                        model_profile_id=model_profile_id,
+                        researcher_id=researcher_id,
+                        base_specification_version=1,
+                        session_id=created_session_id,
+                        mode=mode,
+                        agent_id=agent_id,
+                    )
+                base_version = 1
+            except ValueError as exc:
+                if not str(exc).startswith("ALREADY_EXISTS"):
+                    raise
+                # The directory exists without a readable metadata.json (a
+                # half-deleted or cleared package). It is not a specification to
+                # refuse the session for: start at version 1 and let the
+                # request builders show the empty package they find.
+                created_session_id = None
+                try:
+                    base_version = int(self.get_specification(specification_id)["version"])
+                except KeyError:
+                    base_version = 1
+        if session is None:
+            session = self._elicitation_engine.start_session(
+                specification_id=specification_id,
+                workflow_id=workflow_id,
+                model_profile_id=model_profile_id,
+                researcher_id=researcher_id,
+                base_specification_version=base_version,
+                session_id=(str(payload["session_id"]) if payload.get("session_id") else None),
+                mode=mode,
+                agent_id=agent_id,
             )
-            base_version = 1
-        session = self._elicitation_engine.start_session(
-            specification_id=specification_id,
-            workflow_id=workflow_id,
-            model_profile_id=model_profile_id,
-            researcher_id=researcher_id,
-            base_specification_version=base_version,
-            session_id=(str(payload["session_id"]) if payload.get("session_id") else None),
-        )
         return self.get_elicitation(session.session_id)
 
     def get_elicitation(self, session_id: str) -> dict[str, Any]:
@@ -7584,6 +10898,9 @@ class GenesisService:
             "workflow_version": session.workflow_version,
             "model_profile_id": session.model_profile_id,
             "researcher_id": session.researcher_id,
+            "mode": session.mode,
+            "agent_id": session.agent_id,
+            "mode_changes": [dict(change) for change in session.mode_changes],
             "current_stage": session.current_stage,
             "status": session.status,
             "base_specification_version": session.base_specification_version,
@@ -7604,11 +10921,14 @@ class GenesisService:
                     "response_mode": turn.response_mode,
                     "provider": turn.provider,
                     "model": turn.model,
+                    "recorded_by": turn.recorded_by,
+                    "created_at": turn.created_at,
                 }
                 for turn in session.turns
             ],
             "invalidations": session.invalidations,
             "pending_preview": session.pending_preview,
+            "pending_proposed_by": session.pending_proposed_by,
             "last_assistant_attempts": list(session.last_assistant_attempts),
             "allowed_actions": allowed_actions,
             "editable_sections": self._editable_elicitation_sections(session, stage),
@@ -7657,6 +10977,201 @@ class GenesisService:
             "covered_decisions": covered,
             "remaining_decisions": remaining,
         }
+
+    def record_elicitation_statement(
+        self,
+        session_id: str,
+        statement: str,
+        *,
+        recorded_by: str,
+        question: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a researcher statement the agent heard, as a turn, with no model call.
+
+        Only an agent session accepts one, and only from its agent. The turn is
+        the whole write: no model call, no decision coverage and no change to
+        the specification, so the agent cannot advance the guided clarification
+        loop by restating what the researcher said.
+        """
+        session = self._elicitation_engine.require_session(session_id)
+        # Resolve the recorded version before the action's own checks, as every
+        # other action does, so a version the registry no longer holds is
+        # refused as such and nothing is written.
+        self._elicitation_engine.stage_for(session)
+        if session.mode != "agent" or session.status not in {
+            "awaiting_answer",
+            "awaiting_approval",
+        }:
+            raise ValueError(
+                f"ELICITATION_STATE_CONFLICT: session is {session.status} in "
+                f"{session.mode} mode, so it records no agent statement"
+            )
+        if not isinstance(recorded_by, str) or recorded_by != session.agent_id:
+            raise ValueError(
+                "VALIDATION_ERROR: recorded_by must be the session's agent_id for an "
+                "agent statement"
+            )
+        if not isinstance(statement, str) or not statement.strip():
+            raise ValueError("VALIDATION_ERROR: statement must be non-empty text")
+        self._elicitation_engine.record_agent_statement(
+            session_id,
+            answer=statement,
+            recorded_by=recorded_by,
+            question=question,
+        )
+        return self.get_elicitation(session_id)
+
+    def propose_elicitation_edit(
+        self,
+        session_id: str,
+        proposal: Mapping[str, Any],
+        *,
+        proposed_by: str,
+    ) -> dict[str, Any]:
+        """Store an agent's stage proposal and preview it against the pinned base.
+
+        The proposal is the same ``SpecificationPatch`` a guided draft uses, so
+        it passes the same checks. It becomes the pending patch in one store
+        update, with the agent recorded as its proposer and any earlier preview
+        cleared; the preview then runs the existing path, intent check included.
+        Nothing here writes the specification: only the researcher's approval
+        of the stage does.
+        """
+        session = self._elicitation_engine.require_session(session_id)
+        workflow, stage = self._elicitation_engine.stage_for(session)
+        if session.mode != "agent" or session.status in {"completed", "cancelled"}:
+            raise ValueError(
+                f"ELICITATION_STATE_CONFLICT: session is {session.status} in "
+                f"{session.mode} mode, so it accepts no agent proposal"
+            )
+        if not isinstance(proposed_by, str) or proposed_by != session.agent_id:
+            raise ValueError(
+                "VALIDATION_ERROR: proposed_by must be the session's agent_id for an agent proposal"
+            )
+        try:
+            patch = ElicitationSpecificationPatch.model_validate(proposal)
+        except ValidationError as exc:
+            raise ValueError(f"ASSISTANT_OUTPUT_INVALID: {exc}") from exc
+        if not patch.operations:
+            raise ValueError("VALIDATION_ERROR: a proposal needs at least one operation")
+        if patch.stage_id != session.current_stage:
+            raise ValueError(
+                "ASSISTANT_OUTPUT_INVALID: a proposal must target the session's current stage"
+            )
+        patch.validate_base_version(session.base_specification_version)
+        code_patch = tuple(
+            operation for operation in patch.operations if is_code_path(str(operation.path))
+        )
+        canonical_patch = tuple(
+            operation for operation in patch.operations if not is_code_path(str(operation.path))
+        )
+        patch.model_copy(update={"operations": canonical_patch}).validate_owned_paths(
+            stage.owned_paths
+        )
+        self._patch_preview.validate_code_operations(
+            code_patch,
+            stage=stage,
+            live_directory=self._specification_dir(session.specification_id),
+        )
+        current_form = self._current_form_payload(
+            self._specification_dir(session.specification_id), session.specification_id
+        )
+        current_canonical = self._canonical_specification(current_form)
+        current_canonical["schemas"] = current_form.get("schemas", {})
+        current_canonical["prompts"] = current_form.get("prompts", {})
+        validate_protected_paths(
+            workflow,
+            stage,
+            current_canonical,
+            apply_operations(current_canonical, canonical_patch),
+        )
+        patch.validate_turn_references(session.turn_ids)
+        patch.validate_evidence()
+        patch.validate_checklist_items(stage.checklist_items)
+
+        def _mutate(stored: Any) -> None:
+            stored.pending_patch = patch.model_dump(mode="json")
+            stored.pending_preview = None
+            stored.pending_proposed_by = session.agent_id
+            progress = stored.stages[stored.current_stage]
+            # A stage a reopen marked stays marked; any other one is put in
+            # review exactly as a researcher's edit puts it.
+            if progress.status != "needs_review":
+                progress.status = "awaiting_approval"
+            progress.review_mode = True
+            stored.status = "awaiting_approval"
+
+        self._elicitation_store.update(session_id, _mutate)
+        return self.preview_elicitation_stage(session_id)
+
+    def change_elicitation_mode(
+        self,
+        session_id: str,
+        mode: str,
+        *,
+        requested_by: str,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Change an open session's mode in either direction, recording it.
+
+        Only the session's researcher may change it. A change writes the
+        session's ``mode``, ``agent_id`` and one ``mode_changes`` entry, and
+        clears ``pending_preview`` because the preview was computed under the
+        other mode's checks. The pending patch and its proposer are kept, so
+        the guided draft that was refused remains and the agent's proposal
+        replaces it in the usual way. Nothing else is written: no model call,
+        no specification, no ``code/`` and no package version.
+        """
+        session = self._elicitation_engine.require_session(session_id)
+        # Resolve the recorded version before the action's own checks, as every
+        # other action does, so a version the registry no longer holds is
+        # refused as such and nothing is written.
+        self._elicitation_engine.stage_for(session)
+        if not isinstance(mode, str) or mode not in {"guided", "agent"}:
+            raise ValueError("VALIDATION_ERROR: mode must be 'guided' or 'agent'")
+        if not isinstance(requested_by, str) or requested_by != session.researcher_id:
+            raise ValueError("VALIDATION_ERROR: requested_by must be the session's researcher_id")
+        if session.status in {"completed", "cancelled"}:
+            raise ValueError(
+                f"ELICITATION_STATE_CONFLICT: session is {session.status}, so its "
+                "mode cannot change"
+            )
+        if mode == session.mode:
+            raise ValueError(f"ELICITATION_STATE_CONFLICT: session is already in {mode} mode")
+        entering_agent_id: str | None = None
+        if mode == "agent":
+            # The same validation, and the same messages, as start_elicitation.
+            if not isinstance(agent_id, str) or not agent_id.strip():
+                raise ValueError(
+                    "VALIDATION_ERROR: agent_id is required and must be non-blank "
+                    "for an agent session"
+                )
+            if agent_id in {session.researcher_id, "assistant", session.model_profile_id}:
+                raise ValueError(
+                    "VALIDATION_ERROR: agent_id must differ from researcher_id, "
+                    "'assistant' and model_profile_id"
+                )
+            entering_agent_id = agent_id
+        entry = {
+            "from": session.mode,
+            "to": mode,
+            # The agent entering agent mode, or the one leaving it.
+            "agent_id": entering_agent_id if mode == "agent" else session.agent_id,
+            "requested_by": requested_by,
+            "stage_id": session.current_stage,
+            "at": datetime.now(UTC).isoformat(),
+        }
+
+        def _mutate(stored: Any) -> None:
+            stored.mode = mode
+            stored.agent_id = entering_agent_id
+            stored.pending_preview = None
+            stored.mode_changes = [*stored.mode_changes, entry]
+
+        # One store update: a failure inside it leaves the stored session as it
+        # was, and the change can be retried.
+        self._elicitation_store.update(session_id, _mutate)
+        return self.get_elicitation(session_id)
 
     def _allowed_elicitation_actions(self, session: Any) -> list[str]:
         if session.status == "cancelled":
@@ -7731,6 +11246,13 @@ class GenesisService:
             self._require_expected_version(session_id, expected_version)
             return mutation()
 
+        # The recorded version is checked before the idempotency cache: a cached
+        # reply would report an action under a workflow the service can no longer
+        # serve. Cancel reads no definition and stays the way to discard such a
+        # session, so it is the one operation exempt from the check.
+        if operation != "cancel":
+            session = self._elicitation_engine.require_session(session_id)
+            self._elicitation_engine.workflow_for(session)
         return self._elicitation_store.run_idempotent(
             session_id, idempotency_key, payload_hash, _execute
         )
@@ -7744,13 +11266,15 @@ class GenesisService:
         suggestion_index: int | None = None,
     ) -> dict[str, Any]:
         session = self._elicitation_engine.require_session(session_id)
+        # The recorded version is resolved before the action's own checks: a
+        # version that is no longer held is refused as such, before any write.
+        workflow, stage = self._elicitation_engine.stage_for(session)
         if session.status not in {"awaiting_answer", "awaiting_approval"}:
             raise ValueError(
                 f"ELICITATION_STATE_CONFLICT: session is {session.status}, not awaiting_answer"
             )
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("VALIDATION_ERROR: answer must be non-empty text")
-        workflow, stage = self._elicitation_engine.stage_for(session)
         clarification = self._clarification_projection(session, stage)
         progress = session.stages[stage.id]
         if (
@@ -7792,6 +11316,9 @@ class GenesisService:
         provider_name, provider = self._provider_fail_safe(
             self._elicitation_provider, session.model_profile_id
         )
+        theory_declarations = (
+            self._declared_theory_inputs(session) if "/theory" in stage.owned_paths else None
+        )
         request = self._elicitation_assistant.assemble_evaluation_request(
             workflow,
             stage,
@@ -7803,6 +11330,8 @@ class GenesisService:
                 **clarification,
                 "decision_coverage": dict(session.stages[stage.id].decision_coverage),
             },
+            response_schema=workflow.response_schema("assistant-evaluation.schema.json"),
+            theory_declarations=theory_declarations,
         )
         pending_turn_id = len(session.turns) + 1
         stage_turn_ids = {turn.id for turn in session.turns if turn.stage_id == stage.id} | {
@@ -7818,7 +11347,10 @@ class GenesisService:
 
         def _validate_evaluation(text: str) -> Any:
             evaluation = self._elicitation_assistant.parse_evaluation(
-                text, stage_turn_ids, local_map
+                text,
+                stage_turn_ids,
+                local_map,
+                response_schema=workflow.response_schema("assistant-evaluation.schema.json"),
             )
             evaluation.validate_decisions(stage, stage_turn_ids, local_map)
             if evaluation.status == "needs_clarification":
@@ -7837,7 +11369,7 @@ class GenesisService:
                 provider=provider,
                 profile=profile,
                 prompt=request,
-                schema=_workflow_schema("assistant-evaluation.schema.json"),
+                schema=workflow.response_schema("assistant-evaluation.schema.json"),
                 response_model=AssistantEvaluation,
                 validator=_validate_evaluation,
             )
@@ -8017,6 +11549,13 @@ class GenesisService:
             patch = ElicitationSpecificationPatch.model_validate(payload)
             if patch.stage_id != stage.id:
                 raise ValueError("ASSISTANT_OUTPUT_INVALID: patch must target the current stage")
+            contract_errors = validate_reply_contract(
+                workflow.response_schema("specification-patch.schema.json"),
+                payload,
+                ElicitationSpecificationPatch,
+            )
+            if contract_errors:
+                raise ValueError("ASSISTANT_OUTPUT_INVALID: " + "; ".join(contract_errors[:5]))
             stage_for_patch = self._elicitation_engine.stage_for(session)[1]
             patch_globals = sorted(
                 turn.id for turn in session.turns if turn.stage_id == stage_for_patch.id
@@ -8038,6 +11577,7 @@ class GenesisService:
             projection["schemas"] = current_form.get("schemas", {})
             projection["prompts"] = current_form.get("prompts", {})
             candidate = apply_operations(projection, patch.operations)
+            validate_protected_paths(workflow, stage, projection, candidate)
             self._validate_schema_files(candidate.get("schemas", {}))
             _validate_canonical_sections(candidate, CANONICAL)
             return patch
@@ -8054,7 +11594,7 @@ class GenesisService:
                 provider=provider,
                 profile=profile,
                 prompt=request,
-                schema=_workflow_schema("specification-patch.schema.json"),
+                schema=workflow.response_schema("specification-patch.schema.json"),
                 validator=_validate_patch,
             )
         except _ElicitationOutputFailure as exc:
@@ -8208,15 +11748,18 @@ class GenesisService:
                 sections.append(f"### {section}\n{text}")
         else:
             sections.append("(none yet)")
+        if "/theory" in stage.owned_paths:
+            dependencies, mechanisms = self._declared_theory_inputs(session)
+            sections += ["", render_declared_theory_inputs(dependencies, mechanisms), ""]
         template_contents = []
         if stage.templates:
-            package_root = _workflows_root() / workflow.id
             for key, relpath in stage.templates.items():
-                template_path = package_root / relpath
-                if template_path.is_file():
-                    template_contents.append(
-                        f"### template {key} ({relpath})\n{template_path.read_text()}"
-                    )
+                # Template bodies were resolved from the definition's own package
+                # at registry load, so a session is drafted into the shape of the
+                # version it recorded, not of the package the root points at now.
+                body = stage.template_texts.get(key)
+                if body:
+                    template_contents.append(f"### template {key} ({relpath})\n{body}")
         theory_templates = []
         if "/theory" in stage.owned_paths:
             for template in workflow.theory_templates.values():
@@ -8303,17 +11846,19 @@ class GenesisService:
             ),
             "",
             "## Response schema",
-            json.dumps(_workflow_schema("specification-patch.schema.json"), indent=2),
+            json.dumps(workflow.response_schema("specification-patch.schema.json"), indent=2),
         ]
         return "\n".join(sections)
 
-    def _session_profile_default_section(self, session: Any, stage: Any) -> str | None:
-        """Offer the session's own model profile as the stage's ``/models`` default.
+    def _session_model_binding(self, session: Any, stage: Any) -> dict[str, str] | None:
+        """The session profile's binding for a stage that owns ``/models``.
 
-        Only the profile id, its provider and its model are rendered, so no
-        credential, endpoint, timeout, pool or echo setting of the stored record
-        can reach the draft request. A profile that cannot be read omits the
-        section and leaves the rest of the request as it was: building a request
+        This is the one reader shared by the drafter's request and the intent
+        check: both are told the profile exactly when the stage declares models
+        and the profile can be read. Only the id, provider and model are
+        returned, so no credential, endpoint, timeout, pool or echo setting of
+        the stored record can reach either request. A profile that cannot be
+        read omits the section instead of refusing the stage: building a request
         is not the place to refuse a profile, and the draft call already fails
         with its own error when its provider cannot be resolved.
         """
@@ -8334,14 +11879,29 @@ class GenesisService:
             return None
         if not isinstance(model, str) or not model:
             return None
+        return {"id": profile_id, "provider": provider, "model": model}
+
+    def _session_profile_default_section(self, session: Any, stage: Any) -> str | None:
+        """Offer the session's own model profile as the stage's ``/models`` default.
+
+        Only the profile id, its provider and its model are rendered, so no
+        credential, endpoint, timeout, pool or echo setting of the stored record
+        can reach the draft request. A profile that cannot be read omits the
+        section and leaves the rest of the request as it was: building a request
+        is not the place to refuse a profile, and the draft call already fails
+        with its own error when its provider cannot be resolved.
+        """
+        binding = self._session_model_binding(session, stage)
+        if binding is None:
+            return None
         return "\n".join(
             [
                 "## Session model profile for /models",
-                f"The researcher's session runs on model profile `{profile_id}`. Offer it "
+                f"The researcher's session runs on model profile `{binding['id']}`. Offer it "
                 "as the default binding for every model the study declares:",
-                f"- endpoint_ref: `{profile_id}`",
-                f"- provider: `{provider}`",
-                f"- model: `{model}`",
+                f"- endpoint_ref: `{binding['id']}`",
+                f"- provider: `{binding['provider']}`",
+                f"- model: `{binding['model']}`",
                 "These are the default binding unless the researcher's answers name another "
                 "model or profile.",
             ]
@@ -8379,12 +11939,41 @@ class GenesisService:
         retried. Session bookkeeping is written only after those succeed.
         """
         session = self._elicitation_engine.require_session(session_id)
-        if not approved_by or approved_by == "assistant" or approved_by == session.model_profile_id:
+        # The version guard runs before any check or write: acknowledging a
+        # finding writes the preview, so a session whose version is gone must be
+        # refused before that could happen.
+        workflow, stage = self._elicitation_engine.stage_for(session)
+        if session.mode == "agent" or session.mode_changes:
+            # T3: in an agent session, and in any session that has been in agent
+            # mode, only the session's researcher approves a stage; an agent that
+            # has left the session cannot approve in guided mode, and the check
+            # precedes every acknowledgement and write.
+            if approved_by != session.researcher_id:
+                raise ValueError(
+                    "STAGE_APPROVAL_REQUIRED: only the session's researcher can approve a stage"
+                )
+        elif (
+            not approved_by or approved_by == "assistant" or approved_by == session.model_profile_id
+        ):
             raise ValueError("STAGE_APPROVAL_REQUIRED: only the researcher can approve a stage")
+        if session.mode == "guided" and session.pending_patch is not None:
+            # Criterion 8: the guided path never writes code, whichever way the
+            # pending patch became pending -- an agent proposal left when the
+            # session returned to guided, or a kept draft restored by an advance.
+            # Refuse before any acknowledgement or write, so the guarantee does
+            # not rest on the preview having been cleared at the change of mode.
+            pending_operations = session.pending_patch.get("operations") or []
+            if any(
+                isinstance(operation, Mapping) and is_code_path(str(operation.get("path", "")))
+                for operation in pending_operations
+            ):
+                raise ValueError(
+                    "PATCH_PATH_FORBIDDEN: a guided session cannot approve a draft that "
+                    "writes package code"
+                )
         if acknowledged_findings:
             self._acknowledge_intent_findings(session_id, acknowledged_findings)
             session = self._elicitation_engine.require_session(session_id)
-        workflow, stage = self._elicitation_engine.stage_for(session)
         progress = session.stages[session.current_stage]
         if workflow.next_stage(session.current_stage) is None:
             incomplete_stages = [
@@ -8432,6 +12021,8 @@ class GenesisService:
         except KeyError:
             current = None
         touched: list[str] = []
+        code_operations: tuple[Any, ...] = ()
+        code_digest_to_guard: str | None = None
         if progress.status == "needs_review" and session.pending_patch is None:
             # Re-approval of already-published YAML: no patch required.
             if current is None:
@@ -8444,31 +12035,26 @@ class GenesisService:
                     f"STAGE_INCOMPLETE: stage '{stage.id}' was never approved; request a "
                     "draft and preview before approving"
                 )
+            checklist_state = {
+                item["id"]: item["status"]
+                for item in self.get_checklist(session.specification_id)["items"]
+            }
             live_validation = self._inspect_current_package(session)
+            if live_validation["errors"]:
+                raise ValueError(self._content_refusals(live_validation["errors"], workflow, stage))
             live_checks = completion_checks(
-                checklist_state={
-                    item["id"]: item["status"]
-                    for item in self.get_checklist(session.specification_id)["items"]
-                },
+                checklist_state=checklist_state,
                 checklist_items=stage.checklist_items,
                 any_consequential_ambiguity=any_consequential,
                 canonical_errors=live_validation["errors"],
             )
             failed_rules = require_completion_rules(stage, live_checks)
             if failed_rules:
-                raise ValueError(
-                    f"STAGE_INCOMPLETE: completion rules unresolved: {', '.join(failed_rules)}"
-                )
+                raise ValueError(self._completion_refusal(stage, checklist_state, failed_rules))
             form = self._current_form_payload(
                 self._specification_dir(session.specification_id), session.specification_id
             )
             form["id"] = session.specification_id
-            validation = self._inspect_current_package(session)
-            if validation["errors"]:
-                raise ValueError(
-                    "SPECIFICATION_INVALID: "
-                    + attribute_specification_error(validation["errors"][0], workflow, stage)
-                )
             # Inspection runs _load, _validate and _validate_theory; compilation
             # also builds the theory execution plan, checks feedback policy and
             # resolves the schema catalog. Only the fresh-patch branch gated on
@@ -8485,13 +12071,16 @@ class GenesisService:
                 )
             to_write = form
         else:
-            if session.pending_patch is None or session.pending_preview is None:
+            if session.pending_patch is None:
                 raise ValueError("STAGE_INCOMPLETE: request a draft and preview before approving")
             try:
                 patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
             except ValidationError as exc:
                 raise ValueError(f"ASSISTANT_OUTPUT_INVALID: {exc}") from exc
             patch.validate_base_version(session.base_specification_version)
+            code_operations = tuple(
+                operation for operation in patch.operations if is_code_path(str(operation.path))
+            )
             if patch.unresolved_questions:
                 if any_consequential:
                     raise ValueError(
@@ -8506,35 +12095,59 @@ class GenesisService:
                     session.session_id, stage.id, list(patch.unresolved_questions)
                 )
             preview = session.pending_preview
-            if int(preview.get("base_package_version", -1)) != session.base_specification_version:
-                raise ValueError(
-                    f"PATCH_BASE_STALE: preview targets version "
-                    f"{preview.get('base_package_version')}, session is at "
-                    f"{session.base_specification_version}"
+            # A draft restored from a kept one has no preview yet: approving it
+            # checks the draft against the revised upstream now, and the intent
+            # check below still gates the approval. Every other draft keeps the
+            # preview-before-approval guard the researcher is meant to review.
+            if preview is None and progress.status != "needs_review":
+                raise ValueError("STAGE_INCOMPLETE: request a draft and preview before approving")
+            if preview is not None:
+                preview_version = int(preview.get("base_package_version", -1))
+                if preview_version != session.base_specification_version:
+                    raise ValueError(
+                        f"PATCH_BASE_STALE: preview targets version "
+                        f"{preview.get('base_package_version')}, session is at "
+                        f"{session.base_specification_version}"
+                    )
+                if current is None or int(current["version"]) != session.base_specification_version:
+                    raise ValueError(
+                        "PATCH_BASE_STALE: the package version changed after the preview was "
+                        "generated; regenerate the preview before approving"
+                    )
+                live_hash = self._package_content_hash(
+                    self._specification_dir(session.specification_id)
                 )
-            if current is None or int(current["version"]) != session.base_specification_version:
-                raise ValueError(
-                    "PATCH_BASE_STALE: the package version changed after the preview was "
-                    "generated; regenerate the preview before approving"
-                )
-            live_hash = self._package_content_hash(
-                self._specification_dir(session.specification_id)
-            )
-            if live_hash != preview.get("package_hash"):
-                raise ValueError(
-                    "PATCH_BASE_STALE: the package changed after the preview was "
-                    "generated; regenerate the preview before approving"
-                )
+                if live_hash != preview.get("package_hash"):
+                    raise ValueError(
+                        "PATCH_BASE_STALE: the package changed after the preview was "
+                        "generated; regenerate the preview before approving"
+                    )
+                expected_code_digest = preview.get("code_digest")
+                if expected_code_digest is not None:
+                    live_code_digest = code_digest(
+                        self._specification_dir(session.specification_id) / "code"
+                    )
+                    if live_code_digest != expected_code_digest:
+                        raise ValueError(
+                            "PATCH_BASE_STALE: the package code changed after the preview was "
+                            "generated; regenerate the preview before approving"
+                        )
             # Persisted previews can outlive compiler/workflow updates. Recheck
             # the same patch against the unchanged base before trusting either
-            # cached errors or cached success; do not bypass the stale guards.
+            # cached errors or cached success; do not bypass the stale guards. A
+            # restored draft goes through the same recheck, which is what
+            # validates it against the revised upstream.
             preview = self.preview_elicitation_stage(session_id)["pending_preview"]
+            code_digest_to_guard = preview.get("code_digest")
             if preview.get("validation", {}).get("errors"):
-                first = preview["validation"]["errors"][0]
-                raise ValueError(
-                    "SPECIFICATION_INVALID: "
-                    + attribute_specification_error(first, workflow, stage)
+                # Every error by its owning stage, not only the first: one update
+                # can be refused by independent checks (Issue #257's op/type and
+                # performed-by rules), and showing one hid the other.
+                rendered = "; ".join(
+                    attribute_specification_error(error, workflow, stage)
+                    for error in preview["validation"]["errors"]
                 )
+                raise ValueError("SPECIFICATION_INVALID: " + rendered)
             # The preview already compiles the candidate, but only cross-layer
             # validation gated approval, so a package could be approved complete
             # and still fail to compile. An intermediate stage cannot compile --
@@ -8576,9 +12189,19 @@ class GenesisService:
             to_write = candidate_form
             touched = self._touched_sections(patch)
         final_stage = workflow.next_stage(session.current_stage) is None
+        guard: Callable[[], None] | None = None
+        if code_digest_to_guard is not None:
+            expected_code_digest = str(code_digest_to_guard)
+
+            def _check_approval_code() -> None:
+                self._approval_code_guard(session.specification_id, expected_code_digest)
+
+            guard = _check_approval_code
         # Only the package writes hold the transaction (and the workspace DB
         # lock); the validation, preview and intent checks above may call a model.
-        with self._package_transaction(session.specification_id):
+        with self._package_transaction(session.specification_id, guard=guard):
+            if code_digest_to_guard is not None:
+                self._write_approved_code(session.specification_id, code_operations)
             if current is None:
                 updated = self.create_specification(to_write)
             else:
@@ -8586,7 +12209,12 @@ class GenesisService:
                     session.specification_id, to_write, current["version"]
                 )
             new_version = int(updated["version"])
-            self._record_stage_approval(session, new_version, approved_by)
+            self._record_stage_approval(
+                session,
+                new_version,
+                approved_by,
+                created_by_session=current is None,
+            )
             if final_stage:
                 # Before any session bookkeeping: a refusal rolls the package
                 # back and leaves the stage approvable again.
@@ -8611,33 +12239,83 @@ class GenesisService:
             return self.get_elicitation(session_id)
         existing = list(session.invalidations)
         self._elicitation_store.put_invalidations(session_id, existing + invalidations)
-        self._advance_stage(session, workflow.next_stage(session.current_stage))
-        self._elicitation_store.put_pending_patch(session_id, None)
-        self._elicitation_store.put_pending_preview(session_id, None)
+        restored = self._advance_stage(session, workflow.next_stage(session.current_stage))
+        if not restored:
+            # A restore wrote the kept draft as the new stage's pending patch and
+            # cleared its preview in the advance's own save; clearing them here
+            # would throw away the draft the reopen kept (Issue #267).
+            self._elicitation_store.put_pending_patch(session_id, None)
+            self._elicitation_store.put_pending_preview(session_id, None)
         return self.get_elicitation(session_id)
 
-    def _record_stage_approval(self, session: Any, new_version: int, approved_by: str) -> None:
-        """Record approval metadata (IEL-025: identity and timestamp), atomically."""
+    def _record_stage_approval(
+        self,
+        session: Any,
+        new_version: int,
+        approved_by: str,
+        *,
+        created_by_session: bool = False,
+    ) -> None:
+        """Record approval metadata (IEL-025: identity and timestamp), atomically.
+
+        The approving session is added to the specification's ``provenance`` in
+        the same atomic metadata replacement as its ``elicitation_approvals``
+        entry: a session that created the specification makes it an elicitation
+        record, a specification without a record is recorded as ``unknown``, and
+        an existing record keeps its ``origin`` (and an imported ``imported_at``).
+        """
         directory = self._specification_dir(session.specification_id)
         metadata = self.get_specification(session.specification_id)
         approvals = list(metadata.get("elicitation_approvals", []))
-        approvals.append(
-            {
-                "stage": session.current_stage,
-                "approved_by": str(approved_by),
-                "at": datetime.now(UTC).isoformat(),
-                "revision": new_version,
-            }
-        )
+        entry: dict[str, Any] = {
+            "stage": session.current_stage,
+            "approved_by": str(approved_by),
+            "at": datetime.now(UTC).isoformat(),
+            "revision": new_version,
+        }
+        if session.pending_proposed_by:
+            # The proposer's evidence outlives the pending patch this approval
+            # clears, so the record says who proposed the stage and on what.
+            entry["proposed_by"] = str(session.pending_proposed_by)
+            proposal_evidence: list[dict[str, Any]] = []
+            proposal_assumptions: list[dict[str, Any]] = []
+            if session.pending_patch is not None:
+                patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
+                proposal_evidence = [item.model_dump(mode="json") for item in patch.evidence]
+                proposal_assumptions = [item.model_dump(mode="json") for item in patch.assumptions]
+            entry["evidence"] = proposal_evidence
+            entry["assumptions"] = proposal_assumptions
+        approvals.append(entry)
         metadata["elicitation_approvals"] = approvals
+        record = metadata.get("provenance")
+        if not isinstance(record, Mapping):
+            record = {"origin": "elicitation" if created_by_session else "unknown"}
+        record = dict(record)
+        sessions = record.get("sessions")
+        sessions = list(sessions) if isinstance(sessions, list) else []
+        if session.session_id not in sessions:
+            sessions.append(str(session.session_id))
+        record["sessions"] = sessions
+        metadata["provenance"] = record
         staged = directory / "metadata.json.tmp"
         staged.write_text(
             json.dumps(self._metadata_for_storage(metadata), indent=2, sort_keys=True)
         )
         os.replace(staged, directory / "metadata.json")
 
-    def _advance_stage(self, session: Any, next_stage: Any) -> None:
+    def _advance_stage(self, session: Any, next_stage: Any) -> bool:
+        """Make ``next_stage`` current; return whether a kept draft was restored.
+
+        A draft held for the stage is restored in this same save, awaiting
+        approval and marked for review, with its base moved to the session's
+        current version so its preview validates it against the revised package.
+        Restoring removes it from the store, so an older kept draft can never be
+        handed to the stage over a newer one.
+        """
+        restored = False
+
         def _mutate(stored: Any) -> None:
+            nonlocal restored
             stored.current_stage = next_stage.id
             stored.status = "awaiting_answer"
             stored.current_question = next_stage.opening_question
@@ -8645,8 +12323,21 @@ class GenesisService:
             progress = stored.stages[next_stage.id]
             if progress.status != "needs_review":
                 progress.status = "clarifying"
+            stored.pending_proposed_by = None
+            held = stored.kept_drafts.pop(next_stage.id, None)
+            if held is not None:
+                kept = dict(held)
+                kept["base_specification_version"] = stored.base_specification_version
+                stored.pending_patch = kept
+                stored.pending_preview = None
+                stored.status = "awaiting_approval"
+                stored.current_question = (
+                    "Review the draft, edit it, or send feedback. Approve when ready."
+                )
+                restored = True
 
         self._elicitation_store.update(session.session_id, _mutate)
+        return restored
 
     def _touched_sections(self, patch: Any) -> list[str]:
         sections: list[str] = []
@@ -8758,11 +12449,33 @@ class GenesisService:
                     )
         return result
 
+    def _elicitation_package_provenance(self, directory: Path) -> dict[str, Any] | None:
+        """The stored specification's record, only when its origin is elicitation.
+
+        The record is read from the stored specification's ``metadata.json``,
+        never from the candidate copy. The session compiles pass it only for an
+        exact ``"elicitation"`` origin; every other origin, a non-mapping or a
+        missing record passes nothing, preserving the imported-session rule
+        (#321).
+        """
+        try:
+            metadata = json.loads((directory / "metadata.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(metadata, Mapping):
+            return None
+        record = metadata.get("provenance")
+        if not isinstance(record, Mapping) or record.get("origin") != "elicitation":
+            return None
+        return dict(record)
+
     def _compile_errors_for(self, directory: Path) -> list[dict[str, Any]]:
         """What a real compilation of this package would refuse.
 
         The preview runs this over a candidate copy; re-approval needs the same
-        answer about the package on disk, and inspection is not it.
+        answer about the package on disk, and inspection is not it. The stored
+        specification's elicitation record, when it has one, reaches the
+        compiler so the evidence check is applied here as in the preview.
         """
         from genesis.compiler import ValidationIssue
 
@@ -8772,6 +12485,7 @@ class GenesisService:
                     directory,
                     theory_templates=self._workflow_registry.theory_templates(),
                     stored=True,
+                    package_provenance=self._elicitation_package_provenance(directory),
                 ).compile(Path(staging) / "build")
             except ValidationIssue as exc:
                 return [
@@ -8794,8 +12508,66 @@ class GenesisService:
                 ]
         return []
 
-    def _inspect_current_package(self, session: Any) -> dict[str, Any]:
+    @staticmethod
+    def _content_refusal(error: Mapping[str, Any], workflow: Any, stage: Any) -> str:
+        """A content refusal naming the error, its stage and the action.
 
+        The rule id alone (``completion rules unresolved:
+        canonical_schema_valid``) told the researcher nothing they could act on
+        (finding U). The attributed error says which section and which stage own
+        it; this adds whether to edit the stage in hand or reopen an earlier one.
+        """
+        return "SPECIFICATION_INVALID: " + GenesisService._content_refusal_detail(
+            error, workflow, stage
+        )
+
+    @staticmethod
+    def _content_refusal_detail(error: Mapping[str, Any], workflow: Any, stage: Any) -> str:
+        """One error's attributed text and the action that clears it, unprefixed."""
+        attributed = attribute_specification_error(error, workflow, stage)
+        if "owned by this stage" in attributed:
+            action = "Edit this stage's sections and approve the edit."
+        elif "owned by the '" in attributed:
+            action = "Reopen that stage, edit its sections and approve the edit."
+        else:
+            action = "Correct the stored package and approve it again."
+        return f"{attributed}. {action}"
+
+    @staticmethod
+    def _content_refusals(errors: Iterable[Mapping[str, Any]], workflow: Any, stage: Any) -> str:
+        """A content refusal naming every error, each with its stage and action.
+
+        The unchanged re-approval of a marked stage reads the accepted package,
+        which can hold several independent errors at once: a ``GUIDED_NEEDS_STUDY_CODE``
+        per process that needs study code, or unrelated errors from the same
+        inspection. Raising only the first hid the rest until the researcher
+        repaired them one approval at a time (finding B1 of the milestone review
+        #283). The fresh-draft path renders every error too, so both agree.
+        """
+        return "SPECIFICATION_INVALID: " + "; ".join(
+            GenesisService._content_refusal_detail(error, workflow, stage) for error in errors
+        )
+
+    @staticmethod
+    def _completion_refusal(
+        stage: Any,
+        checklist_state: Mapping[str, str],
+        failed_rules: list[str],
+    ) -> str:
+        """The completion refusal, naming the checklist items still open."""
+        message = f"STAGE_INCOMPLETE: completion rules unresolved: {', '.join(failed_rules)}"
+        if "required_checklist_complete" in failed_rules:
+            incomplete = [
+                item
+                for item in stage.checklist_items
+                if checklist_state.get(item) not in {"complete", "not_applicable"}
+            ]
+            if incomplete:
+                message += "; checklist items not complete: " + ", ".join(incomplete)
+        return message
+
+    def _inspect_current_package(self, session: Any) -> dict[str, Any]:
+        workflow, stage = self._elicitation_engine.stage_for(session)
         directory = self._specification_dir(session.specification_id)
         report = (
             StudyAssistant(theory_templates=self._workflow_registry.theory_templates())
@@ -8803,6 +12575,22 @@ class GenesisService:
             .as_dict()
         )
         issues = report.get("issues", []) if isinstance(report, dict) else []
+        # The preview's stage-scoped reading, not every error of the package: an
+        # error the domain stage will clear must not refuse theory's unchanged
+        # approval (finding U).
+        errors, warnings = stage_scoped_issues(issues, workflow=workflow, stage=stage)
+        # The unchanged re-approval of an openness stage reached through a reopen
+        # reads the accepted package, so it shares the preview's guided refusal:
+        # a process whose executor needs study code cannot be approved here either.
+        errors = [
+            *errors,
+            *guided_needs_study_code_issues(
+                directory,
+                workflow=workflow,
+                stage=stage,
+                agent_session=session.mode == "agent",
+            ),
+        ]
 
         def _entry(item: Mapping[str, Any]) -> dict[str, Any]:
             # The normalized assistant issue carries json_pointer/source_file;
@@ -8816,8 +12604,8 @@ class GenesisService:
             }
 
         return {
-            "errors": [_entry(item) for item in issues if item.get("severity") == "error"],
-            "warnings": [_entry(item) for item in issues if item.get("severity") == "warning"],
+            "errors": [_entry(item) for item in errors],
+            "warnings": [_entry(item) for item in warnings],
         }
 
     def _require_expected_version(self, session_id: str, expected_version: Any) -> None:
@@ -8832,6 +12620,9 @@ class GenesisService:
 
     def revise_elicitation_stage(self, session_id: str) -> dict[str, Any]:
         session = self._elicitation_engine.require_session(session_id)
+        # The version guard comes first: a session whose version is not held must
+        # not enter review mode or be written, whatever the action would do.
+        self._elicitation_engine.stage_for(session)
         if session.status != "awaiting_approval":
             raise ValueError(
                 f"ELICITATION_STATE_CONFLICT: session is {session.status}, not awaiting_approval"
@@ -8850,6 +12641,9 @@ class GenesisService:
     ) -> dict[str, Any]:
         """Preview a researcher's YAML edit without changing the accepted package."""
         session = self._elicitation_engine.require_session(session_id)
+        # Resolve the recorded version before the action's own state checks, so a
+        # version that is no longer held is refused as such and nothing is written.
+        workflow, stage = self._elicitation_engine.stage_for(session)
         no_pending_draft = session.pending_patch is None
         if (
             not no_pending_draft
@@ -8857,7 +12651,6 @@ class GenesisService:
             and session.stages[session.current_stage].status != "needs_review"
         ):
             raise ValueError("ELICITATION_STATE_CONFLICT: generate a draft before editing")
-        _, stage = self._elicitation_engine.stage_for(session)
         if no_pending_draft:
             # With no draft to edit, the edit starts from an empty patch over the
             # accepted package. The gate is draft_elicitation's own for a stage
@@ -8874,6 +12667,11 @@ class GenesisService:
         else:
             patch = ElicitationSpecificationPatch.model_validate(session.pending_patch)
             payload = patch.model_dump(mode="json")
+        code_path = "/" + filename
+        if is_code_path(code_path):
+            return self._edit_code_file(
+                session, stage, filename, code_path, content, no_pending_draft, payload
+            )
         section = filename.removesuffix(".yaml")
         path = "/" + section
         if filename != section + ".yaml" or path not in stage.owned_paths:
@@ -8889,6 +12687,34 @@ class GenesisService:
         payload["operations"] = remaining_operations + [
             {"op": "replace", "path": path, "value": value}
         ]
+        # Refuse before recording the edit: a section the current stage owns may
+        # still carry a path a stage earlier in the workflow owns more
+        # specifically, and a refused edit leaves the session byte-identical.
+        probe = ElicitationSpecificationPatch(
+            stage_id=stage.id,
+            base_specification_version=session.base_specification_version,
+            operations=tuple(
+                ElicitationPatchOperation.model_validate(operation)
+                for operation in payload["operations"]
+            ),
+        )
+        current_form = self._current_form_payload(
+            self._specification_dir(session.specification_id), session.specification_id
+        )
+        current_canonical = self._canonical_specification(current_form)
+        current_canonical["schemas"] = current_form.get("schemas", {})
+        current_canonical["prompts"] = current_form.get("prompts", {})
+        # A pending patch may carry code operations; they are not canonical
+        # section operations and must not be applied or validated as such.
+        canonical_operations = tuple(
+            operation for operation in probe.operations if not is_code_path(operation.path)
+        )
+        validate_protected_paths(
+            workflow,
+            stage,
+            current_canonical,
+            apply_operations(current_canonical, canonical_operations),
+        )
         before = session.model_copy(deep=True)
         if no_pending_draft:
             # A successful edit leaves the stage where a successful draft leaves
@@ -8921,7 +12747,13 @@ class GenesisService:
         ]
         payload["evidence"].append({"target": path, "source_turns": [turn.id]})
         edited = ElicitationSpecificationPatch.model_validate(payload)
-        edited.validate_owned_paths(stage.owned_paths)
+        edited.model_copy(
+            update={
+                "operations": tuple(
+                    operation for operation in edited.operations if not is_code_path(operation.path)
+                )
+            }
+        ).validate_owned_paths(stage.owned_paths)
         edited.validate_evidence()
         try:
             if no_pending_draft and session.stages[session.current_stage].status != "needs_review":
@@ -8943,9 +12775,105 @@ class GenesisService:
             )
             raise
 
+    def _edit_code_file(
+        self,
+        session: Any,
+        stage: Any,
+        filename: str,
+        path: str,
+        content: str,
+        no_pending_draft: bool,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Store a researcher's whole-text edit of one package code file."""
+        name = code_file_name(path)
+        if name is None:
+            raise ValueError(
+                "PATCH_PATH_FORBIDDEN: edit a file named code/<module>.py or code/declarations.yaml"
+            )
+        if session.mode != "agent":
+            raise ValueError("PATCH_PATH_FORBIDDEN: a guided session cannot edit package code")
+        if not isinstance(content, str) or not content:
+            raise ValueError("VALIDATION_ERROR: a code file edit needs non-empty content")
+        directory = self._specification_dir(session.specification_id)
+        live_file = directory / "code" / name
+        operation = {
+            "op": "replace" if live_file.is_file() else "add",
+            "path": path,
+            "value": content,
+        }
+        # Refuse a path or stage the preview would refuse before recording the
+        # edit, so a refused edit leaves the session store byte-identical.
+        self._patch_preview.validate_code_operations(
+            (ElicitationPatchOperation.model_validate(operation),),
+            stage=stage,
+            live_directory=directory,
+        )
+        remaining_operations = [op for op in payload["operations"] if op["path"] != path]
+        payload["operations"] = remaining_operations + [operation]
+        before = session.model_copy(deep=True)
+        if no_pending_draft:
+            session.stages[session.current_stage].review_mode = True
+        turn = self._elicitation_engine.record_researcher_answer(
+            session, answer=f"Manual edit of {filename}:\n{content}", response_mode="edited"
+        )
+        remaining_paths = [op["path"] for op in remaining_operations]
+
+        def _within_edited(target: str) -> bool:
+            return target == path
+
+        def _covers_remaining(target: str) -> bool:
+            return any(covers_operation(target, op_path) for op_path in remaining_paths)
+
+        payload["evidence"] = [
+            item
+            for item in payload["evidence"]
+            if not _within_edited(item["target"]) and _covers_remaining(item["target"])
+        ]
+        payload["assumptions"] = [
+            item
+            for item in payload["assumptions"]
+            if not _within_edited(item["target"]) and _covers_remaining(item["target"])
+        ]
+        payload["evidence"].append({"target": path, "source_turns": [turn.id]})
+        edited = ElicitationSpecificationPatch.model_validate(payload)
+        edited.model_copy(
+            update={
+                "operations": tuple(
+                    operation for operation in edited.operations if not is_code_path(operation.path)
+                )
+            }
+        ).validate_owned_paths(stage.owned_paths)
+        self._patch_preview.validate_code_operations(
+            tuple(operation for operation in edited.operations if is_code_path(operation.path)),
+            stage=stage,
+            live_directory=directory,
+        )
+        edited.validate_evidence()
+        try:
+            if no_pending_draft and session.stages[session.current_stage].status != "needs_review":
+                self._elicitation_engine.transition(
+                    session,
+                    "awaiting_approval",
+                    stage_status="awaiting_approval",
+                    question="Review the draft, edit it, or send feedback. Approve when ready.",
+                    suggestions=(),
+                )
+            self._elicitation_store.put_pending_patch(
+                session.session_id, edited.model_dump(mode="json")
+            )
+            self._elicitation_store.put_pending_preview(session.session_id, None)
+            return self.preview_elicitation_stage(session.session_id)
+        except Exception:
+            self._elicitation_store.update(
+                session.session_id,
+                lambda stored: stored.__dict__.update(before.__dict__),
+            )
+            raise
+
     def reopen_elicitation_stage(self, session_id: str, stage_id: str) -> dict[str, Any]:
         session = self._elicitation_engine.require_session(session_id)
-        workflow = self._workflow_registry.get(session.workflow_id)
+        workflow = self._elicitation_engine.workflow_for(session)
         progress = session.stages.get(stage_id)
         if progress is None or progress.status != "approved":
             raise ValueError(f"ELICITATION_STATE_CONFLICT: stage '{stage_id}' is not approved")
@@ -8972,6 +12900,15 @@ class GenesisService:
             )
 
         def _mutate(stored: Any) -> None:
+            # A draft pending on the stage the session is on is kept for that
+            # stage in this same save that replaces it, so a session read after
+            # the reopen never shows the draft both lost and not held. It is
+            # not restored until the advance that makes its stage current again.
+            pending_draft = stored.pending_patch
+            if pending_draft is not None:
+                pending_stage = str(pending_draft.get("stage_id", ""))
+                if pending_stage in configured_dependants:
+                    stored.kept_drafts[pending_stage] = dict(pending_draft)
             # Reopening leaves the stage where a successful draft leaves it: in
             # review, with a pending patch over the accepted package that has no
             # operations yet. Previewing and approving that patch writes the
@@ -8991,6 +12928,7 @@ class GenesisService:
             stored.current_suggestions = ()
             stored.pending_patch = patch.model_dump(mode="json")
             stored.pending_preview = None
+            stored.pending_proposed_by = None
             stored.invalidations = invalidations
             progress = stored.stages[stage_id]
             progress.status = "awaiting_approval"
@@ -9050,7 +12988,13 @@ class GenesisService:
             package_hash=self._package_content_hash(
                 self._specification_dir(session.specification_id)
             ),
+            package_provenance=self._elicitation_package_provenance(
+                self._specification_dir(session.specification_id)
+            ),
             live_directory=self._specification_dir(session.specification_id),
+            # The overlay is for agent sessions only: a guided session still
+            # refuses every code operation, and its preview carries no code keys.
+            code_operations=session.mode == "agent",
         )
         preview["invalidations"] = self._predicted_invalidations(
             workflow, patch, session.current_stage
@@ -9144,6 +13088,9 @@ class GenesisService:
             stage.id,
             under_review,
             upstream,
+            stage.intent_check,
+            assumptions=preview.get("assumptions"),
+            model_profile=self._session_model_binding(session, stage),
         )
         digest = hashlib.sha256(request.encode()).hexdigest()[:16]
         if previous.get("status") == "ok" and previous.get("request_digest") == digest:
@@ -9186,8 +13133,10 @@ class GenesisService:
     def list_elicitation_workflows(self) -> list[dict[str, Any]]:
         return [self._workflow_projection(workflow) for workflow in self._workflow_registry.list()]
 
-    def get_elicitation_workflow(self, workflow_id: str) -> dict[str, Any]:
-        return self._workflow_projection(self._workflow_registry.get(workflow_id))
+    def get_elicitation_workflow(
+        self, workflow_id: str, version: str | None = None
+    ) -> dict[str, Any]:
+        return self._workflow_projection(self._workflow_registry.get(workflow_id, version))
 
     @staticmethod
     def _workflow_projection(workflow: Any) -> dict[str, Any]:
@@ -9526,6 +13475,12 @@ class GenesisService:
             if (metadata.get("repair_count") or 0) > 0:
                 row["repaired"] += 1
         executions = run.get("executions") or []
+        build_ref = run.get("build") or run.get("build_path")
+        build_path = self.resolve_path(build_ref) if build_ref else None
+        # ``genesis.methods_summary`` imports this module, so it cannot be read
+        # at module level; the summary itself never raises and reads no code.
+        from genesis.methods_summary import odd_summary
+
         return {
             "run_id": run["id"],
             "engine": "genesis-local",
@@ -9548,7 +13503,46 @@ class GenesisService:
             "processes": counts,
             "stopped_by": [item["stopped_by"] for item in executions if item.get("stopped_by")],
             "pauses": [item["paused_by"] for item in executions if item.get("paused_by")],
+            "odd": odd_summary(run, build_path),
+            "package_provenance": self._package_provenance_with_approved_stages(run),
         }
+
+    def _package_provenance_with_approved_stages(self, run: Mapping[str, Any]) -> dict[str, Any]:
+        """The run's frozen package label plus the stages the workspace approved.
+
+        The label is the one the run manifest froze, copied key for key, or the
+        missing-record label when the manifest holds no mapping. The approved
+        stages are read from the workspace's current session store, which the
+        run does not freeze, so a stage reopened after the run shows its current
+        status. A label that names no ``sessions`` list, and a session the store
+        cannot return, states ``"unknown"`` rather than guessing. Nothing here
+        writes to the store or the run.
+        """
+        manifest = run.get("manifest")
+        frozen = manifest.get("package_provenance") if isinstance(manifest, Mapping) else None
+        label = (
+            dict(frozen)
+            if isinstance(frozen, Mapping)
+            else {"imported_without_elicitation_record": "unknown"}
+        )
+        sessions = label.get("sessions")
+        if not isinstance(sessions, list):
+            return {**label, "approved_stages": "unknown"}
+        approved_stages: dict[str, Any] = {}
+        for session_id in sessions:
+            try:
+                session = self._elicitation_store.get(str(session_id))
+            except Exception:
+                # A store read can fail for reasons other than a missing session
+                # (unreadable file, stale schema); any of them means unknown.
+                approved_stages[str(session_id)] = "unknown"
+                continue
+            approved_stages[str(session_id)] = [
+                {"stage": stage_id, "accepted_revision": progress.accepted_revision}
+                for stage_id, progress in session.stages.items()
+                if progress.status == "approved"
+            ]
+        return {**label, "approved_stages": approved_stages}
 
     def _write_bundle(self, run_id: str, destination: Path, *, mode: str) -> list[Path]:
         """Write all bundle members for one run into a prepared directory."""
@@ -9568,22 +13562,30 @@ class GenesisService:
                     name: GenesisService._redact_raw_responses(rows)
                     for name, rows in datasets.items()
                 }
+        replay_lineage: dict[str, Any]
+        if run.get("replay_of"):
+            replay_lineage = {
+                "source_run_id": run["replay_of"],
+                "root_source_run_id": self._root_source_run_id(run),
+                "mode": run.get("replay_mode"),
+                "boundary": run.get("replay_boundary"),
+                "justification": run.get("replay_justification"),
+                "overrides": run.get("replay_overrides"),
+            }
+        else:
+            # An imported run carries the lineage its bundle recorded under
+            # manifest.origin.replay_lineage, without a local replay_of. Write
+            # it back unchanged so a chain of imports keeps naming the ancestor.
+            stored_origin = (run.get("manifest") or {}).get("origin")
+            stored_lineage = (
+                stored_origin.get("replay_lineage") if isinstance(stored_origin, Mapping) else None
+            )
+            replay_lineage = dict(stored_lineage) if isinstance(stored_lineage, Mapping) else {}
         result_paths = AnalysisExporter().export_bundle(
             outcomes,
             destination,
             methods=self._methods_report(run),
-            replay_lineage=(
-                {
-                    "source_run_id": run["replay_of"],
-                    "root_source_run_id": self._root_source_run_id(run),
-                    "mode": run.get("replay_mode"),
-                    "boundary": run.get("replay_boundary"),
-                    "justification": run.get("replay_justification"),
-                    "overrides": run.get("replay_overrides"),
-                }
-                if run.get("replay_of")
-                else {}
-            ),
+            replay_lineage=replay_lineage,
         )
         output_paths = list(result_paths)
         imported_tables = run.get("imported_datasets")
@@ -9627,6 +13629,7 @@ class GenesisService:
             if reading.is_file():
                 extras["readback.json"] = reading.read_text()
         build_ref = run.get("build") or run.get("build_path")
+        build_path: Path | None = None
         processes: list[Mapping[str, Any]] = []
         package_closure_digest = ""
         build_digest = ""
@@ -9775,6 +13778,15 @@ class GenesisService:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
             output_paths.append(target)
+        # The code record and the outside copies, for the reproducibility export
+        # only: an exploration bundle carries no executable build, so it carries
+        # no code. Built from the run's own executor_code once, and the omissions
+        # and the capability are derived from this one list.
+        executor_code_record: dict[str, dict[str, Any]] = {}
+        if mode == ExportMode.REPRODUCIBILITY:
+            executor_code_record = _bundle_executor_code_record(
+                run.get("manifest") or {}, destination, build_path
+            )
         # Legacy integrity manifest preserved for backward-compatible importers.
         files = [
             path
@@ -9801,14 +13813,33 @@ class GenesisService:
             and extras.get("artifact_catalog.json")
         )
         retained_records = bool(self._recorded_process_outputs(run_id, ()) if build_ref else False)
+        if mode == ExportMode.REPRODUCIBILITY:
+            # Carried code, package or outside, is loadable by the recipient:
+            # import restores an outside copy and a replay loads it. Only a
+            # missing entry withholds reexecute, and it names the process.
+            missing_code = sorted(
+                process_id
+                for process_id, entry in executor_code_record.items()
+                if entry.get("status") == "missing"
+            )
+            has_executor_code = True
+        else:
+            missing_code = []
+            has_executor_code = not manifest.get("executor_code")
+        missing_omissions = [
+            f"study code for process '{process_id}' ({entry.get('reference')}) "
+            f"is not carried: {entry.get('reason')}"
+            for process_id, entry in executor_code_record.items()
+            if entry.get("status") == "missing"
+        ]
         capabilities = evaluate_capabilities(
             has_build=has_executable_build,
             has_closure=has_closure,
             has_recorded_outputs=retained_records,
             has_checkpoint_evidence=False,
             has_outcomes=bool(outcomes),
-            # The bundle records which study code the run ran, never its bytes.
-            has_executor_code=not manifest.get("executor_code"),
+            has_executor_code=has_executor_code,
+            executor_code_missing=missing_code,
         )
         source_run_id = str(manifest.get("run_id", run_id))
         bundle_manifest_path = write_bundle_manifest(
@@ -9824,8 +13855,10 @@ class GenesisService:
             omissions=[
                 "raw cumulative state snapshots",
                 "provider response bodies when retention purges them",
+                *missing_omissions,
             ],
             retention_policy=self._export_retention(run, processes),
+            executor_code=executor_code_record,
         )
         output_paths.append(bundle_manifest_path)
         return output_paths
@@ -10047,7 +14080,21 @@ class GenesisService:
             for event in latest_attempts.values()
             if event.get("kind") in {"process_failed", "process_active"}
         }
-        if run.get("status") != "completed" and version_phase:
+        executions = run.get("executions")
+        latest_reason = (
+            executions[-1].get("failed_by")
+            if isinstance(executions, list) and executions and isinstance(executions[-1], Mapping)
+            else None
+        )
+        settled_after_completion = (
+            isinstance(latest_reason, Mapping)
+            and latest_reason.get("kind") == _REPLAY_RESULT_MISMATCH
+        )
+        if run.get("status") != "completed" and version_phase and not settled_after_completion:
+            # A full replay child failed because its result was mismatched, not
+            # because a round was interrupted: its work completed and its final
+            # round is evidence a completed settlement of the same child kept
+            # (Issue #339, criterion 11).
             failed_or_active_phases.add(max(version_phase.values()))
 
         # STH-002: keep only the FINAL snapshot of each round while iterating.
@@ -10244,6 +14291,26 @@ class GenesisService:
             raise ValueError("IMPORT_RUN: run_manifest.json is not valid JSON") from exc
         if not isinstance(run_manifest, dict):
             raise ValueError("IMPORT_RUN: run_manifest.json must be an object")
+        # The code record, when the bundle has one, must describe the same study
+        # code the run manifest names, and each carried copy must be the code the
+        # run ran. A bundle without the record is an older bundle and imports as
+        # it always did.
+        if bundle_manifest is not None:
+            _validate_bundle_executor_code(bundle_manifest, run_manifest, source_path)
+        # The bundle's replay_lineage.json is the one source of the lineage. A
+        # missing member is an older bundle that is not known to be a replay
+        # child, so it behaves as before. A member that is not an object is
+        # refused rather than stored as a lineage.
+        recorded_lineage: dict[str, Any] = {}
+        lineage_path = source_path / "replay_lineage.json"
+        if lineage_path.is_file():
+            try:
+                lineage = json.loads(lineage_path.read_text())
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError("IMPORT_RUN: replay_lineage.json is not valid JSON") from exc
+            if not isinstance(lineage, dict):
+                raise ValueError("IMPORT_RUN: replay_lineage.json must be an object")
+            recorded_lineage = lineage
         # The bundle is outside input: any other status would make a snapshot look resumable.
         if run_manifest.get("status", "completed") not in {"completed", "failed", "cancelled"}:
             raise ValueError(
@@ -10276,7 +14343,16 @@ class GenesisService:
                 origin["source_run_id"] = source_run_id
         imported_status = str(run_manifest.get("status", "completed"))
         imported_manifest = {k: v for k, v in run_manifest.items() if k != "status"}
-        imported_manifest.setdefault("origin", {}).update(origin)
+        recorded_origin = imported_manifest.get("origin")
+        imported_origin = dict(recorded_origin) if isinstance(recorded_origin, Mapping) else {}
+        # The bundle file is the one source: an empty lineage file drops a
+        # replay_lineage the run manifest carries. replay_of stays unset; this
+        # records where the run came from, it does not make it a local child.
+        imported_origin.pop("replay_lineage", None)
+        imported_origin.update(origin)
+        if recorded_lineage:
+            imported_origin["replay_lineage"] = recorded_lineage
+        imported_manifest["origin"] = imported_origin
         imported_manifest["imported_outcomes"] = "snapshot"
         if isinstance(bundle_manifest, Mapping):
             retention = bundle_manifest.get("retention_policy")
@@ -10403,8 +14479,8 @@ class GenesisService:
 
         Validates the canonical YAML, verifies an integrity manifest when one is
         present, enforces a total size limit, copies all asset directories
-        (prompts, schemas, data, extensions), and reconstructs the full editable
-        form so guided edits never erase imported detail.
+        (prompts, schemas, data, extensions and code), and reconstructs the full
+        editable form so guided edits never erase imported detail.
 
         With ``into_existing`` the package becomes the next draft version of an
         existing specification instead of a new one: its section files and asset
@@ -10433,7 +14509,7 @@ class GenesisService:
         # file's content into the specification, its builds and their exports.
         members = [source_path / f"{name}.yaml" for name in _PACKAGE_SECTIONS] + [
             path
-            for relative in ("prompts", "schemas", "data", "extensions", "integrity.json")
+            for relative in (*_PACKAGE_ASSET_DIRS, "integrity.json")
             for path in (
                 [source_path / relative, *(source_path / relative).rglob("*")]
                 if (source_path / relative).is_dir()
@@ -10493,7 +14569,7 @@ class GenesisService:
         try:
             for name in _PACKAGE_SECTIONS:
                 shutil.copy(source_path / f"{name}.yaml", target / f"{name}.yaml")
-            for relative in ("prompts", "schemas", "data", "extensions"):
+            for relative in _PACKAGE_ASSET_DIRS:
                 child = source_path / relative
                 if child.is_dir():
                     shutil.copytree(child, target / relative)
@@ -10505,6 +14581,11 @@ class GenesisService:
                 "version": 1,
                 "status": "draft",
                 "form": form,
+                "provenance": {
+                    "origin": "imported",
+                    "imported_at": datetime.now(UTC).isoformat(),
+                    "sessions": [],
+                },
             }
             (target / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True))
             persist_checklist(target, checklist_record(target))
@@ -10545,13 +14626,13 @@ class GenesisService:
             # has must not survive from an earlier version.
             for existing in directory.glob("*.yaml"):
                 existing.unlink()
-            for relative in ("prompts", "schemas", "data", "extensions"):
+            for relative in _PACKAGE_ASSET_DIRS:
                 shutil.rmtree(directory / relative, ignore_errors=True)
             # Only the members a first import copies, which the link check above
             # examined; a stray top-level YAML is dropped exactly as it is there.
             for name in _PACKAGE_SECTIONS:
                 shutil.copy(source_path / f"{name}.yaml", directory / f"{name}.yaml")
-            for relative in ("prompts", "schemas", "data", "extensions"):
+            for relative in _PACKAGE_ASSET_DIRS:
                 child = source_path / relative
                 if child.is_dir():
                     shutil.copytree(child, directory / relative)
@@ -10563,6 +14644,13 @@ class GenesisService:
             "version": int(current["version"]) + 1,
             "status": "draft",
             "form": self._form_from_package(loaded, source_path, specification_id),
+            # A re-import replaces the package's content exactly, so it replaces
+            # the record: the new draft is imported and no session has changed it.
+            "provenance": {
+                "origin": "imported",
+                "imported_at": datetime.now(UTC).isoformat(),
+                "sessions": [],
+            },
         }
         updated.pop("files", None)
         updated.pop("approved_version", None)

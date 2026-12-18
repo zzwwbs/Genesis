@@ -500,6 +500,18 @@ def test_worlds_aggregate_the_expected_count_and_propagate_unbounded(
             "artifacts": [{"id": "answer", "artifact_type": "answer"}],
         }
         study["protocol"]["conditions"] = [{"id": "base"}, {"id": "alt"}]
+        # A deterministic process reads the condition's id, so base and alt are
+        # two studies rather than one run twice. It sends no model call.
+        study["processes"].append(
+            {
+                "id": "arm",
+                "executor": {
+                    "mode": "deterministic",
+                    "parameters": {"reads_condition": ["condition.id"]},
+                },
+                "context_policy": "public",
+            }
+        )
         service.create_specification(study)
         source = service.workspace / ".genesis" / "specifications" / "world-study"
         (source / "data").mkdir(parents=True, exist_ok=True)

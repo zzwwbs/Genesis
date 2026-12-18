@@ -14,7 +14,20 @@ instructions: 'Clarify the time model, termination, conditions and how each trea
   initialise, and any cap on events are chosen when the study is run, not when it
   is specified. They do not change what the study is, and a researcher states them
   as numbers rather than describing them in prose. There is no checkpoint or
-  retention policy to elicit; the runtime does not read one.'
+  retention policy to elicit; the runtime does not read one. The treatment factors
+  were approved at study foundation, and the cells are the crossed levels of those
+  factors. Experiment design does not declare, rename or remove a factor: when a
+  factor must change, the researcher reopens study foundation. Declare explicit
+  conditions only when study foundation approved no factors, since the runtime
+  refuses a protocol declaring both. Never remove or rename a factor the researcher
+  named in order to clear an error. An error that names a factor (FACTOR_UNREAD,
+  CONDITIONS_INDISTINGUISHABLE) is cleared by wiring a site that reads it, in the
+  stage that owns that site, by reopening that stage, not by deleting the factor.
+  Never declare bare conditions in place of a factor the researcher named. Every field
+  an output names in actor_fields or phase_fields is a property of that output''s schema,
+  the schema its schema_ref names: give each actor field type string and each phase field
+  type integer. The engine writes these fields and outcomes join on them, so a schema that
+  lacks one is refused at the preview.'
 owned_paths:
 - /protocol
 - /outcomes
@@ -34,7 +47,7 @@ critical_decisions:
   rationale: It determines experiment cells and how a treatment is realized. There
     is no `interventions` section -- a treatment is a condition plus whatever its
     level gates -- so asking for one sent the answer to a path the schema drops.
-  target_paths: [/protocol/factors, /protocol/conditions]
+  target_paths: [/protocol/conditions]
   required: true
 - id: randomness-and-matching
   question: Which random streams does the study need, and which must be shared across

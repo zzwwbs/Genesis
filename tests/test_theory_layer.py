@@ -167,7 +167,7 @@ def test_precedence_binding_changes_compiled_schedule(tmp_path: Path) -> None:
         "processes": [
             {
                 "id": "formulate-strategy",
-                "executor": {"mode": "deterministic"},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "public",
                 "outputs": [{"artifact_type": "strategy", "schema_ref": "strategy-schema"}],
                 "openness_rationale": "strategy form is the focal phenomenon",

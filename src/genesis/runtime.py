@@ -14,8 +14,9 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import product
 from types import MappingProxyType
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, TypeGuard, cast
 
+from genesis.execution_manifest import canonical_json
 from genesis.information_timing import (
     COMPOSABLE_OPS,
     MODEL_CALL_MODES,
@@ -430,6 +431,8 @@ def _evaluate_predicate(predicate: Mapping[str, Any], state: Mapping[str, Any]) 
     actual = _plain(_resolve_path(state, str(predicate.get("path", ""))))
     operator = predicate.get("op", "eq")
     expected = _plain(predicate.get("value"))
+    if operator not in CONDITION_OPERATORS:
+        raise ValueError(f"unsupported condition operator: {operator}")
     operations: dict[str, Callable[[Any, Any], bool]] = {
         "eq": lambda left, right: left == right,
         "ne": lambda left, right: left != right,
@@ -452,7 +455,7 @@ def _validate_predicate(predicate: Any) -> None:
     if not isinstance(predicate, Mapping):
         raise ValueError("condition predicate must be a mapping")
     _resolve_path({}, str(predicate.get("path", "")))
-    if predicate.get("op", "eq") not in {"eq", "ne", "gt", "gte", "lt", "lte", "in", "truthy"}:
+    if predicate.get("op", "eq") not in CONDITION_OPERATORS:
         raise ValueError(f"unsupported condition operator: {predicate.get('op')}")
 
 
@@ -797,18 +800,13 @@ class ContextEngine:
     def _available_when(
         definition: Mapping[str, Any], path: str, invocation: ProcessInvocation
     ) -> bool:
-        conditions = definition.get("available_when", {})
-        if not isinstance(conditions, Mapping) or not conditions:
-            return True
-        conditions = _availability_rule(
-            conditions.get(path, {}) if isinstance(conditions.get(path), Mapping) else conditions
-        )
+        conditions = context_availability_rule(definition, path)
         phase = invocation.phase
         after = conditions.get("after_round")
         before = conditions.get("before_round")
-        if after is not None and isinstance(after, int | float) and phase < after:
+        if _is_round_bound(after) and phase < after:
             return False
-        if before is not None and isinstance(before, int | float) and phase >= before:
+        if _is_round_bound(before) and phase >= before:
             return False
         event_name = conditions.get("event")
         if event_name is not None:
@@ -851,6 +849,9 @@ AVAILABILITY_KEYS = frozenset(
 )
 # The keys a predicate is written with, per the documented grammar.
 PREDICATE_KEYS = frozenset({"path", "op", "value", "all", "any", "not"})
+# The operators a predicate may use; the validator and the evaluator read this,
+# and the 2.0 openness stage text states the same list.
+CONDITION_OPERATORS = ("eq", "ne", "gt", "gte", "lt", "lte", "in", "truthy")
 
 
 def _availability_rule(conditions: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -870,6 +871,34 @@ def _availability_rule(conditions: Mapping[str, Any]) -> Mapping[str, Any]:
         **{key: value for key, value in conditions.items() if key not in PREDICATE_KEYS},
         "predicate": inline,
     }
+
+
+def context_availability_rule(definition: Mapping[str, Any], path: str) -> Mapping[str, Any]:
+    """The availability rule the context engine applies to ``path``, normalized.
+
+    Selection is the engine's own: the path-keyed rule when there is one for
+    ``path``, otherwise the policy-wide rule. Inline predicate keys are then
+    moved under ``predicate`` exactly as the engine reads them. Compile asks
+    this function which gate is applied, so the gate it accepts cannot differ
+    from the gate the engine enforces.
+
+    Returns ``{}`` when the policy declares no availability rule at all, which
+    the engine reads as "always available".
+    """
+    conditions = definition.get("available_when", {})
+    if not isinstance(conditions, Mapping) or not conditions:
+        return {}
+    keyed = conditions.get(path)
+    return _availability_rule(keyed if isinstance(keyed, Mapping) else conditions)
+
+
+def _is_round_bound(value: Any) -> TypeGuard[int | float]:
+    """Whether the engine compares a round bound: any other type is ignored.
+
+    ``after_round: "3"`` and ``after_round: null`` look like gates but the
+    engine never compares them, so the item stays available in every round.
+    """
+    return isinstance(value, int | float)
 
 
 # Names the mapping key itself as the scoping field, for relations stored as
@@ -1085,7 +1114,14 @@ def _scope_selector(
     if not isinstance(paths, list | tuple):
         raise ValueError("CONTEXT_SCOPE: 'in' must be a path or a list of paths")
     plain_state = _plain(state)
-    namespace = {"actor": {"ids": list(invocation.actor_ids)}, "state": plain_state}
+    namespace = {
+        "actor": {"ids": list(invocation.actor_ids)},
+        "state": plain_state,
+        # The round the invocation acts in, exposed exactly as an availability
+        # gate already reads it, so a scope can keep only the current phase's
+        # record without handing over anything a gate could not.
+        "protocol": {"phase": invocation.phase},
+    }
     selector: set[Any] = set()
     for raw in paths:
         if isinstance(raw, Mapping):
@@ -1878,6 +1914,16 @@ def _resolve_optional(source: Any, path: str) -> tuple[bool, Any]:
     return True, value
 
 
+def _state_name_spellings(path: str) -> tuple[str, str]:
+    """The two ways a state path is written: bare, or under the ``state`` root.
+
+    The same pair compile compares in ``compiler._state_spellings``, so a
+    declaration's ``writes.states`` and a result's effect name agree whichever
+    spelling either uses.
+    """
+    return (path, path[6:] if path.startswith("state.") else f"state.{path}")
+
+
 def _declares_composable_write(declarations: Any) -> bool:
     """Whether any declared effect is more than a whole-field ``set``.
 
@@ -2107,6 +2153,11 @@ def _stamp_engine_fields(
     return replace(result, outputs=outputs, metadata=metadata)
 
 
+# The operations a state-transition executor applies; any other op is refused.
+# The 2.0 openness stage text states the same list, and a test compares it here.
+STATE_TRANSITION_OPS = ("set", "increment", "append", "add-relation", "remove-relation")
+
+
 class StateTransitionExecutor:
     """Compute declared replacements for the runtime's validated state boundary."""
 
@@ -2133,6 +2184,8 @@ class StateTransitionExecutor:
                 value = _plain(_resolve_path(namespace, str(operation["value_from"])))
             else:
                 value = _plain(operation.get("value"))
+            if op not in STATE_TRANSITION_OPS:
+                raise ValueError(f"unsupported state-transition operation: {op}")
             if op == "set":
                 updated = value
             elif op == "increment":
@@ -2160,6 +2213,527 @@ class StateTransitionExecutor:
         return ProcessResult(
             state_effects=effects,
             metadata={"mode": "state-transition", "operation_count": len(self.operations)},
+        )
+
+
+# The operations an operations executor runs in one invocation; README's guide
+# names the same list, and a pin compares the two.
+CORE_OPERATIONS = ("route", "aggregate", "rank")
+_AGGREGATE_OPS = ("count", "sum", "mean", "min", "max")
+
+
+class OperationsExecutor:
+    """Run a process's declared operations against its authorised context.
+
+    The executor is built with the process declaration: it refuses, before any
+    invocation, an operation write absent from the process's declared outputs or
+    state effects, and it returns only the writes it was built with.
+    """
+
+    def __init__(self, parameters: Mapping[str, Any], process: Mapping[str, Any]):
+        if not isinstance(parameters, Mapping):
+            parameters = {}
+        operations = parameters.get("operations")
+        if not isinstance(operations, list) or not operations:
+            raise ValueError("operations executor requires a non-empty operations list")
+        self.operations: list[dict[str, Any]] = []
+        for index, operation in enumerate(operations):
+            if not isinstance(operation, Mapping):
+                raise ValueError(f"operations entry {index} must be a mapping")
+            self.operations.append(dict(operation))
+
+        declared_outputs: set[str] = set()
+        for output in process.get("outputs") or ():
+            if isinstance(output, Mapping) and output.get("artifact_type") is not None:
+                declared_outputs.add(str(output["artifact_type"]))
+            elif isinstance(output, str):
+                declared_outputs.add(output)
+
+        declared_effects: list[tuple[str, str, Any]] = []
+        for effect in process.get("state_effects") or ():
+            if isinstance(effect, str):
+                declared_effects.append((effect, "set", None))
+            elif isinstance(effect, Mapping) and effect.get("field") is not None:
+                declared_effects.append(
+                    (
+                        str(effect["field"]),
+                        str(effect.get("op", "set")),
+                        effect.get("key"),
+                    )
+                )
+
+        seen_ids: set[str] = set()
+        for operation in self.operations:
+            op = str(operation.get("op", ""))
+            if op not in CORE_OPERATIONS:
+                raise ValueError(f"OPERATION_UNKNOWN: unsupported operation '{op}'")
+            op_id = operation.get("id")
+            if op_id is not None:
+                op_id = str(op_id)
+                if op_id in seen_ids:
+                    raise ValueError(
+                        f"OPERATION_PARAMETERS_INVALID: duplicate operation id '{op_id}'"
+                    )
+            if op == "aggregate":
+                self._validate_aggregate(operation)
+            elif op == "rank":
+                self._validate_rank(operation)
+            self._check_result_references(operation, seen_ids)
+            if op_id is not None:
+                seen_ids.add(op_id)
+            self._check_writes(operation, declared_outputs, declared_effects)
+
+    @staticmethod
+    def _safe_path(value: Any) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value)
+            and ".." not in value
+            and not value.startswith("/")
+        )
+
+    @staticmethod
+    def _validate_aggregate(operation: Mapping[str, Any]) -> None:
+        source = operation.get("from")
+        if not isinstance(source, str) or not source:
+            raise ValueError("OPERATION_PARAMETERS_INVALID: aggregate requires a string 'from'")
+        group_by = operation.get("group_by")
+        if not OperationsExecutor._safe_path(group_by):
+            raise ValueError(
+                "OPERATION_AGGREGATE_INVALID: aggregate requires a safe dotted 'group_by' path"
+            )
+        aggregates = operation.get("aggregates")
+        if not isinstance(aggregates, list) or not aggregates:
+            raise ValueError(
+                "OPERATION_AGGREGATE_INVALID: aggregate requires a non-empty 'aggregates' list"
+            )
+        names: set[str] = set()
+        for entry in aggregates:
+            if not isinstance(entry, Mapping):
+                raise ValueError("OPERATION_AGGREGATE_INVALID: aggregate entry must be a mapping")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError("OPERATION_AGGREGATE_INVALID: aggregate entry requires a name")
+            if name == "key":
+                raise ValueError(
+                    "OPERATION_AGGREGATE_INVALID: aggregate name 'key' is reserved "
+                    "for the group key"
+                )
+            if name in names:
+                raise ValueError(f"OPERATION_AGGREGATE_INVALID: duplicate aggregate name '{name}'")
+            names.add(name)
+            aggregate_op = entry.get("op")
+            if aggregate_op not in _AGGREGATE_OPS:
+                raise ValueError(
+                    f"OPERATION_AGGREGATE_INVALID: unknown aggregate op '{aggregate_op}'"
+                )
+            if aggregate_op != "count" and not OperationsExecutor._safe_path(entry.get("field")):
+                raise ValueError(
+                    "OPERATION_AGGREGATE_INVALID: aggregate "
+                    f"'{name}' requires a safe dotted 'field' path"
+                )
+        if "where" in operation:
+            try:
+                _validate_condition(operation.get("where"))
+            except ValueError as exc:
+                raise ValueError(f"OPERATION_PREDICATE_INVALID: {exc}") from exc
+
+    @staticmethod
+    def _validate_rank(operation: Mapping[str, Any]) -> None:
+        source = operation.get("from")
+        if not isinstance(source, str) or not source:
+            raise ValueError("OPERATION_PARAMETERS_INVALID: rank requires a string 'from'")
+        order_by = operation.get("order_by")
+        if not isinstance(order_by, list) or not order_by:
+            raise ValueError("OPERATION_ORDER_INVALID: rank requires a non-empty 'order_by' list")
+        for entry in order_by:
+            if not isinstance(entry, Mapping):
+                raise ValueError("OPERATION_ORDER_INVALID: order_by entry must be a mapping")
+            if not OperationsExecutor._safe_path(entry.get("field")):
+                raise ValueError(
+                    "OPERATION_ORDER_INVALID: order_by entry requires a safe dotted 'field' path"
+                )
+            if entry.get("direction") not in ("asc", "desc"):
+                raise ValueError(
+                    "OPERATION_ORDER_INVALID: order_by entry requires direction 'asc' or 'desc'"
+                )
+        if "k" in operation:
+            k = operation.get("k")
+            if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+                raise ValueError("OPERATION_LIMIT_INVALID: rank 'k' must be a positive integer")
+        if "where" in operation:
+            try:
+                _validate_condition(operation.get("where"))
+            except ValueError as exc:
+                raise ValueError(f"OPERATION_PREDICATE_INVALID: {exc}") from exc
+
+    @staticmethod
+    def _check_result_references(operation: Mapping[str, Any], seen_ids: set[str]) -> None:
+        sources = [operation.get("from")]
+        relation = operation.get("relation")
+        if isinstance(relation, Mapping):
+            sources.append(relation.get("from"))
+        for source in sources:
+            if isinstance(source, str) and source.startswith("result:"):
+                ref = source.split(":", 1)[1]
+                if ref not in seen_ids:
+                    raise ValueError(
+                        f"OPERATION_RESULT_UNKNOWN: '{source}' names no earlier operation"
+                    )
+
+    @staticmethod
+    def _check_writes(
+        operation: Mapping[str, Any],
+        declared_outputs: set[str],
+        declared_effects: list[tuple[str, str, Any]],
+    ) -> None:
+        writes = operation.get("writes")
+        if writes is None:
+            return
+        if not isinstance(writes, list):
+            raise ValueError("operation writes must be a list")
+        for write in writes:
+            if not isinstance(write, Mapping):
+                raise ValueError("operation write must be a mapping")
+            if "output" in write:
+                artifact = str(write["output"])
+                if artifact not in declared_outputs:
+                    raise ValueError(f"OPERATION_WRITE_UNDECLARED: undeclared output '{artifact}'")
+                continue
+            if "state" in write:
+                state = str(write["state"])
+                op = str(write.get("op", "set"))
+                key = write.get("key")
+                matched = any(
+                    field == state and declared_op == op and declared_key == key
+                    for field, declared_op, declared_key in declared_effects
+                )
+                if not matched:
+                    key_text = f" and key '{key}'" if key is not None else ""
+                    raise ValueError(
+                        "OPERATION_WRITE_UNDECLARED: undeclared state write to "
+                        f"'{state}' with op '{op}'{key_text}"
+                    )
+                continue
+            raise ValueError("operation write must name an output or a state")
+
+    @staticmethod
+    def _read_value(source: str, namespace: Mapping[str, Any], results: Mapping[str, Any]) -> Any:
+        if source.startswith("result:"):
+            return results.get(source.split(":", 1)[1])
+        return _plain(_resolve_path(namespace, source))
+
+    @staticmethod
+    def _source_items(value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if isinstance(value, Mapping):
+            return [_plain(item) for item in value.values()]
+        if isinstance(value, list | tuple):
+            return [_plain(item) for item in value]
+        raise ValueError("OPERATION_SOURCE_INVALID: operation source must be a list or mapping")
+
+    @staticmethod
+    def _relation_lookup(
+        relation_value: Any, relation_spec: Mapping[str, Any]
+    ) -> Mapping[Any, Any]:
+        if relation_value is None:
+            return {}
+        if isinstance(relation_value, Mapping):
+            return {key: _plain(value) for key, value in relation_value.items()}
+        if isinstance(relation_value, list | tuple):
+            id_field = str(relation_spec.get("id_field", "id"))
+            list_field = relation_spec.get("list_field")
+            lookup: dict[Any, Any] = {}
+            for record in relation_value:
+                if not isinstance(record, Mapping):
+                    continue
+                record_id = _resolve_path(record, id_field)
+                if record_id is None:
+                    continue
+                entries = _resolve_path(record, str(list_field)) if list_field is not None else None
+                lookup[record_id] = _plain(entries)
+            return lookup
+        raise ValueError(
+            "OPERATION_RELATION_INVALID: route relation must resolve to a mapping or list"
+        )
+
+    @staticmethod
+    def _project(item: Any, paths: list[str]) -> dict[str, Any]:
+        projected: dict[str, Any] = {}
+        for path in paths:
+            found, value = _resolve_optional(item, path)
+            if not found:
+                continue
+            parts = path.split(".")
+            target = projected
+            for part in parts[:-1]:
+                nested = target.get(part)
+                if not isinstance(nested, dict):
+                    nested = {}
+                    target[part] = nested
+                target = nested
+            target[parts[-1]] = _plain(value)
+        return projected
+
+    def _route(
+        self,
+        operation: Mapping[str, Any],
+        invocation: ProcessInvocation,
+        namespace: Mapping[str, Any],
+        results: Mapping[str, Any],
+    ) -> list[Any]:
+        if len(invocation.actor_ids) != 1:
+            raise ValueError(
+                "OPERATION_ACTOR_REQUIRED: route requires exactly one acting actor, "
+                f"not {len(invocation.actor_ids)}"
+            )
+        actor_id = invocation.actor_ids[0]
+        source_text = str(operation.get("from", ""))
+        source_value = self._read_value(source_text, namespace, results)
+        items = self._source_items(source_value)
+        relation_spec = operation.get("relation")
+        if not isinstance(relation_spec, Mapping):
+            raise ValueError("OPERATION_RELATION_INVALID: route requires a relation mapping")
+        relation_from = str(relation_spec.get("from", ""))
+        relation_value = self._read_value(relation_from, namespace, results)
+        lookup = self._relation_lookup(relation_value, relation_spec)
+        keyed_by = str(relation_spec.get("keyed_by", "item"))
+        item_key = str(operation.get("item_key", "id"))
+        if keyed_by == "item":
+            matches = []
+            for item in items:
+                key = _resolve_path(item, item_key) if isinstance(item, Mapping) else None
+                if key is None:
+                    continue
+                actors = lookup.get(key)
+                if isinstance(actors, list | tuple) and actor_id in actors:
+                    matches.append(item)
+        elif keyed_by == "actor":
+            allowed = lookup.get(actor_id)
+            allowed_keys = list(allowed) if isinstance(allowed, list | tuple) else []
+            matches = [
+                item
+                for item in items
+                if isinstance(item, Mapping)
+                and (key := _resolve_path(item, item_key)) is not None
+                and key in allowed_keys
+            ]
+        else:
+            raise ValueError(f"OPERATION_RELATION_INVALID: unknown keyed_by '{keyed_by}'")
+        select = operation.get("select")
+        if select is None:
+            return [_plain(item) for item in matches]
+        if not isinstance(select, list) or not select:
+            raise ValueError("OPERATION_PARAMETERS_INVALID: route select must be a non-empty list")
+        return [self._project(item, [str(path) for path in select]) for item in matches]
+
+    def _aggregate(
+        self,
+        operation: Mapping[str, Any],
+        namespace: Mapping[str, Any],
+        results: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        source = self._read_value(str(operation.get("from", "")), namespace, results)
+        items = self._source_items(source)
+        where = operation.get("where")
+        predicate_namespace = dict(namespace)
+        group_by = str(operation.get("group_by", ""))
+        aggregates = operation.get("aggregates") or []
+        groups: dict[Any, list[Mapping[str, Any]]] = {}
+        group_order: list[Any] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            found, group_value = _resolve_optional(item, group_by)
+            if not found or group_value is None:
+                continue
+            if isinstance(group_value, Mapping | list | tuple):
+                raise ValueError(
+                    "OPERATION_AGGREGATE_INVALID: group value for "
+                    f"'{group_by}' must be a scalar, not {type(group_value).__name__}"
+                )
+            if where is not None:
+                predicate_namespace["record"] = item
+                if not _evaluate_condition(where, predicate_namespace):
+                    continue
+            try:
+                bucket = groups.get(group_value)
+            except TypeError as exc:
+                raise ValueError(
+                    f"OPERATION_AGGREGATE_INVALID: group value for '{group_by}' must be a scalar"
+                ) from exc
+            if bucket is None:
+                bucket = []
+                groups[group_value] = bucket
+                group_order.append(group_value)
+            bucket.append(item)
+        result: list[dict[str, Any]] = []
+        for key in group_order:
+            group = groups[key]
+            record: dict[str, Any] = {"key": _plain(key)}
+            for aggregate in aggregates:
+                name = str(aggregate.get("name"))
+                op = str(aggregate.get("op"))
+                if op == "count":
+                    record[name] = len(group)
+                    continue
+                field = str(aggregate.get("field"))
+                values: list[int | float] = []
+                for item in group:
+                    present, value = _resolve_optional(item, field)
+                    if not present or value is None:
+                        continue
+                    if isinstance(value, bool):
+                        values.append(1 if value else 0)
+                    elif isinstance(value, int | float):
+                        values.append(value)
+                    else:
+                        raise ValueError(
+                            f"OPERATION_AGGREGATE_INVALID: aggregate '{name}' field '{field}' "
+                            f"must be numeric, not {type(value).__name__}"
+                        )
+                if op == "sum":
+                    record[name] = sum(values)
+                elif op == "mean":
+                    record[name] = sum(values) / len(values) if values else None
+                elif op == "min":
+                    record[name] = min(values) if values else None
+                elif op == "max":
+                    record[name] = max(values) if values else None
+            result.append(record)
+        return result
+
+    @staticmethod
+    def _rank_records(
+        records: list[Mapping[str, Any]], order_by: list[Mapping[str, Any]]
+    ) -> list[Mapping[str, Any]]:
+        ranked = list(records)
+        for entry in reversed(order_by):
+            field = str(entry.get("field"))
+            key_kind: str | None = None
+            present: list[tuple[Any, Mapping[str, Any]]] = []
+            missing: list[Mapping[str, Any]] = []
+            for record in ranked:
+                found, value = _resolve_optional(record, field)
+                if not found or value is None:
+                    missing.append(record)
+                    continue
+                if isinstance(value, bool):
+                    this_kind = "number"
+                    key: Any = 1 if value else 0
+                elif isinstance(value, int | float):
+                    this_kind = "number"
+                    key = value
+                elif isinstance(value, str):
+                    this_kind = "string"
+                    key = value
+                else:
+                    raise ValueError(
+                        f"OPERATION_ORDER_INVALID: rank field '{field}' value must be a "
+                        f"number or string, not {type(value).__name__}"
+                    )
+                if key_kind is None:
+                    key_kind = this_kind
+                elif key_kind != this_kind:
+                    raise ValueError(
+                        f"OPERATION_ORDER_INVALID: rank field '{field}' mixes numbers and strings"
+                    )
+                present.append((key, record))
+            present.sort(key=lambda pair: pair[0], reverse=entry.get("direction") == "desc")
+            ranked = [record for _key, record in present] + missing
+        return ranked
+
+    def _rank(
+        self,
+        operation: Mapping[str, Any],
+        namespace: Mapping[str, Any],
+        results: Mapping[str, Any],
+    ) -> list[Any]:
+        source = self._read_value(str(operation.get("from", "")), namespace, results)
+        items = self._source_items(source)
+        where = operation.get("where")
+        predicate_namespace = dict(namespace)
+        records: list[Mapping[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if where is not None:
+                predicate_namespace["record"] = item
+                if not _evaluate_condition(where, predicate_namespace):
+                    continue
+            records.append(item)
+        ranked = self._rank_records(records, list(operation.get("order_by") or []))
+        k = operation.get("k")
+        if k is not None:
+            ranked = ranked[:k]
+        return [_plain(record) for record in ranked]
+
+    @staticmethod
+    def _apply_write(
+        write: Mapping[str, Any],
+        value: Any,
+        invocation: ProcessInvocation,
+        outputs: dict[str, Any],
+        state_effects: list[dict[str, Any]],
+    ) -> None:
+        if "output" in write:
+            outputs[str(write["output"])] = value
+            return
+        state = str(write["state"])
+        op = str(write.get("op", "set"))
+        effect: dict[str, Any] = {"field": state, "op": op, "value": value}
+        key = write.get("key")
+        if key is not None:
+            if key != "actor":
+                raise ValueError(f"STATE_EFFECT_INVALID: unsupported state write key '{key}'")
+            if len(invocation.actor_ids) != 1:
+                raise ValueError(
+                    "OPERATION_ACTOR_REQUIRED: a keyed state write requires exactly one "
+                    f"acting actor, not {len(invocation.actor_ids)}"
+                )
+            effect["key"] = invocation.actor_ids[0]
+        state_effects.append(effect)
+
+    def execute(self, invocation: ProcessInvocation) -> ProcessResult:
+        namespace = _invocation_namespace(invocation)
+        outputs: dict[str, Any] = {}
+        state_effects: list[dict[str, Any]] = []
+        results: dict[str, Any] = {}
+        trace: list[dict[str, Any]] = []
+        for operation in self.operations:
+            op = str(operation.get("op", ""))
+            if op == "route":
+                value = self._route(operation, invocation, namespace, results)
+            elif op == "aggregate":
+                value = self._aggregate(operation, namespace, results)
+            elif op == "rank":
+                value = self._rank(operation, namespace, results)
+            else:
+                raise ValueError(f"OPERATION_UNKNOWN: unsupported operation '{op}'")
+            op_id = operation.get("id")
+            if op_id is not None:
+                op_id = str(op_id)
+                results[op_id] = value
+            trace.append(
+                {
+                    "id": op_id,
+                    "op": op,
+                    "result_sha256": hashlib.sha256(
+                        canonical_json(_plain(value)).encode("utf-8")
+                    ).hexdigest(),
+                }
+            )
+            for write in operation.get("writes") or ():
+                self._apply_write(write, value, invocation, outputs, state_effects)
+        return ProcessResult(
+            outputs=outputs,
+            state_effects=state_effects,
+            metadata={
+                "mode": "operations",
+                "operation_count": len(self.operations),
+                "operations": trace,
+            },
         )
 
 
@@ -2672,6 +3246,17 @@ def _invocation_id_for(
     return f"{run_id}-{process_id}{actor_suffix}-{phase}"
 
 
+def _attempt_limit_for(max_attempts: int, granted: int) -> int:
+    """How many attempts an invocation may make, from its declared limit and grants.
+
+    Each pause on invalid output commits one marked row and grants one further
+    set of attempts. Kept in one place so the controller that enforces the limit
+    and the service that refuses a replay the records cannot serve compute the
+    same number.
+    """
+    return int(max_attempts) * (1 + int(granted))
+
+
 @dataclass(frozen=True)
 class _ActorTurn:
     """One actor group's turn in one process and phase."""
@@ -2713,6 +3298,7 @@ class RunController:
         max_concurrency: Mapping[str, int] | None = None,
         cancel_event: Any | None = None,
         attempt_grants: Mapping[str, int] | None = None,
+        declared_writes: Mapping[str, Mapping[str, Any]] | None = None,
     ):
         self.scheduler, self.registry, self.context_engine = scheduler, registry, context_engine
         # Per process: how many calls of one batch may run at once (CON-011).
@@ -2723,7 +3309,14 @@ class RunController:
         # How each batched process actually ran, and why; and calls that ran but
         # were not committed because the run stopped mid-batch (CON-013, CON-015).
         self.execution_decisions: dict[str, dict[str, Any]] = {}
-        self.discarded_calls: dict[str, Any] = {"calls": 0, "unfinished": 0, "usage": {}}
+        self.discarded_calls: dict[str, Any] = {
+            "calls": 0,
+            "unfinished": 0,
+            "usage": {},
+            "priced": 0,
+            "estimated_cost": 0.0,
+            "unpriced": 0,
+        }
         # An event cap stops the run and marks it completed, which is
         # indistinguishable from reaching the declared termination. A run that
         # was cut short is not the study the researcher declared, so say so.
@@ -2761,6 +3354,13 @@ class RunController:
         self._invocation_owners: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.state_store, self.persistence = state_store, persistence
         self.artifact_store = artifact_store
+        # Process id -> the ``writes`` its bound package declaration names, read
+        # from the build's closure when the controller is made. A process absent
+        # from the mapping is not declaration-bound (or its declarations file
+        # cannot be read), so nothing it commits is checked.
+        self.declared_writes = {
+            str(process_id): dict(writes) for process_id, writes in (declared_writes or {}).items()
+        }
         self.output_schema_validator = output_schema_validator
         self.status_provider = status_provider
         self.status = "created"
@@ -3578,7 +4178,7 @@ class RunController:
         resume, a resume after a restart and a second exhaustion all agree; a
         ledger with no marker keeps the declared limit exactly.
         """
-        return int(max_attempts) * (1 + self._exhausted_marks.get(str(invocation_id), 0))
+        return _attempt_limit_for(max_attempts, self._exhausted_marks.get(str(invocation_id), 0))
 
     def _turn_attempt_limit(self, scope: _RunScope, turn: _ActorTurn) -> int:
         return self._attempt_limit(self._invocation_id(scope, turn), turn.max_attempts)
@@ -3807,6 +4407,7 @@ class RunController:
             if result.status == "succeeded":
                 result = _stamp_engine_fields(result, turn.process, call.actor_ids, call.phase)
             result = self._check_output_schemas(turn, result)
+            result = self._check_declared_effects(turn, result)
             if last_attempt and not policy_applied and result.status == "failed":
                 # An output that broke its schema is a failure like any other; a
                 # fallback that breaks it too is checked again and fails the run.
@@ -3818,6 +4419,7 @@ class RunController:
                             result, turn.process, call.actor_ids, call.phase
                         )
                     result = self._check_output_schemas(turn, result)
+                    result = self._check_declared_effects(turn, result)
             if result.status == "failed":
                 failure = {
                     "invocation_id": call.invocation_id,
@@ -4078,6 +4680,72 @@ class RunController:
                 metadata=metadata,
             )
         return result
+
+    def _check_declared_effects(self, turn: _ActorTurn, result: ProcessResult) -> ProcessResult:
+        """A succeeded result whose effects its package declaration does not name.
+
+        The process must be declaration-bound, which the controller knows from
+        the build's closure: ``declared_writes`` maps it to the ``writes`` its
+        binding entry names. Every state field the result would commit (from its
+        ``state_effects``, or derived from its outputs exactly as
+        ``_resolve_state_effects`` derives them) and every output key the
+        artifact store would keep as a catalogue artifact must be named there,
+        in either state spelling. Anything unnamed refuses the whole result with
+        ``PACKAGE_CODE_EFFECT_UNDECLARED`` before state or artifacts commit, so
+        the failure policy applies to it as it does to a schema failure.
+        """
+        writes = self.declared_writes.get(turn.process_id)
+        if result.status != "succeeded" or writes is None:
+            return result
+        declared_states: set[str] = set()
+        for name in writes.get("states") or ():
+            if isinstance(name, str):
+                declared_states.update(_state_name_spellings(name))
+        declared_artifacts = {
+            str(name) for name in writes.get("artifacts") or () if isinstance(name, str)
+        }
+        effects, _ = self._resolve_state_effects(turn, result)
+        if isinstance(effects, Mapping):
+            written_states = {str(field) for field in effects}
+        else:
+            written_states = {
+                str(effect.get("field"))
+                for effect in effects
+                if isinstance(effect, Mapping) and effect.get("field") is not None
+            }
+        undeclared_states = [
+            field
+            for field in written_states
+            if not any(spelling in declared_states for spelling in _state_name_spellings(field))
+        ]
+        undeclared_artifacts: list[str] = []
+        if self.artifact_store is not None:
+            catalog = self.artifact_store.catalog
+            undeclared_artifacts = [
+                str(artifact_id)
+                for artifact_id in (result.outputs or {})
+                if artifact_id in catalog and str(artifact_id) not in declared_artifacts
+            ]
+        undeclared = sorted(set(undeclared_states) | set(undeclared_artifacts))
+        if not undeclared:
+            return result
+        metadata = dict(_plain(result.metadata))
+        metadata.update(
+            {
+                "code": "PACKAGE_CODE_EFFECT_UNDECLARED",
+                "undeclared_effects": undeclared,
+                "error": (
+                    "PACKAGE_CODE_EFFECT_UNDECLARED: process "
+                    f"'{turn.process_id}' committed effects its declaration does "
+                    f"not name: {', '.join(undeclared)}"
+                ),
+            }
+        )
+        return ProcessResult(
+            status="failed",
+            outputs=result.outputs,
+            metadata=metadata,
+        )
 
     def _commit_marker_row(
         self,
@@ -4989,28 +5657,38 @@ class RunController:
         """Requeue actors whose calls will not be committed, and account for them.
 
         A call that already ran was paid for even though its result is dropped, so
-        its usage is kept (CON-013). A call still running when the batch stopped is
-        counted, but its usage is not yet known.
+        its usage and estimated cost are kept (CON-013). A finished result with no
+        usable ``estimated_cost`` is counted as unpriced; a call still running, or
+        one whose future raised or carried no result, is of unknown cost.
         """
         if not pending:
             return
         queue[0:0] = [turn.actor_ids for turn, _call, _future in pending]
-        usage = self.discarded_calls["usage"]
+        discarded = self.discarded_calls
+        usage = discarded["usage"]
         for _turn, _call, future in pending:
             if future.cancel():
                 continue
-            self.discarded_calls["calls"] += 1
+            discarded["calls"] += 1
             if not future.done():
-                self.discarded_calls["unfinished"] += 1
+                discarded["unfinished"] += 1
                 continue
             try:
                 outcome = future.result()
             except BaseException:
                 continue
-            if isinstance(outcome, ProcessResult):
-                for key, value in dict(outcome.metadata.get("usage") or {}).items():
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        usage[key] = usage.get(key, 0) + value
+            if not isinstance(outcome, ProcessResult):
+                continue
+            metadata = outcome.metadata
+            for key, value in dict(metadata.get("usage") or {}).items():
+                if isinstance(value, int) and not isinstance(value, bool):
+                    usage[key] = usage.get(key, 0) + value
+            estimated_cost = metadata.get("estimated_cost")
+            if isinstance(estimated_cost, (int, float)) and not isinstance(estimated_cost, bool):
+                discarded["priced"] += 1
+                discarded["estimated_cost"] += estimated_cost
+            else:
+                discarded["unpriced"] += 1
         pending.clear()
 
     def _reads_from_view(self, process_id: str, process: Mapping[str, Any]) -> bool:

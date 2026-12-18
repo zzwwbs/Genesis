@@ -4,9 +4,20 @@ opening_question: Briefly describe the social phenomenon, research question, int
   contribution, and setting you want to simulate.
 instructions: 'Establish the unit and level of analysis, focal phenomenon, population,
   setting, temporal scope, comparisons, motivation, ownership, and sources. Draft
-  targets: study.yaml and shared study metadata.'
+  targets: study.yaml, shared study metadata, and the treatment factors. For each
+  comparison the researcher names, draft one factor under /protocol/factors with
+  a kebab-case id and its levels; the id is the one every later stage reads as
+  condition.factors.<id>. An empty list is right only when the study compares
+  nothing. Never remove or rename a factor the researcher named in order to clear
+  an error: a factor changes only when the researcher''s answers change the
+  comparison. An error that names a factor is cleared by wiring a site that reads
+  it, in the stage that owns that site, by reopening that stage. A factor''s levels
+  are plain values, each a string, a number or a boolean, as in levels: [none,
+  penalty]; a level is never a record such as {id: none, name: No penalty}, and
+  what each level means is said in the comparison objective, not in the level.'
 owned_paths:
 - /study
+- /protocol/factors
 clarification:
   max_turns: 4
 critical_decisions:
@@ -23,7 +34,7 @@ critical_decisions:
 - id: comparison-objective
   question: What variation or comparison must the experiment eventually distinguish?
   rationale: It constrains downstream conditions and outcome comparisons.
-  target_paths: [/study/extensions/genesis.elicitation/comparison-objective]
+  target_paths: [/study/extensions/genesis.elicitation/comparison-objective, /protocol/factors]
   required: true
 - id: owners-and-sources
   question: Which owners and sources should be recorded for documentation?

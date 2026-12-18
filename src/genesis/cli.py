@@ -99,6 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
         "backup": "Back up the whole local database and its object files",
         "gc": "Report unreferenced object files; remove them with --apply",
         "integrity-check": "Verify a compiled build directory",
+        "conformance-check": (
+            "Replay a completed run in full and call each declared function again"
+        ),
         "drop-unread": "Remove the declarations the compiler refuses from a stored specification",
     }.items():
         description = {
@@ -107,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
                 "Export one run's bundle (--run-id) or an experiment's tables (--experiment)."
             ),
             "integrity-check": "Verify a compiled build directory.",
+            "conformance-check": (
+                "Run a full replay child of a completed run, call each declared function "
+                "again with its recorded invocation, and print the JSON conformance report. "
+                "Exits 0 only when the report's status is conforms."
+            ),
             "import-run": (
                 "Import an exported run bundle copied inside the workspace (API POST /runs/import)."
             ),
@@ -122,9 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
             )
         else:
             command.add_argument("path", nargs="?", default=".")
-        if name != "import-run":
+        if name not in {"import-run", "conformance-check"}:
             # import-run imports a bundle the caller has already copied in; a
             # destination would be meaningless and would suggest the opposite.
+            # conformance-check writes no file of its own, only the check's child.
             # The other commands that accept --output and ignore it keep no help
             # text, so their --help is unchanged.
             command.add_argument("--output", "-o", default=None, help=_OUTPUT_HELP.get(name))
@@ -135,6 +144,9 @@ def build_parser() -> argparse.ArgumentParser:
             run_id_help = {
                 "export": "Export one run's bundle",
                 "import-run": "Local id for the imported run (default: the bundle's own run id)",
+                "conformance-check": (
+                    "The completed run to check (the check makes its own replay child)"
+                ),
             }.get(name)
             command.add_argument("--run-id", default=None, help=run_id_help)
         if name == "import-run":
@@ -575,6 +587,23 @@ def _dispatch(args: argparse.Namespace) -> None:
             print(json.dumps(service.collect_garbage(apply=bool(args.apply))))
         finally:
             service.close()
+    elif args.command == "conformance-check":
+        if not args.run_id:
+            # A check makes a replay child, so a run the caller never named must
+            # not gain one. Refuse before the service is opened, as export does.
+            raise SystemExit("conformance-check requires --run-id")
+        from genesis.service import GenesisService
+
+        service = GenesisService(args.path)
+        try:
+            report = service.check_conformance(args.run_id)
+        finally:
+            service.close()
+        # One JSON line, whatever the status; the exit status is read from the
+        # same value, so a caller can rely on 0 meaning conforms.
+        print(json.dumps(report))
+        if report["status"] != "conforms":
+            raise SystemExit(1)
     elif args.command == "drop-unread":
         if not args.specification:
             raise SystemExit("drop-unread requires --specification")
@@ -640,7 +669,7 @@ def _dispatch(args: argparse.Namespace) -> None:
                         _exit_refused(message)
                     raise
             elif args.command == "status":
-                result = service.get_run(run_id)
+                result = service.read_run(run_id)
             elif args.command == "resume":
                 # Executes the run from where it stopped; it used to set the status
                 # to running and execute nothing.

@@ -181,7 +181,8 @@ def test_a_stage_never_approved_is_not_approved_without_a_draft(
     try:
         _answer_and_approve(service, session_id, count=2)
         stages._answer(service, session_id)
-        service.draft_elicitation(session_id)  # theory: drafted, never approved
+        # Theory is answered but never drafted: the reopen leaves no pending
+        # draft to keep, so approving it would be approving with no draft.
         _reopen_openness_and_approve_it_again(service, session_id)
         with pytest.raises(ValueError, match="STAGE_INCOMPLETE"):
             service.approve_elicitation_stage(session_id, approved_by="researcher")

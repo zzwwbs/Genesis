@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from genesis.app import create_app
+from tests.elicitation_session_support import _drafted_session, _profile
 
 STAGE_PATCHES = {
     "study-foundation": [
@@ -197,24 +198,6 @@ class ApiScriptedProvider:
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", ApiScriptedProvider)
     return TestClient(create_app(tmp_path / "workspace"), base_url="http://127.0.0.1")
-
-
-def _profile(client: TestClient) -> None:
-    response = client.post(
-        "/llm/profiles",
-        json={
-            "id": "assistant",
-            "provider": "openai-compatible",
-            "base_url": "https://example.test/v1",
-            "model": "m",
-            "api_key_env": "GENESIS_FAKE_KEY",
-        },
-    )
-    assert response.status_code == 201
-    client.post(
-        "/specifications",
-        json={"id": "api-study", "title": "Start", "description": "draft"},
-    )
 
 
 def test_session_lifecycle_via_api(client: TestClient) -> None:
@@ -878,30 +861,6 @@ def test_layer_one_context_reference_defers_only_until_domain(
 
     compiler = StudyCompiler(directory)
     assert any(e["code"] == "REF_CONTEXT_POLICY" for e in compiler._validate(compiler._load()))
-
-
-def _drafted_session(client: TestClient) -> str:
-    """A session with a pending patch: one answer posted, then drafted."""
-    _profile(client)
-    started = client.post(
-        "/elicitation/sessions",
-        json={
-            "specification_id": "api-study",
-            "workflow_id": "three-layer-study",
-            "model_profile_id": "assistant",
-            "researcher_id": "researcher",
-        },
-    )
-    assert started.status_code == 201, started.text
-    session_id = started.json()["session_id"]
-    turn = client.post(
-        f"/elicitation/sessions/{session_id}/messages",
-        json={"answer": "A foundation answer.", "response_mode": "free_form"},
-    )
-    assert turn.status_code == 200, turn.text
-    draft = client.post(f"/elicitation/sessions/{session_id}/draft")
-    assert draft.status_code == 200, draft.text
-    return session_id
 
 
 @pytest.mark.parametrize(

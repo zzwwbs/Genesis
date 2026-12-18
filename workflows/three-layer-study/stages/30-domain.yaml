@@ -7,11 +7,26 @@ instructions: 'Clarify actors, attributes, states, initialization, artifacts, ow
   empirical data, provenance, and manipulable context. For every state a declared process
   reads, ask how it is seeded: an inline initial holding the records the researcher named,
   an initialization source, or a process that writes it. An empty initial is right only
-  for state that a process fills; otherwise name the records or the source. Ask which
+  for state that a process fills; otherwise name the records or the source. For every
+  state that holds a value for each phase or day -- a timeline rather than a lookup table
+  -- mark the state with indexed_by: phase or indexed_by: day. Then either gate each
+  visibility allow of it on protocol.phase, or hold the timeline as records with a day
+  field and scope that exact allow entry to the current phase, with field: day and in:
+  protocol.phase, so each actor sees only its day''s record; or record in whole_view the
+  researcher''s reason for handing the whole view over. A scope answers the refusal only
+  when the allow names the state whole, the value type is array, object or json, the scope
+  is keyed by that exact allow entry, in is protocol.phase alone, and field is day or
+  phase. Ask which
   context or state each treatment changes, and write that gate on condition.factors.<factor id>
   as an available_when predicate, an availability entry or a visibility allow entry, using
-  the factor id from the researcher''s answers. A per-account feed uses the actor_record
-  follow-feed grammar shown in the domain template.'
+  the factor id from the researcher''s answers, which must be approved at study foundation
+  and shown under protocol/factors; do not use a factor id that is not shown there. A
+  per-account feed uses the actor_record follow-feed grammar shown in the domain template. Under
+  updates, declare every update the researcher''s answers state, with the process that performs
+  it as declared_by, even when openness declares no matching state effect; the compile then names
+  the gap with DOMAIN_UPDATE_UNPERFORMED instead of the update going missing. Declare a state
+  for every state the approved openness names, under the same id: each state_effects field,
+  and the first segment of each actors.source and actors.per.source.'
 owned_paths:
 - /domain
 clarification:
@@ -78,4 +93,7 @@ completion_rules:
 - rule: canonical_schema_valid
 templates:
   domain: templates/domain.yaml
+intent_check: 'compare every update the researcher stated with domain.updates, and report a
+  stated update with no matching updates entry as contradicted, with declaration domain.updates.
+  The researcher said the state changes; an empty or missing updates entry says it does not.'
 approval_required: true

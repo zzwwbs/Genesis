@@ -1,0 +1,280 @@
+{
+  "base": "3ff6a74",
+  "id": "three-layer-study",
+  "version": "1.0",
+  "stages": [
+    {
+      "id": "study-foundation",
+      "title": "Study Foundation",
+      "opening_question": "Briefly describe the social phenomenon, research question, intended contribution, and setting you want to simulate.",
+      "instructions": "Establish the unit and level of analysis, focal phenomenon, population, setting, temporal scope, comparisons, motivation, ownership, and sources. Draft targets: study.yaml and shared study metadata.",
+      "owned_paths": [
+        "/study"
+      ],
+      "depends_on": [],
+      "critical_decisions": [
+        {
+          "id": "focal-question",
+          "target_paths": [
+            "/study/description"
+          ]
+        },
+        {
+          "id": "simulation-boundary",
+          "target_paths": [
+            "/study/extensions/genesis.elicitation/simulation-boundary"
+          ]
+        },
+        {
+          "id": "comparison-objective",
+          "target_paths": [
+            "/study/extensions/genesis.elicitation/comparison-objective"
+          ]
+        },
+        {
+          "id": "owners-and-sources",
+          "target_paths": [
+            "/study/owners",
+            "/study/source_citations"
+          ]
+        }
+      ],
+      "template_texts": {
+        "study": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\n# The study foundation names the research object and its provenance.\n#\n# title: Governance and peer visibility in an attention market\n# description: >-\n#   One or two sentences stating the research question in substantive terms.\n# owners: [researcher-name]\n# source_citations: [Author 2024]\n# artifact_refs: []              # data assets the package carries, by id\n# package_compatibility: {min_genesis_version: '1.0'}\n"
+      }
+    },
+    {
+      "id": "openness",
+      "title": "Layer 1 \u2014 Generative Openness",
+      "opening_question": "Which participant decisions, interpretations, communications, or creative actions must remain open-ended rather than represented by fixed rules?",
+      "instructions": "Determine whether each proposed process is scientifically consequential and unresolved ex ante. Do not infer approval. Draft targets: openness.yaml, preliminary prompt files, and schema placeholders. For every process, ask whether each thing it reads is state seen through its context_policy (a visibility id that Layer 3 will declare) or an artifact named in inputs; an artifact named in inputs must be produced by a declared process, so ask for that producer to be named. Ask which declared state each process writes through state_effects, with the field, the op and the output it comes from.",
+      "owned_paths": [
+        "/openness",
+        "/prompts"
+      ],
+      "depends_on": [
+        "study-foundation"
+      ],
+      "critical_decisions": [
+        {
+          "id": "open-processes",
+          "target_paths": [
+            "/openness/processes"
+          ]
+        },
+        {
+          "id": "actors-and-triggers",
+          "target_paths": [
+            "/openness/processes"
+          ]
+        },
+        {
+          "id": "information-context",
+          "target_paths": [
+            "/openness/processes"
+          ]
+        },
+        {
+          "id": "outputs-and-consumers",
+          "target_paths": [
+            "/openness/processes"
+          ]
+        },
+        {
+          "id": "executor-bindings",
+          "target_paths": [
+            "/openness/processes",
+            "/prompts"
+          ]
+        },
+        {
+          "id": "trace-and-retry",
+          "target_paths": [
+            "/openness/processes"
+          ]
+        }
+      ],
+      "template_texts": {
+        "openness": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\nprocesses: []\n# Layer 1 declares what is left open to generation and what is closed by design.\n# Each processes entry is a mapping with these fields; never a descriptive sentence.\n#\n# - id: formulate-strategy\n#   actors: {source: population.creators, id_field: id, fan_out: true}\n#       # 'source' is a dotted path resolved against run state. It must START\n#       # from a declared state id and may reach into it: 'creators' only works\n#       # if 'creators' is itself a state; records nested inside another state\n#       # are named through it, as 'population.creators'. Never prefix 'state.'.\n#       # Or an explicit list: [creator-01, creator-02]. Omit for a single invocation.\n#   trigger: {phase: 1, repeat: true}\n#       # THREE forms, and only these. The scheduler reads exactly five keys --\n#       # phase, repeat, type, predicate, event -- and ignores any other, so a\n#       # key like 'rounds' reads as a schedule and silently is not one.\n#       #   {phase: <INTEGER round it first runs in>, repeat: true}\n#       #       'phase' is compared against the round number, so it must be an\n#       #       integer. {phase: round, ...} crashes the scheduler.\n#       #   {type: condition, predicate: {...}}   -- to run in chosen rounds, or\n#       #       under chosen conditions, e.g.\n#       #       {path: protocol.phase, op: in, value: [4, 7, 10]}\n#       #   {type: event, event: <event id>}\n#       # protocol.phase is the ROUND NUMBER, not a named phase.\n#       # A condition predicate uses the predicate grammar below, and may NOT\n#       # read 'state.' -- scheduling is fixed by design, not by run-time state.\n#   dependencies: {after: [reflect]}\n#       # Ordering within a round. The scheduler reads ONLY 'after' and\n#       # 'delay'; any other key is never consulted, so a chain written as\n#       # 'requires' leaves the processes free to run in any order.\n#       # 'delay' is {rounds: N} (or a bare number) for every edge, or\n#       # {per_dependency: {<process id>: N}}; omit it for a same-round edge.\n#       # This is the only delay the scheduler honours (a theory delay's\n#       # `rounds` is refused).\n#   executor: {mode: generative, model_profile: study-model}\n#       # parameters are passed to the executor; deterministic and stochastic\n#       # executors need parameters.function\n#   context_policy: creator-context      # a visibility id declared in Layer 3\n#   prompt_ref: formulate-strategy       # a prompt file in the package\n#   inputs: [own-items, leaderboard]     # ARTIFACT ids declared in Layer 3 --\n#                                        # not process ids, not free text\n#                                        # Every read is one of two kinds, and the\n#                                        # draft must say which: state seen through\n#                                        # its context_policy, or an artifact named\n#                                        # in inputs. An artifact named in inputs\n#                                        # must be produced by a declared process;\n#                                        # name that producer.\n#   outputs: [{artifact_type: strategy, schema_ref: strategy-schema}]\n#   state_effects:\n#   - {field: strategies, op: put, from: strategy, key: actor}\n#       # field: a Layer 3 state id. op: set|append|increment|remove|put|\n#       # add-relation|remove-relation. from: which output feeds the effect.\n#       # The draft says which declared state each process writes, and why.\n#       # 'from' belongs to a MODEL CALL only (generative or semantic-evaluator).\n#       # A deterministic or stochastic executor computes its own writes, so its\n#       # state_effects declare {field, op} (and 'key' where the op needs one)\n#       # and never 'from'.\n#       # key: required for 'put'. The ONLY supported value is the literal\n#       # 'actor', which writes under the acting actor's id; a process whose\n#       # effect uses it must fan out one invocation per actor.\n#   information_timing: {mode: simultaneous, order: listed}\n#       # REQUIRED when a batched process can see its own siblings' results this\n#       # phase. sequential = later siblings see earlier ones; simultaneous = all\n#       # act on the phase-start view.\n#   measurement: true                    # marks an observation-only process\n#   measurement_use:                     # who may consume that measurement, and when\n#   - source: detect-signal\n#     rationale: The sanction is applied only under the governance condition.\n#     when: {all: [{path: condition.factors.governance, op: eq, value: on},\n#                  {path: protocol.phase, op: gte, value: 20}]}\n#   openness_rationale: Strategy content cannot be enumerated in advance.\n#   closure_rationale: Timing and authorised inputs are fixed by the experiment.\n#\n# A process that reads another process's STATE cannot also gate that use with\n# 'when' -- state cannot be withheld per condition. Read it as an input artifact.\n"
+      }
+    },
+    {
+      "id": "theory",
+      "title": "Layer 2 \u2014 Theory-Specific Process Logic",
+      "opening_question": "What theoretical explanation should connect generated actions to subsequent social consequences and change over time?",
+      "instructions": "Suggest applicable registered theory templates and an exploratory/custom option. Clarify constructs, theoretical functions, Layer 1 process mappings, relations, feedback, transformation, delays, consequence/selection mechanisms, persistence, and observables.",
+      "owned_paths": [
+        "/theory"
+      ],
+      "depends_on": [
+        "openness"
+      ],
+      "critical_decisions": [
+        {
+          "id": "theoretical-functions",
+          "target_paths": [
+            "/theory/constructs"
+          ]
+        },
+        {
+          "id": "process-mappings",
+          "target_paths": [
+            "/theory/process_mappings"
+          ]
+        },
+        {
+          "id": "causal-relations",
+          "target_paths": [
+            "/theory/relations"
+          ]
+        },
+        {
+          "id": "feedback-and-delays",
+          "target_paths": [
+            "/theory/feedback",
+            "/theory/delays"
+          ]
+        },
+        {
+          "id": "theoretical-observables",
+          "target_paths": [
+            "/theory/observables"
+          ]
+        }
+      ],
+      "template_texts": {
+        "theory": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\n# Layer 2 states the theoretical mechanism and binds it to executable structure.\n#\n# theory_family: variation-selection-retention\n#\n# constructs:\n# - id: variation\n#   theory_role: generator\n#   description: The range of strategies actors can produce in a round.\n#\n# process_mappings:            # every required function of the theory family must\n# - process: formulate-strategy    # be implemented by exactly one declared process\n#   theory_function: variation\n#\n# relations:                   # 'from'/'to' name CONSTRUCT ids\n# - from: variation\n#   to: selection\n#   relation: constrains\n#   execution: {kind: precedence, producer_process: formulate-strategy,\n#               consumer_process: settle}\n#\n# feedback:                    # a closed loop the runtime actually injects.\n#                              # UNLIKE relations, these are NOT construct ids:\n#                              #   from = a LAYER 3 state, artifact or attribute id\n#                              #   to   = the LAYER 1 PROCESS that consumes it\n# - id: settled-outcome-to-publication\n#   from: reputation\n#   to: formulate-strategy\n#   relation: A creator's settled outcome feeds the next round's decision.\n#   execution:\n#     kind: feedback_context\n#     reason: Round-r outcomes are readable when the actor decides in round r+1.\n#     producer_process: settle\n#     consumer_process: formulate-strategy\n#     lag_rounds: 1\n#     source: {kind: state, id: reputation}\n#       # source.kind MUST be 'state': only a prior-round state snapshot is\n#       # executable as feedback. An artifact is not; if the value lives in an\n#       # artifact, declare the state the producing process writes it into and\n#       # source that instead.\n#     context_slot: prior-outcome\n#     initial: {policy: declared_default, value: {}}\n#       # The consumer's context policy must allow 'feedback.<context_slot>' (or\n#       # 'feedback'), or the injected value would never reach the actor.\n#\n# delays:\n# - process: settle            # `rounds` is refused: the delay the scheduler honours is\n#                              # `dependencies.delay.rounds` on the process\n#   execution: {kind: annotation, reason: Settlement resolves after publication.}\n#\n# observables:\n# - id: strategy-shift\n#   definition: Change in declared strategy between consecutive rounds.\n"
+      }
+    },
+    {
+      "id": "domain",
+      "title": "Layer 3 \u2014 Domain Context",
+      "opening_question": "In the substantive setting being modelled, who or what exists, what can they observe, and what can change?",
+      "instructions": "Clarify actors, attributes, states, initialization, artifacts, ownership, mechanisms, institutions, visibility, temporal availability, update rules, persistence, empirical data, provenance, and manipulable context. For every state a declared process reads, ask how it is seeded: an inline initial holding the records the researcher named, an initialization source, or a process that writes it. An empty initial is right only for state that a process fills; otherwise name the records or the source. Ask which context or state each treatment changes, and write that gate on condition.factors.<factor id> as an available_when predicate, an availability entry or a visibility allow entry, using the factor id from the researcher's answers. A per-account feed uses the actor_record follow-feed grammar shown in the domain template.",
+      "owned_paths": [
+        "/domain"
+      ],
+      "depends_on": [
+        "openness",
+        "theory"
+      ],
+      "critical_decisions": [
+        {
+          "id": "actors-and-population",
+          "target_paths": [
+            "/domain/actors",
+            "/domain/states"
+          ]
+        },
+        {
+          "id": "process-state",
+          "target_paths": [
+            "/domain/states",
+            "/domain/persistence"
+          ]
+        },
+        {
+          "id": "artifacts-and-lifecycle",
+          "target_paths": [
+            "/domain/artifacts"
+          ]
+        },
+        {
+          "id": "visibility-and-availability",
+          "target_paths": [
+            "/domain/visibility",
+            "/domain/availability"
+          ]
+        },
+        {
+          "id": "updates-and-mechanisms",
+          "target_paths": [
+            "/domain/updates",
+            "/domain/mechanisms",
+            "/domain/institutions"
+          ]
+        },
+        {
+          "id": "initialization-and-provenance",
+          "target_paths": [
+            "/domain/initialization"
+          ]
+        }
+      ],
+      "template_texts": {
+        "domain": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\n# Layer 3 declares what exists in the substantive setting. Every key below is a\n# list of mappings with the fields shown; a descriptive sentence is never a valid\n# entry. Identifiers are lowercase-hyphenated and must be unique within their list.\n#\n# actors:\n# - id: creator\n#   theory_role: variation-source\n#   description: Publishes items and adapts after observing outcomes.\n#\n# attributes:\n# - id: activity-tier\n#   value_type: string\n#   description: Baseline posting frequency assigned at initialization.\n#\n# states:                      # persistent runtime state; a process may only\n# - id: reputation             # write a state declared here\n#   value_type: object\n#   initial: {}                # the records the researcher named; an empty initial\n#                              # is right only for state that a process fills\n#   persistence: run\n#\n# For every state a declared process reads, the draft says how it is seeded: an\n# inline initial, an initialization source, or a process that writes it.\n#\n# artifacts:                   # things processes produce and others may read\n# - id: item\n#   artifact_type: item\n#   schema_ref: item-schema\n#   owner: creator\n#   visibility: item-context   # names a visibility (context policy) id below\n#   lifecycle_scope: run\n#\n# mechanisms:                  # 'implements' must name a THEORY FUNCTION declared\n# - id: sanction               # in Layer 2, or a process id declared in Layer 1 --\n#   implements: selection      # never a construct name\n#   description: Reduces payoff for items meeting the sanction rule.\n#\n# institutions:\n# - id: platform-policy\n#   type: rule\n#\n# initialization:\n#   mode: empirical            # 'empirical' REQUIRES the data asset to exist\n#   data_source: data/population-block-01.json\n#       # a FILE PATH relative to the package root, including the extension --\n#       # not a bare asset name. If no such file is in the package, ask the\n#       # researcher for it rather than naming one.\n#   state_field: population\n#   origin: researcher-constructed\n#\n# visibility:                  # context policies: who may see what, and how much\n# - id: item-context\n#   allow:                     # the paths this policy may project. A path must be\n#   - items                    # allowed before scope/cardinality/project/\n#   - reputation               # available_when may name it.\n#   - leaderboard\n#   - inputs                   # 'inputs' exposes the process's declared inputs\n#   - feedback.prior-outcome   # a theory feedback slot, named in full\n#   redact: []                 # paths removed even when allowed\n#\n#   # scope, cardinality, available_when and project are MAPPINGS KEYED BY AN\n#   # ALLOWED PATH -- never a flat rule, and never a list.\n#   scope:                     # restrict a field to a selector\n#     reputation: {field: __key__, in: actor.ids}\n#     items: {field: creator, in: actor.ids}\n#     posts: {field: author, in: [{actor_record: state.users, list: follows}]}\n#       # the last is a per-account follow feed: the posts whose author is in the\n#       # acting actor's own follows list (the actor_record follow-feed grammar)\n#       # field: '__key__' matches the record's key; otherwise a field name.\n#       # in: actor.ids | state.<field>, or a list of those.\n#       # A bare '*' and a list of literal values are refused: name the\n#       # state that holds the values instead.\n#   cardinality:               # how many records survive; keep: first | last\n#     items: {limit: 1, keep: last, by: phase}\n#   available_when:            # time- or condition-gate one allowed path\n#     leaderboard:\n#       all:\n#       - {path: condition.factors.visibility, op: eq, value: high}\n#       - {path: protocol.phase, op: gte, value: 1}\n#   project:                   # hand over only part of each record\n#     leaderboard: {drop: [reason]}     # or {keep: [title, clicks]}\n#\n# availability:                # a path-level gate outside any one policy; the path\n#                              # must be one a policy allows (`leaderboard` and\n#                              # `state.leaderboard` are the same state)\n# - path: leaderboard\n#   available_when: {path: condition.factors.visibility, op: eq, value: high}\n#       # A treatment's gate is written here, in a visibility allow entry, or in\n#       # an available_when, on condition.factors.<factor id>, using the factor id\n#       # from the researcher's answers.\n#\n# updates:                     # which state each declared effect may change\n# - state: reputation\n#   op: put\n#   declared_by: settle\n#\n# persistence:\n# - object: reputation\n#   policy: run\n#\n# PREDICATE GRAMMAR (used by available_when here and by trigger/when in Layer 1):\n#   {path: <dotted path>, op: eq|ne|gt|gte|lt|lte|in|truthy, value: <literal>}\n#   compose with {all: [...]}, {any: [...]}, {not: {...}} -- one combinator only.\n#   Paths outside state use a namespace: condition.factors.<factor_id>, protocol.phase.\n#   (condition.<factor_id> resolves to nothing, so a gate written that way never opens.)\n"
+      }
+    },
+    {
+      "id": "experiment-design",
+      "title": "Experiment Design",
+      "opening_question": "What comparisons does the study need, over what time, and what must be measured to answer the research question?",
+      "instructions": "Clarify the time model, termination, conditions and how each treatment reaches an actor, the random streams and matching constraints that make cells comparable, model profiles and parameter freezing, prompts, complete output schemas, and the outcome plan including joins, grouping, temporal windows and missingness. Ask which approved site reads each factor, and declare a factor id equal to the ids those sites read. The engine counts a factor only where it evaluates the path: a condition trigger predicate, a measurement use's when, an executor parameter, a visibility allow entry or available_when rule, or a domain availability entry's available_when. Do NOT elicit operational settings: how many replications to draw, how many worlds to initialise, and any cap on events are chosen when the study is run, not when it is specified. They do not change what the study is, and a researcher states them as numbers rather than describing them in prose. There is no checkpoint or retention policy to elicit; the runtime does not read one.",
+      "owned_paths": [
+        "/protocol",
+        "/outcomes",
+        "/models",
+        "/schemas"
+      ],
+      "depends_on": [
+        "study-foundation",
+        "openness",
+        "theory",
+        "domain"
+      ],
+      "critical_decisions": [
+        {
+          "id": "time-and-termination",
+          "target_paths": [
+            "/protocol/time_model",
+            "/protocol/termination"
+          ]
+        },
+        {
+          "id": "conditions-and-interventions",
+          "target_paths": [
+            "/protocol/factors",
+            "/protocol/conditions"
+          ]
+        },
+        {
+          "id": "randomness-and-matching",
+          "target_paths": [
+            "/protocol/random_streams",
+            "/protocol/matching"
+          ]
+        },
+        {
+          "id": "model-and-schema-freezing",
+          "target_paths": [
+            "/models/models"
+          ]
+        },
+        {
+          "id": "outcome-plan",
+          "target_paths": [
+            "/outcomes/outcomes"
+          ]
+        }
+      ],
+      "template_texts": {
+        "protocol": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\ntime_model:\n  type: rounds\n  end: 10\n# The protocol declares the condition space, not the model. ONE build serves every\n# condition: runs are expanded from this declaration at execution time, and each\n# run records its own condition_id.\n#\n# Declare EITHER factors OR conditions -- never both. A package carrying both is\n# refused at run time.\n#\n# factors:                     # crossed design; cells are the product of levels\n# - id: governance\n#   levels: [none, \"on\"]    # quote `on`: YAML reads a bare on as true\n#   branchable: true           # only branchable factors may be overridden by a\n# - id: visibility             # branch replay of an existing run\n#   levels: [low, high]\n#\n# conditions:                  # OR an explicit list, when cells are not crossed\n# - id: baseline\n#   factors: {governance: none, visibility: low}\n#\n# A factor id is readable from any predicate as condition.factors.<factor_id>.\n# The engine counts a factor only where it evaluates the path: a condition trigger\n# predicate, a measurement use's `when`, an executor parameter, a visibility `allow`\n# entry or `available_when` rule, or a domain `availability` entry's `available_when`.\n# Each factor must be read at one of those sites, and the factor id declared here\n# must be equal to the ids those sites read.\n#\n# There are no named phases: `protocol.phase` is the round number, and a\n# process acts in particular rounds through a trigger predicate on it. Declaring\n# `phases` or `model_freezing` is refused (PROTOCOL_KEY_UNREAD) -- nothing reads them.\n#\n# NOT declared here -- these are execution settings, chosen when the study is run:\n#   how many replications (draws) to take, how many worlds to initialise, and any\n#   cap on events that guards against runaway spend. They say how much of the\n#   study to realise, not what it is, so keeping them out is what lets the build\n#   digest mean one study rather than one sample size -- and lets a finished study\n#   be extended with more draws later against the identical build.\n#\n# There is no checkpoint or retention policy to declare: the runtime has never\n# read one, so declaring it promised a durability guarantee that did not exist.\n#\n# matching:                    # aligns streams so cells are comparable\n#   enabled: true\n#   shared_streams: [population, activation-order]   # a declared stream id, or an\n#                                # engine stream: activation-order, conventional\n#                                # (no other matching key is read)\n# random_streams:\n# - id: population\n#   purpose: [initial population draw]\n#   # Seeding is derived from the run's identity, not declared: nothing\n#   # reads a seed_policy, so writing one records an intent the engine\n#   # does not act on. Sharing a stream across cells is `matching`.\n# termination:\n# - {type: end_time, at: 40, early_stopping: false}\n",
+        "outcomes": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\noutcomes: []\n# Datasets are the study's analysis tables: flat rows extracted from the recorded\n# run, exported with the run as CSV and Parquet. Declare one per unit a researcher\n# will analyse (an article, a detection, a response). Every row carries the run,\n# condition, factor levels, replication and round, so rows from all cells stack.\n#\n# datasets:\n# - id: detections\n#   source: {kind: artifacts, artifact_type: detection-result}\n#       # kind: artifacts -> artifact_type (and optionally process)\n#       # kind: events    -> path, a dotted path to a list on each event\n#       #                    (e.g. state_delta.analytics)\n#       # kind: state     -> state, and snapshot: final | each_completed_round\n#   explode: items      # optional: one row per element of a list (or entry of a\n#                       # mapping) at this path -- a feed's items, a map keyed by id\n#   fields:\n#   - {name: flagged, op: comparison, field: score, operator: gte, value: 7}\n#       # op: copy | literal | arithmetic | comparison | conditional\n#   where:\n#   - {field: score, op: gte, value: 0}\n#   deduplicate_on: [artifact_id]\n#   missing: retain_null\n#\n# outcomes:                    # simple summaries only; anything more (a rate\n# - id: flagged-by-round       # difference, a difference-in-differences, a\n#   source: detections         # concentration index) is computed by the\n#   grouping: [phase]          # researcher from the exported datasets\n#   aggregation: {op: mean, field: flagged}\n#       # op: count | sum | mean | distribution | trajectory; field is required\n#       # except for count. A mean of a true/false field is a proportion.\n#   missingness: {policy: exclude}   # exclude | zero\n#   window: {time_field: phase, start: 1, end: 20}\n#       # source: a dataset id above, a declared artifact id, or events |\n#       # artifacts | state | lineage. Any other key is refused at compile.\n#\n# traces:                      # narrative evidence chains for qualitative reading\n# - id: escalation-trace\n#   title: A creator escalating after an unexplained payoff drop\n#   seed: {dataset: item-rows, order_by: [phase, commit_order], select: first}\n#   depth: 12\n",
+        "models": "schema_version: '1.0'\nstudy_id: '{{study_id}}'\nmodels: []\n# Model profiles a generative or semantic-evaluator executor may bind to.\n# The experiment-design draft names the session's own profile: its id as\n# endpoint_ref, together with that profile's provider and model. Use those\n# unless the researcher's answers name another model or profile.\n# Never put a key, token or endpoint secret here.\n#\n# - id: study-model\n#   provider: <the session profile's provider>\n#   model: <the session profile's model>\n#   capabilities: [structured-output]\n#   parameters: {temperature: 0.7}\n#   endpoint_ref: <the session profile's id>\n"
+      }
+    }
+  ],
+  "invalidation": {
+    "openness.processes": [
+      "theory.process_mappings",
+      "domain.mechanisms",
+      "domain.artifacts",
+      "outcomes.outcomes"
+    ],
+    "domain.states": [
+      "openness.inputs",
+      "protocol.conditions",
+      "outcomes.outcomes"
+    ]
+  }
+}

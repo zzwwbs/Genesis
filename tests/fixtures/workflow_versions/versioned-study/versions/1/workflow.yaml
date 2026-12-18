@@ -1,0 +1,12 @@
+id: versioned-study
+version: "1"
+title: Versioned study
+instructions: instructions.md
+session_persistence: disk
+stages:
+  - foundation
+  - framing
+  - closing
+invalidation:
+  theory:
+    - outcomes

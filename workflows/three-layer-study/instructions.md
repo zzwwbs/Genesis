@@ -46,15 +46,17 @@ Three grammars recur across layers:
   deterministic or stochastic executor computes its own writes and declares no
   `from`; `key` is required for `put` and its only supported value is the
   literal `actor`.
-- **Visibility narrowing**: a policy's `scope`, `cardinality`, `available_when`
-  and `project` are each a **mapping keyed by a path the policy already
-  allows** — never a flat rule and never a list. The values are
-  `scope: {field, in}` (`field` may be `__key__`; `in` is `actor.ids` or
-  `state.<field>`, or a list of those -- a bare `*` and a list of literal
-  values are both refused at compile time, so write the state that holds them),
+- **Visibility narrowing**: a policy's `scope`, `cardinality`, `available_when`,
+  `project` and `whole_view` are each a **mapping keyed by a path the policy
+  already allows** — never a flat rule and never a list. The values are
+  `scope: {field, in}` (`field` may be `__key__`; `in` is `actor.ids`,
+  `state.<field>` or `protocol.phase`, or a list of those -- a bare `*` and a
+  list of literal values are both refused at compile time, so write the state
+  that holds them),
   `cardinality: {limit, keep, by}` with
-  `keep: first|last`, `available_when: <predicate>`, and
-  `project: {keep|drop}`.
+  `keep: first|last`, `available_when: <predicate>`,
+  `project: {keep|drop}`, and `whole_view: <the researcher's reason>` for
+  handing that whole view over.
 
 Cross-layer references that are checked:
 

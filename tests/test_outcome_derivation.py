@@ -213,7 +213,7 @@ def test_service_evaluates_outcomes_over_declared_datasets(tmp_path: Path) -> No
                 "processes": [
                     {
                         "id": "measure",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "outputs": [{"artifact_type": "detection", "schema_ref": "detection"}],
                     }
@@ -295,7 +295,7 @@ def test_outcome_counts_raw_events_exactly_once(tmp_path: Path) -> None:
                 "processes": [
                     {
                         "id": "measure",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "outputs": [{"artifact_type": "out", "schema_ref": "out"}],
                     }
@@ -362,7 +362,7 @@ def test_state_dataset_reads_final_snapshot_value(tmp_path: Path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -492,13 +492,13 @@ def test_each_completed_round_collapses_service_state_commits(tmp_path: Path) ->
                 "processes": [
                     {
                         "id": "a",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "x", "op": "set"}],
                     },
                     {
                         "id": "b",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "x", "op": "set"}],
                     },
@@ -608,7 +608,7 @@ def test_each_completed_round_excludes_failed_phase_through_service(tmp_path: Pa
                 "processes": [
                     {
                         "id": "ok",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "x", "op": "set"}],
                     },

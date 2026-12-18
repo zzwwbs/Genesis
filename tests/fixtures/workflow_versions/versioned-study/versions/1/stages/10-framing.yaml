@@ -1,0 +1,13 @@
+id: framing
+title: Framing
+opening_question: 'VERSION-ONE framing question: which theory family frames the study?'
+instructions: 'VERSION-ONE-INSTRUCTIONS: settle the theory family under /theory.'
+owned_paths:
+- /theory
+clarification:
+  max_turns: 3
+depends_on:
+- foundation
+templates:
+  theory: templates/theory.yaml
+approval_required: true

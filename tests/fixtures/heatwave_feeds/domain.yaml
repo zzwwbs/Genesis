@@ -1,0 +1,53 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+states:
+  - id: users
+    value_type: array
+    initial:
+      - {id: u1, follows: [u2]}
+      - {id: u2, follows: [u1, u3]}
+      - {id: u3, follows: []}
+      - {id: u4, follows: [u3, u5]}
+      - {id: u5, follows: [u1]}
+  - id: posts
+    value_type: array
+    initial:
+      - {id: p1, author: u1, text: "post p1 by u1"}
+      - {id: p2, author: u2, text: "post p2 by u2"}
+      - {id: p3, author: u3, text: "post p3 by u3"}
+      - {id: p4, author: u4, text: "post p4 by u4"}
+      - {id: p5, author: u5, text: "post p5 by u5"}
+      - {id: p6, author: u2, text: "post p6 by u2"}
+  - id: reposts
+    value_type: object
+    initial:
+      u1: {post_id: p4, action: repost}
+      u2: {post_id: p4, action: repost}
+      u3: {post_id: p5, action: repost}
+      u4: {post_id: p3, action: repost}
+      u5: {post_id: p2, action: skip}
+    persistence: retained
+  - id: follow-feeds
+    value_type: object
+    initial: {}
+artifacts:
+  - {id: followed-posts, artifact_type: followed-posts, schema_ref: followed-posts, visibility: private, lifecycle_scope: round}
+  - {id: followed-items, artifact_type: followed-items, schema_ref: followed-items, visibility: private, lifecycle_scope: round}
+  - {id: top-repost-items, artifact_type: top-repost-items, schema_ref: top-repost-items, visibility: private, lifecycle_scope: round}
+  - {id: home-feed, artifact_type: home-feed, schema_ref: home-feed, visibility: private, lifecycle_scope: round}
+  - {id: reaction, artifact_type: reaction, schema_ref: reaction, visibility: private, lifecycle_scope: round}
+visibility:
+  - id: follow-context
+    allow: [state.posts, state.users]
+  - id: feed-parts-context
+    allow: [state.posts, state.users, state.reposts]
+  - id: feed-union-context
+    allow: [inputs, state.posts]
+  - id: browse-context
+    allow: [inputs]
+updates:
+  - {state: follow-feeds, op: put, declared_by: follow-feed}
+  - {state: reposts, op: put, declared_by: browse}
+persistence:
+  - {object: reposts, policy: retained-across-rounds}
+  - {object: follow-feeds, policy: retained-across-rounds}

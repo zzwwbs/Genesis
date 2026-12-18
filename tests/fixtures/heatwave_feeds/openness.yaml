@@ -1,0 +1,94 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+processes:
+  - id: follow-feed
+    actors: {source: users, id_field: id}
+    trigger: {phase: 0, repeat: true}
+    executor:
+      mode: operations
+      parameters:
+        operations:
+          - id: followed
+            op: route
+            from: state.posts
+            item_key: author
+            relation:
+              from: state.users
+              keyed_by: actor
+              id_field: id
+              list_field: follows
+            writes:
+              - output: followed-posts
+              - {state: follow-feeds, op: put, key: actor}
+    context_policy: follow-context
+    outputs:
+      - {artifact_type: followed-posts, schema_ref: followed-posts}
+    state_effects:
+      - {field: follow-feeds, op: put, key: actor}
+
+  - id: feed-parts
+    actors: {source: users, id_field: id}
+    trigger: {phase: 0, repeat: true}
+    executor:
+      mode: operations
+      parameters:
+        operations:
+          - id: followed
+            op: route
+            from: state.posts
+            item_key: author
+            relation:
+              from: state.users
+              keyed_by: actor
+              id_field: id
+              list_field: follows
+            writes:
+              - output: followed-items
+          - id: repost-counts
+            op: aggregate
+            from: state.reposts
+            where: {path: record.action, op: eq, value: repost}
+            group_by: post_id
+            aggregates:
+              - {name: reposts, op: count}
+          - id: top-reposts
+            op: rank
+            from: result:repost-counts
+            order_by:
+              - {field: reposts, direction: desc}
+              - {field: key, direction: asc}
+            k: 3
+            writes:
+              - output: top-repost-items
+    context_policy: feed-parts-context
+    outputs:
+      - {artifact_type: followed-items, schema_ref: followed-items}
+      - {artifact_type: top-repost-items, schema_ref: top-repost-items}
+
+  - id: feed-union
+    actors: {source: users, id_field: id}
+    trigger: {phase: 0, repeat: true}
+    dependencies: {after: [feed-parts]}
+    executor:
+      mode: computational
+      parameters:
+        entry_point: package:feeds:union
+    context_policy: feed-union-context
+    inputs: [followed-items, top-repost-items]
+    outputs:
+      - {artifact_type: home-feed, schema_ref: home-feed}
+
+  - id: browse
+    actors: {source: users, id_field: id}
+    trigger: {phase: 0, repeat: true}
+    dependencies: {after: [feed-union]}
+    openness_rationale: Each user reacts to their home feed with an open-ended post reaction.
+    closure_rationale: The reaction is one structured post_id and action pair.
+    executor: {mode: generative, model_profile: browse-model, parameters: {temperature: 0}}
+    context_policy: browse-context
+    prompt_ref: browse
+    inputs: [home-feed]
+    outputs:
+      - {artifact_type: reaction, schema_ref: reaction}
+    state_effects:
+      - {field: reposts, op: put, key: actor, from: reaction}

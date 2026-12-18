@@ -9,7 +9,64 @@ instructions: 'Determine whether each proposed process is scientifically consequ
   declare) or an artifact named in inputs; an artifact named in inputs must be produced
   by a declared process, so ask for that producer to be named. Ask which declared state
   each process writes through state_effects, with the field, the op and the output it
-  comes from.'
+  comes from. from is a dotted path into the output: name the first declared output
+  of the process and the field inside it. When the researcher states an update the
+  effect grammar cannot express, say so instead of drafting an effect that cannot
+  apply. When a process states a fixed rule the package can build itself, a rule
+  executor needs parameters.rules, a list of rules, and may have parameters.default;
+  a state-transition executor needs parameters.operations, a list of operations. Each
+  rule has a when condition and the outputs and state_effects it returns when it
+  matches; the first rule whose when holds answers, and default answers when no rule
+  does. A condition is a predicate {path, op, value} or an all, any or not composition
+  of predicates; combine conditions with: all | any | not; each predicate names a path
+  in the authorised invocation namespace and the op and value it compares. The paths
+  are inputs, context, condition, events, phase, protocol.phase, actor.ids and
+  artifacts.<type>.<n>.<field>. The rule operators:
+  eq | ne | gt | gte | lt | lte | in | truthy; the outputs and state values a rule
+  declares are literals, and the executor computes nothing from what it reads. A
+  state-transition operation is {op, state, value} or {op, state, value_from}, where
+  value_from is a dotted path into the same namespace; the state-transition ops:
+  set | increment | append | add-relation | remove-relation; any other op is refused.
+  Both executors return each state they write whole; declare each such state in
+  state_effects as a field and an op, without from, and write it as a whole value.
+  An operations executor needs parameters.operations for a fixed rule in mode: operations;
+  it is an ordered list of operations, each with an op, its parameters, an optional id
+  and its writes; a later operation
+  reads an earlier one as result:<id>. Its core operations: route | aggregate | rank.
+  A route operation requires from, item_key and a relation mapping with from and
+  keyed_by (item or actor) and optional id_field and list_field, where a relation over
+  a list state needs list_field; select is optional, a non-empty list of dotted paths;
+  route takes no where and needs one acting actor per invocation (a process that fans
+  out per actor). An aggregate operation requires from and group_by, a dotted path,
+  and may have where; its aggregates are a non-empty list of {name, op, field}, where
+  name is required and unique within the list and must not be key (reserved for the
+  group key), op is one of the aggregate ops: count | sum | mean | min | max; field
+  is required for every op except count. A rank operation requires from and may have
+  where; its order_by is a non-empty ordered list of {field, direction}, with direction
+  either asc or desc; k is optional and, when given, a positive integer. Every read
+  an operation makes goes through the context_policy of its process. The writes entry
+  of an operation names exactly one destination: either {output: <artifact_type>},
+  where that artifact type is declared in the outputs of the process, or {state, op, key}.
+  In the second form op is set, put or append; key, when present, is actor;
+  put and append need it and set takes none. A state write is matched by a process
+  state_effects entry {field, op, key} with field equal to the state of the write
+  and the same op and key. A where predicate uses the operators of the rule grammar
+  and all | any | not; record.<field> names a field of the current record; there is
+  no arithmetic and no comparison of two paths. A rule that needs looping over actors,
+  sampling per pair, arithmetic or a derived field, or the union of two selected lists
+  still needs code: state it as needing code rather than drafting it as an executor.
+  Aggregating or ranking a set, or routing along a relation, uses route, aggregate
+  or rank where they express it. A process
+  drafted with an executor that needs code - computational, stochastic, or deterministic
+  marked supplied_at_run_time - names in parameters.reads_condition each
+  condition.factors.<id> its rule reads, using the ids under /protocol/factors. When
+  the researcher leaves a rule out of the package, record an assumption that names
+  the rule and says it is not built: no process performs it, and the study runs
+  without it. Never record a left-out rule as supplied, performed or assumed
+  elsewhere, such as externally, by the platform or at run time. Every artifact_type
+  is a kebab-case id: lowercase letters and digits, beginning with a letter, in
+  words joined by single hyphens, as in clickbait-assessment, never
+  clickbait_assessment.'
 owned_paths:
 - /openness
 - /prompts

@@ -37,7 +37,8 @@ AFTER_CUTOFF = "2026-11-22T00:00:00+00:00"
 PER_ACTOR = "per-actor"
 PER_ROUND_ATTEMPT = "per-round-attempt"
 
-# The manifest keys the base commit writes for a run of these studies.
+# The manifest keys the base commit writes for a run of these studies, plus
+# ``package_provenance`` (Issue #313), which every new run manifest states.
 BASE_MANIFEST_KEYS = {
     "build_hash",
     "compiler_version",
@@ -51,6 +52,7 @@ BASE_MANIFEST_KEYS = {
     "outcome_plan_digest",
     "package_closure_digest",
     "package_content_hash",
+    "package_provenance",
     "package_version",
     "prompt_versions",
     "protocol_hash",

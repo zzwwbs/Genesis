@@ -245,6 +245,8 @@ def _schema_service(workspace: Path, *, mode: str) -> GenesisService:
     executor: dict[str, Any] = {"mode": mode}
     if mode == "generative":
         executor["model_profile"] = "fr-model"
+    if mode == "deterministic":
+        executor["supplied_at_run_time"] = True
     draft = service.create_specification(
         {
             "id": SCHEMA_STUDY,
@@ -816,26 +818,197 @@ def test_a_lost_lease_leaves_the_run_running_without_failed_by(tmp_path: Path) -
         service.close()
 
 
-def test_a_pause_whose_transition_failed_leaves_the_run_running_without_failed_by(
+# -- issue #197, criteria 2 to 4: a pause whose write failed is settled ----------
+#
+# These replace ``test_a_pause_whose_transition_failed_leaves_the_run_running_
+# without_failed_by``, which pinned the defect: a pause whose status write failed
+# left the run ``running`` with no process executing it.
+
+
+def _sets_paused(parameters: Any) -> bool:
+    """Whether an ``UPDATE runs`` writes the record with ``status: paused``."""
+    return any(
+        value == "paused" or (isinstance(value, str) and '"status":"paused"' in value)
+        for value in parameters
+    )
+
+
+def _carries_failed_by(parameters: Any) -> bool:
+    return any(isinstance(value, str) and '"failed_by"' in value for value in parameters)
+
+
+class _FailingPauseWrites:
+    """The persistence connection, refusing the write that sets a run ``paused``.
+
+    Before issue #197 that write is ``transition_run(..., "paused", ...)``; after
+    it, the one write carrying the pause's status and reason. Either way the
+    record it writes has ``"status":"paused"``, so the injection names no
+    persistence method. ``failed_by`` also refuses writes carrying ``failed_by``
+    (the storage would still accept a plain status write); ``everything`` also
+    refuses every later ``UPDATE runs`` once a pause write was refused.
+    ``snapshot`` is every run row, read on the real connection, when the first
+    pause write was refused: nothing of that write had reached it.
+    """
+
+    def __init__(
+        self, connection: sqlite3.Connection, *, failed_by: bool = False, everything: bool = False
+    ) -> None:
+        self._connection = connection
+        self._failed_by = failed_by
+        self._everything = everything
+        self.refused_pauses = 0
+        self.refused_other = 0
+        self.snapshot: list[tuple[Any, ...]] | None = None
+
+    def rows(self) -> list[tuple[Any, ...]]:
+        """Every run row, as stored: run id, status column, version and payload."""
+        return [
+            tuple(row)
+            for row in self._connection.execute(
+                "SELECT run_id, status, version, payload_json FROM runs ORDER BY run_id"
+            ).fetchall()
+        ]
+
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        if sql.lstrip().upper().startswith("UPDATE RUNS"):
+            if _sets_paused(parameters):
+                self.refused_pauses += 1
+                if self.snapshot is None:
+                    self.snapshot = self.rows()
+                raise sqlite3.OperationalError("disk I/O error (injected at the pause write)")
+            if (self._everything and self.refused_pauses) or (
+                self._failed_by and _carries_failed_by(parameters)
+            ):
+                self.refused_other += 1
+                raise sqlite3.OperationalError("disk I/O error (injected)")
+        return self._connection.execute(sql, parameters)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+
+def _refuse_pause_writes(
+    service: GenesisService,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failed_by: bool = False,
+    everything: bool = False,
+) -> _FailingPauseWrites:
+    proxy = _FailingPauseWrites(
+        service.persistence.connection, failed_by=failed_by, everything=everything
+    )
+    monkeypatch.setattr(service.persistence, "connection", proxy)
+    return proxy
+
+
+def _no_paused_by(service: GenesisService, run_id: str = RUN) -> None:
+    for segment in _executions(service, run_id):
+        assert "paused_by" not in segment, segment
+
+
+def _assert_pause_not_recorded(
+    service: GenesisService, error: BaseException | None, pause_kind: str
+) -> dict[str, Any]:
+    """The run ended ``failed`` with a ``run_error`` naming the pause it replaced."""
+    assert error is not None and str(error).startswith("RUN_PAUSE_NOT_RECORDED:"), repr(error)
+    run = service.get_run(RUN)
+    assert run["status"] == "failed", run["status"]
+    reason = _failed_by(service)
+    assert reason["kind"] == "run_error", reason
+    assert reason["error"].startswith("RUN_PAUSE_NOT_RECORDED:"), reason
+    assert pause_kind in reason["error"], reason
+    _assert_iso(reason.get("at"))
+    _no_paused_by(service)
+    return reason
+
+
+def test_a_provider_pause_whose_write_failed_fails_the_run_naming_the_pause(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Criterion 2, the regression test: before #197 the run stayed ``running``."""
     service = _tables(tmp_path)
-    original = service.persistence.transition_run
-
-    def no_pause(run_id: str, target: str, expected_version: int) -> dict[str, Any]:
-        if target == "paused":
-            raise RuntimeError("simulated crash before the paused transition")
-        return original(run_id, target, expected_version)
-
-    monkeypatch.setattr(service.persistence, "transition_run", no_pause)
+    proxy = _refuse_pause_writes(service, monkeypatch)
     try:
         error = _execute(
             service, executor_overrides={"tick": _raising(2, lambda: ValueError(CREDIT))}
         )
-        assert error is not None and "RUN_PAUSE_NOT_RECORDED" in str(error)
-        assert service.get_run(RUN)["status"] == "running"
-        assert _executions(service)[-1].get("paused_by")
+        assert proxy.refused_pauses >= 1, "the pause was never written"
+        _assert_pause_not_recorded(service, error, "provider_credit")
+    finally:
+        service.close()
+
+
+def test_an_output_invalid_pause_whose_write_failed_names_its_process_and_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Criterion 3: the reason names the process and phase the pause would have."""
+    import re
+
+    from tests.test_exhausted_actor_pauses import _opener
+    from tests.test_exhausted_actor_pauses import _service as _model_service
+
+    _opener(monkeypatch)  # every reply breaks the output schema
+    reference = _model_service(tmp_path / "reference")
+    try:
+        reference.execute_run(reference.list_runs()[0]["id"])
+        paused_by = reference.get_run(reference.list_runs()[0]["id"])["executions"][-1]["paused_by"]
+        assert paused_by["kind"] == "output_invalid"
+    finally:
+        reference.close()
+
+    service = _model_service(tmp_path / "ws")
+    run_id = str(service.list_runs()[0]["id"])
+    proxy = _refuse_pause_writes(service, monkeypatch)
+    try:
+        error: BaseException | None = None
+        try:
+            service.execute_run(run_id)
+        except Exception as exc:  # noqa: BLE001 - the record is checked
+            error = exc
+        assert proxy.refused_pauses >= 1, "the pause was never written"
+        assert error is not None and str(error).startswith("RUN_PAUSE_NOT_RECORDED:"), repr(error)
+        assert service.get_run(run_id)["status"] == "failed"
+        reason = _failed_by(service, run_id)
+        assert reason["kind"] == "run_error", reason
+        text = reason["error"]
+        assert text.startswith("RUN_PAUSE_NOT_RECORDED:"), text
+        assert "output_invalid" in text, text
+        assert str(paused_by["process_id"]) in text, text
+        assert re.search(rf"phase\W{{0,3}}{paused_by['phase']}\b", text), text
+        _no_paused_by(service, run_id)
+    finally:
+        service.close()
+
+
+def test_a_study_without_model_profiles_pauses_on_one_appended_segment(tmp_path: Path) -> None:
+    """Criterion 4, first half (a pin): the pause appends the one segment."""
+    service = _tables(tmp_path)
+    try:
+        assert service.get_run(RUN).get("executions") in (None, [])
+        executions = _paused(service)
+        assert len(executions) == 1, executions
+        assert executions[0]["paused_by"]["kind"] == "provider_credit"
+        _assert_iso(executions[0].get("started_at"))
         _no_failed_by(service)
+    finally:
+        service.close()
+
+
+def test_a_study_without_model_profiles_whose_pause_write_failed_has_one_failed_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Criterion 4, second half: one segment, holding the ``failed_by``."""
+    service = _tables(tmp_path)
+    _refuse_pause_writes(service, monkeypatch)
+    try:
+        assert service.get_run(RUN).get("executions") in (None, [])
+        error = _execute(
+            service, executor_overrides={"tick": _raising(2, lambda: ValueError(CREDIT))}
+        )
+        _assert_pause_not_recorded(service, error, "provider_credit")
+        executions = _executions(service)
+        assert len(executions) == 1, executions
+        assert executions[0]["failed_by"]["kind"] == "run_error"
     finally:
         service.close()
 

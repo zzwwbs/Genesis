@@ -791,7 +791,7 @@ def create_app(
     @app.get("/runs/{run_id}")
     def get_run(run_id: str) -> Any:
         try:
-            return service.get_run(run_id)
+            return service.read_run(run_id)
         except Exception as exc:
             return _service_error(exc)
 
@@ -1025,6 +1025,77 @@ def create_app(
         except Exception as exc:
             return _service_error(exc)
 
+    @app.post("/elicitation/sessions/{session_id}/statements")
+    def elicitation_statements(
+        session_id: str,
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    ) -> Any:
+        body = payload or {}
+        try:
+            return service.execute_elicitation_mutation(
+                session_id,
+                operation="record_statement",
+                payload=body,
+                expected_version=body.get("expected_version"),
+                idempotency_key=idempotency_key,
+                mutation=lambda: service.record_elicitation_statement(
+                    session_id,
+                    body.get("statement", ""),
+                    recorded_by=body.get("recorded_by", ""),
+                    question=None if body.get("question") is None else str(body["question"]),
+                ),
+            )
+        except Exception as exc:
+            return _service_error(exc)
+
+    @app.post("/elicitation/sessions/{session_id}/proposals")
+    def elicitation_proposals(
+        session_id: str,
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    ) -> Any:
+        body = payload or {}
+        try:
+            return service.execute_elicitation_mutation(
+                session_id,
+                operation="propose",
+                payload=body,
+                expected_version=body.get("expected_version"),
+                idempotency_key=idempotency_key,
+                mutation=lambda: service.propose_elicitation_edit(
+                    session_id,
+                    body.get("proposal") or {},
+                    proposed_by=body.get("proposed_by", ""),
+                ),
+            )
+        except Exception as exc:
+            return _service_error(exc)
+
+    @app.post("/elicitation/sessions/{session_id}/mode")
+    def elicitation_mode(
+        session_id: str,
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    ) -> Any:
+        body = payload or {}
+        try:
+            return service.execute_elicitation_mutation(
+                session_id,
+                operation="change_mode",
+                payload=body,
+                expected_version=body.get("expected_version"),
+                idempotency_key=idempotency_key,
+                mutation=lambda: service.change_elicitation_mode(
+                    session_id,
+                    body.get("mode", ""),
+                    requested_by=body.get("requested_by", ""),
+                    agent_id=body.get("agent_id"),
+                ),
+            )
+        except Exception as exc:
+            return _service_error(exc)
+
     @app.get("/elicitation/sessions")
     def elicitation_saved_sessions() -> Any:
         return {
@@ -1178,9 +1249,9 @@ def create_app(
             return _service_error(exc)
 
     @app.get("/elicitation/workflows/{workflow_id}")
-    def elicitation_workflow(workflow_id: str) -> Any:
+    def elicitation_workflow(workflow_id: str, version: str | None = None) -> Any:
         try:
-            return service.get_elicitation_workflow(workflow_id)
+            return service.get_elicitation_workflow(workflow_id, version)
         except Exception as exc:
             return _service_error(exc)
 

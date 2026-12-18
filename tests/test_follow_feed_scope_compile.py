@@ -588,7 +588,8 @@ STRING_ONLY_DIAGNOSTICS = [
     (
         "CONTEXT_SCOPE_INVALID",
         "domain.visibility.feed.scope.posts",
-        "selector 'stait.follows': must start with 'actor.ids' or 'state.<field>'",
+        "selector 'stait.follows': must start with 'actor.ids', 'state.<field>' or "
+        "'protocol.phase'",
     ),
 ]
 

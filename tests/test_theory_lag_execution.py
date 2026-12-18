@@ -140,7 +140,7 @@ def test_state_feedback_injects_prior_round_state(tmp_path: Path) -> None:
         "processes": [
             {
                 "id": "updater",
-                "executor": {"mode": "deterministic"},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "updater-context",
                 "state_effects": [{"field": "counter", "op": "set"}],
             },
@@ -244,7 +244,7 @@ def test_state_feedback_skip_consumer_defers_until_history_exists(
         "processes": [
             {
                 "id": "updater",
-                "executor": {"mode": "deterministic"},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "updater-context",
                 "state_effects": [{"field": "counter", "op": "set"}],
                 "trigger": {"repeat": True},
@@ -343,7 +343,7 @@ def test_state_feedback_ring_rebuilt_on_resume_from_persistence(
         "processes": [
             {
                 "id": "updater",
-                "executor": {"mode": "deterministic"},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "updater-context",
                 "state_effects": [{"field": "counter", "op": "set"}],
             },

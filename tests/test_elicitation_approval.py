@@ -299,6 +299,7 @@ def test_approval_revalidates_persisted_schema_error(service: GenesisService) ->
         {"artifact_type": "strategy", "schema_ref": "creator-strategy-schema"}
     ]
     patch["operations"][0]["value"][0]["inputs"] = ["creator-local-observation"]
+    patch["operations"][0]["value"][0]["executor"] = {"mode": "recorded_artifact"}
     service._elicitation_store.put_pending_patch(sid, patch)
     preview = service.preview_elicitation_stage(sid)["pending_preview"]
     assert any(w["code"] == "REF_SCHEMA" for w in preview["validation"]["warnings"])

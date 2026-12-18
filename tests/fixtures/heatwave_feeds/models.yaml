@@ -1,0 +1,8 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+models:
+  - id: browse-model
+    provider: openai-compatible
+    model: frozen-browse-model
+    capabilities: [structured-output]
+    parameters: {temperature: 0}

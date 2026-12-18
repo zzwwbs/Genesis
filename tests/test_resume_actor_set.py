@@ -33,7 +33,7 @@ def _package(workspace: Path) -> Path:
                         "information_timing": {"mode": "sequential"},
                         "openness_rationale": "who speaks is drawn from the roster",
                         "closure_rationale": "the note itself is computed",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "sees-notes",
                         "trigger": {"type": "phase", "phase": 0, "repeat": True},
                         "state_effects": [{"field": "notes", "op": "append"}],

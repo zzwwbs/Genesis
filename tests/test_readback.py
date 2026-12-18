@@ -21,6 +21,10 @@ from tests.test_elicitation_approval import StageScriptedProvider
 
 READING = "Under high visibility creators see the three least-clicked articles."
 
+# tick is marked supplied_at_run_time, so a run supplies it (issue #293). It
+# returns what the build's inert executor returned, so each run is unchanged.
+TICK_SUPPLIED = {"tick": lambda _invocation: {}}
+
 
 class ReadbackProvider(StageScriptedProvider):
     seen: list[str] = []
@@ -226,7 +230,7 @@ def test_an_accepted_reading_travels_with_the_evidence(
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -246,7 +250,7 @@ def test_an_accepted_reading_travels_with_the_evidence(
         compiled = genesis.compile_study(None, "builds/read", specification_id="read-study")
         genesis.readback_build(compiled["path"], model_profile_id="reader")
         genesis.create_run({"id": "rr", "study_id": "read-study", "build": compiled["path"]})
-        genesis.execute_run("rr")
+        genesis.execute_run("rr", executor_overrides=TICK_SUPPLIED)
         genesis.export_run("rr", "exports/read")
         bundle = genesis.workspace / "exports" / "read"
         assert READING in (bundle / "readback.json").read_text()
@@ -297,7 +301,7 @@ def test_a_reading_survives_the_export_and_import_round_trip(
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -317,7 +321,7 @@ def test_a_reading_survives_the_export_and_import_round_trip(
         compiled = genesis.compile_study(None, "builds/trip", specification_id="trip-study")
         genesis.readback_build(compiled["path"], model_profile_id="reader")
         genesis.create_run({"id": "tr", "study_id": "trip-study", "build": compiled["path"]})
-        genesis.execute_run("tr")
+        genesis.execute_run("tr", executor_overrides=TICK_SUPPLIED)
         genesis.export_run("tr", "exports/trip", mode="reproducibility")
     finally:
         genesis.close()

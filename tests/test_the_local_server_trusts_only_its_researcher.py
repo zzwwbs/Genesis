@@ -201,7 +201,8 @@ def elicitation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, str]]:
     """A client addressed as the researcher's browser and a session with a pending patch."""
-    from tests.test_elicitation_api import ApiScriptedProvider, _drafted_session
+    from tests.elicitation_session_support import _drafted_session
+    from tests.test_elicitation_api import ApiScriptedProvider
 
     class CountingProvider(ApiScriptedProvider):
         def generate(self, request: Any) -> Any:

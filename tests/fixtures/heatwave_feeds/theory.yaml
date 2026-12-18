@@ -1,0 +1,8 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+theory_family: exploratory
+constructs: []
+process_mappings: []
+relations: []
+feedback: []
+observables: []

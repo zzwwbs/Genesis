@@ -62,8 +62,13 @@ def build_table() -> str:
         (
             "| `workflows/three-layer-study/` | — | Data-driven workflow package: "
             "stages, questions, templates, invalidation rules, JSON contracts, "
-            "theory templates | `WorkflowRegistry`, `WorkflowDefinition`, "
-            "`WorkflowStage` |"
+            "theory templates; the shipped package is 2.0, in which study "
+            "foundation owns `/protocol/factors` and the later stages read the "
+            "approved factors, with 1.0 kept byte for byte under `versions/1.0/`; "
+            "an earlier version is kept complete under "
+            "`versions/<version>/`, with its own response schemas; a stage's owned "
+            "paths may nest, and only the more specific owner may change a nested "
+            "value | `WorkflowRegistry`, `WorkflowDefinition`, `WorkflowStage` |"
         ),
     ]
     return "\n".join(table)

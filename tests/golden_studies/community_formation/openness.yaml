@@ -9,7 +9,7 @@ processes:
     prompt_ref: interpret
     outputs: [{artifact_type: interpretation, schema_ref: interpretation-schema}]
   - id: enact-response
-    executor: {}
+    executor: {mode: deterministic, supplied_at_run_time: true}
     context_policy: member-context
     dependencies: {after: [interpret-event]}
     state_effects: [{field: meeting-records, op: set}]

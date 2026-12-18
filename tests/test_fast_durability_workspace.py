@@ -89,7 +89,7 @@ def _spec_payload(spec_id: str, *, description: str | None = None) -> dict[str, 
         "processes": [
             {
                 "id": "tick",
-                "executor": {},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "public",
                 "state_effects": [{"field": "counter", "op": "set"}],
             }
@@ -105,13 +105,26 @@ def _spec_payload(spec_id: str, *, description: str | None = None) -> dict[str, 
     return payload
 
 
-def _replication_workspace(tmp_path: Path, settings: Any = _ABSENT) -> Path:
-    """``tests/test_manifest_replication.py``'s setup, with the settings file first."""
+def _replication_workspace(
+    tmp_path: Path, settings: Any = _ABSENT, *, process_workers: bool = False
+) -> Path:
+    """``tests/test_manifest_replication.py``'s setup, with the settings file first.
+
+    Its ``tick`` is marked ``supplied_at_run_time``, so a run supplies it with
+    ``TICK_SUPPLIED`` (issue #293); a process-pool protocol, which cannot carry
+    overrides, takes the setup's unmarked ``process_workers`` variant.
+    """
     from tests.test_manifest_replication import _setup
 
     if settings is not _ABSENT:
         _write_settings(tmp_path / "workspace", settings)
-    return _setup(tmp_path)
+    return _setup(tmp_path, process_workers=process_workers)
+
+
+def _tick_supplied() -> dict[str, Any]:
+    from tests.test_manifest_replication import TICK_SUPPLIED
+
+    return dict(TICK_SUPPLIED)
 
 
 def _tree(workspace: Path, *, skip: Path) -> dict[str, Any]:
@@ -320,7 +333,7 @@ def test_a_refused_open_leaves_an_existing_workspace_unchanged(tmp_path):
         service.create_specification(
             _spec_payload("big-spec", description="large package " * (_limit() // 10))
         )
-        service.execute_run("experiment-1")
+        service.execute_run("experiment-1", executor_overrides=_tick_supplied())
         expected_events = service.trace_run("experiment-1")
         expected_state = service.persistence.latest_json_state("experiment-1")
         expected_artifacts = [
@@ -400,7 +413,7 @@ def test_a_process_pool_worker_opens_the_workspace_fast(tmp_path):
 
 
 def test_a_process_pool_protocol_completes_on_a_fast_workspace(tmp_path):
-    workspace = _replication_workspace(tmp_path, {"durability": "fast"})
+    workspace = _replication_workspace(tmp_path, {"durability": "fast"}, process_workers=True)
     service = GenesisService(workspace)
     try:
         _assert_mode(service, "fast")
@@ -437,7 +450,7 @@ def test_switching_the_file_and_reopening_changes_the_mode(tmp_path, first, then
     service = GenesisService(workspace)
     try:
         _assert_mode(service, first)
-        service.execute_run("experiment-1")
+        service.execute_run("experiment-1", executor_overrides=_tick_supplied())
         service.create_run(
             {
                 "id": "experiment-2",
@@ -445,7 +458,7 @@ def test_switching_the_file_and_reopening_changes_the_mode(tmp_path, first, then
                 "build": service.get_run("experiment-1")["build"],
             }
         )
-        service.execute_run("experiment-2")
+        service.execute_run("experiment-2", executor_overrides=_tick_supplied())
         expected = {
             run_id: (service.trace_run(run_id), service.persistence.latest_json_state(run_id))
             for run_id in ("experiment-1", "experiment-2")
@@ -474,7 +487,7 @@ def test_doctor_reports_the_durability(tmp_path, mode):
     workspace = _replication_workspace(tmp_path, settings)
     service = GenesisService(workspace)
     try:
-        service.execute_run("experiment-1")
+        service.execute_run("experiment-1", executor_overrides=_tick_supplied())
         report = service.doctor()
     finally:
         service.close()

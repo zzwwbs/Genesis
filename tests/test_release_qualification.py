@@ -104,7 +104,12 @@ def test_community_golden_runs_end_to_end(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", GoldenProvider)
     service = _workspace_for(tmp_path, "community_formation")
     try:
-        result = service.execute_run("community-formation-run")
+        result = service.execute_run(
+            "community-formation-run",
+            # enact-response is marked supplied_at_run_time; this executor returns
+            # what the build's inert one did, so the results are unchanged (#293).
+            executor_overrides={"enact-response": lambda _invocation: {}},
+        )
         assert result["status"] == "completed"
         trace = service.trace_run("community-formation-run")
         assert any(

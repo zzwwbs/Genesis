@@ -406,16 +406,18 @@ def test_a_marker_less_source_replays_with_the_same_child_ledger_as_before(
         service.close()
 
 
-# -- criterion 9: a partial replay behaves as on the base (pin) ----------------
+# -- #199 criterion 1: a partial replay reaches the recorded attempt ------------
 
 
-def test_a_partial_replay_of_a_paused_and_resumed_run_behaves_as_before(
+def test_a_partial_replay_of_a_paused_and_resumed_run_reaches_the_recorded_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The frozen prefix crosses the resumed invocation: no grant, as today.
+    """The frozen prefix crosses the resumed invocation (#199, replacing #82's pin).
 
-    On the base the child fails attempts 1 and 2 of the frozen prefix and the
-    replay raises ``REPLAY_PREFIX_DIVERGED``; it calls no provider.
+    #82 pinned that a partial replay got no grant: the child failed attempts 1
+    and 2 of the frozen prefix and the replay raised ``REPLAY_PREFIX_DIVERGED``.
+    The prefix is replayed from recordings, so it now gets the grant full
+    replay gets and reaches attempt 3 with no provider call.
     """
     script = _opener(monkeypatch)
     service = _service(tmp_path / "ws")
@@ -423,27 +425,30 @@ def test_a_partial_replay_of_a_paused_and_resumed_run_behaves_as_before(
         assert _execute(service) == "paused"
         script.reply = GOOD
         assert _resume(service) == "completed"
+        source_digest = _final_state_digest(service, RUN)
         preview = service.replay_preview(RUN, mode=ReplayMode.PARTIAL, boundary="phase:1")
         before = _source_snapshot(service)
         script.prompts.clear()
 
-        with pytest.raises(ValueError) as raised:
-            service.replay_run(
-                RUN,
-                mode=ReplayMode.PARTIAL,
-                boundary="phase:1",
-                preview_token=preview["preview_token"],
-            )
+        replay = service.replay_run(
+            RUN,
+            mode=ReplayMode.PARTIAL,
+            boundary="phase:1",
+            preview_token=preview["preview_token"],
+        )
 
-        message = str(raised.value)
-        assert message.startswith("REPLAY_PREFIX_DIVERGED"), message
-        assert "attempt=2" in message, message
-        assert script.prompts == []
-        (child,) = _children(service)
-        child_id = str(child["id"])
-        assert service.get_run(child_id)["status"] == "failed"
-        assert _attempts(service, child_id) == [(1, "process_failed"), (2, "process_failed")]
+        child_id = str(replay["run_id"])
+        assert [str(child["id"]) for child in _children(service)] == [child_id]
+        assert script.prompts == [], "the frozen prefix must not call the provider"
+        assert service.get_run(child_id)["status"] == "completed"
+        assert _final_state_digest(service, child_id) == source_digest
+        assert _attempts(service, child_id) == [
+            (1, "process_failed"),
+            (2, "process_failed"),
+            (3, "process_completed"),
+        ]
         assert _marked_rows(service, child_id) == []
+        _assert_ids_unique(service, child_id)
         assert _source_snapshot(service) == before
     finally:
         service.close()

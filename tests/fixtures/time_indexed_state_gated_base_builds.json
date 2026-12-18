@@ -1,0 +1,117 @@
+{
+  "base": "7fda505",
+  "packages": {
+    "finding-n-unmarked": {
+      "build_hash": "87332cf7b8c670c81fb850e6cb5e935b1dadbe8ad80a7f2cf434b7f9740df060",
+      "errors": [],
+      "warnings": [
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.agency-context.allow/heatwave-timeline"
+        ],
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.heatwave-timeline"
+        ]
+      ]
+    },
+    "finding-n-unmarked-root": {
+      "build_hash": "eeb1fd8599f5bf043ca399f06960ad25ec0776551ec80999f0d198edc59dc0a3",
+      "errors": [],
+      "warnings": [
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.heatwave-timeline"
+        ]
+      ]
+    }
+  },
+  "studies": {
+    "clickbait_mini": {
+      "build_hash": "d07c8e1f07d11f96b1c96325bbb799333ac7c977d68247869a79f98dff81c2fe",
+      "errors": [],
+      "warnings": [
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-context.allow/state.creator-memory"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-context.allow/state.revenue"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.user-state-context.allow/state.creator-memory"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.user-state-context.allow/state.follows"
+        ],
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.latent-strategies"
+        ],
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.population"
+        ]
+      ]
+    },
+    "community_formation": {
+      "build_hash": "da57752b487a4af7641119fb3b1cde3f03e4403de1c2a6f101999cd6447d12af",
+      "errors": [],
+      "warnings": [
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.member-context.allow/meeting-records"
+        ]
+      ]
+    },
+    "platform_governance": {
+      "build_hash": "9983617e10a3a5e77a52b91a33073d27f9bd7eca5e65a0c65898fbf71762612c",
+      "errors": [],
+      "warnings": [
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-content-context.allow/population"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-content-context.allow/retained-strategy"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-strategy-context.allow/performance-history"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-strategy-context.allow/population"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.creator-strategy-context.allow/retained-strategy"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.platform-context.allow/population"
+        ],
+        [
+          "CONTEXT_UNBOUNDED",
+          "domain.visibility.platform-context.allow/retained-strategy"
+        ],
+        [
+          "EMPIRICAL_ENVELOPE",
+          "domain.initialization/population"
+        ],
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.performance-history"
+        ],
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.retained-strategy"
+        ]
+      ]
+    }
+  }
+}

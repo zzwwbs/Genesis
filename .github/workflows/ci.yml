@@ -31,7 +31,7 @@ jobs:
       - run: ruff check src tests tools/check_traceability.py tools/smoke_check.py
       - run: ruff format --check src tests tools/check_traceability.py tools/smoke_check.py
       - run: mypy src
-      - run: pytest
+      - run: pytest -n auto --maxprocesses=4
       # The suite exercises the library in-process. This exercises the command
       # line end to end: create a workspace, then validate, compile, run and
       # evaluate a small declarative study, with no model provider and no network.

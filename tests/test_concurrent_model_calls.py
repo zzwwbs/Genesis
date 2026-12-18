@@ -658,7 +658,7 @@ def test_compiling_requires_timing_only_for_a_batch_dependent_process(tmp_path: 
         process: dict[str, Any] = {
             "id": "note",
             "actors": ["a", "b"],
-            "executor": {"mode": "deterministic"},
+            "executor": {"mode": "deterministic", "supplied_at_run_time": True},
             "context_policy": "see-notes",
             "state_effects": [{"field": "notes", "op": "append"}],
         }

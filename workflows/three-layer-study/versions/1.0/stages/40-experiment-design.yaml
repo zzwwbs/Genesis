@@ -1,0 +1,86 @@
+id: experiment-design
+title: Experiment Design
+opening_question: What comparisons does the study need, over what time, and what
+  must be measured to answer the research question?
+instructions: 'Clarify the time model, termination, conditions and how each treatment reaches an actor,
+  the random streams and matching constraints that make cells comparable, model
+  profiles and parameter freezing, prompts, complete output schemas, and the outcome
+  plan including joins, grouping, temporal windows and missingness. Ask which approved
+  site reads each factor, and declare a factor id equal to the ids those sites read.
+  The engine counts a factor only where it evaluates the path: a condition trigger
+  predicate, a measurement use''s when, an executor parameter, a visibility allow entry
+  or available_when rule, or a domain availability entry''s available_when. Do NOT elicit
+  operational settings: how many replications to draw, how many worlds to
+  initialise, and any cap on events are chosen when the study is run, not when it
+  is specified. They do not change what the study is, and a researcher states them
+  as numbers rather than describing them in prose. There is no checkpoint or
+  retention policy to elicit; the runtime does not read one.'
+owned_paths:
+- /protocol
+- /outcomes
+- /models
+- /schemas
+clarification:
+  max_turns: 6
+critical_decisions:
+- id: time-and-termination
+  question: What time model and stopping rule does the experiment require?
+  rationale: It determines the rounds the scheduler runs and termination.
+  target_paths: [/protocol/time_model, /protocol/termination]
+  required: true
+- id: conditions-and-interventions
+  question: Which conditions must be compared, and by what does each treatment reach
+    an actor -- a gated process, a gated context item, or a changed parameter?
+  rationale: It determines experiment cells and how a treatment is realized. There
+    is no `interventions` section -- a treatment is a condition plus whatever its
+    level gates -- so asking for one sent the answer to a path the schema drops.
+  target_paths: [/protocol/factors, /protocol/conditions]
+  required: true
+- id: randomness-and-matching
+  question: Which random streams does the study need, and which must be shared across
+    conditions so the cells are comparable?
+  rationale: It determines what varies between cells and what is held identical, which
+    is what makes a within-block contrast a contrast in the treatment. How many draws
+    to take is an execution setting and is not decided here.
+  target_paths: [/protocol/random_streams, /protocol/matching]
+  required: true
+- id: model-and-schema-freezing
+  question: Which model profiles and structured-output contracts does the study use?
+  rationale: It determines provider bindings. There is no `model_freezing` flag -- the build pins the profiles -- so nothing is asked for beyond the profiles.
+  target_paths: [/models/models]
+  required: true
+- id: outcome-plan
+  question: Which artifact-backed outcomes, aggregations, groups, and windows answer the question?
+  rationale: It determines executable outcome evaluation.
+  target_paths: [/outcomes/outcomes]
+  required: true
+depends_on:
+- study-foundation
+- openness
+- theory
+- domain
+checklist_items: []
+ambiguity_topics:
+- time-model
+- termination
+- conditions
+- random-streams
+- matching
+- initialization
+- model-profiles
+- parameter-freezing
+- prompts
+- schemas
+- outcomes
+- joins
+- grouping
+- temporal-windows
+- missingness
+completion_rules:
+- rule: canonical_schema_valid
+- rule: no_consequential_ambiguity
+templates:
+  protocol: templates/protocol.yaml
+  outcomes: templates/outcomes.yaml
+  models: templates/models.yaml
+approval_required: true

@@ -1,0 +1,24 @@
+{
+  "base": "3ff6a74",
+  "files": {
+    "instructions.md": "a76f5fcd03930160bde63df569e5b86fcde1faa51f1bd1126a23e32f87ece79b",
+    "schemas/assistant-evaluation.schema.json": "b774f08befbfc39b82fbe80f8ede5381f1e3510d0c979dcd0b3c2d7488225073",
+    "schemas/specification-patch.schema.json": "03159c1e40d872ef199ce0bf8edae1ff126c507ec0832623c21b6cf895720ec4",
+    "stages/00-study-foundation.yaml": "bca1cdd52f9b44e7f32f4cd1d7f1b7f1218be2df872a36cde92b7edcfd77d8a9",
+    "stages/10-openness.yaml": "3665ebca81caa623c24c42a75e06099f1f9143be0d28f79f86c45ff9d2c10fd7",
+    "stages/20-theory.yaml": "3d77fe7404ff1e7413bdfcee52d41180a2346a70dd6e504ecbb476147a0b05d7",
+    "stages/30-domain.yaml": "cacd43ae096597f9fb903d855f8d83d6607a230c3f877b0630f76d2e03f6e346",
+    "stages/40-experiment-design.yaml": "83aa35d5f79b1a3ece807a56d737445981a7da0b9a1bcdc91a17e0f2d1e3919c",
+    "templates/domain.yaml": "f269e90ef20707964aa716900c1e266d7174ed202a17d0e9e1a2f68b51f498a6",
+    "templates/models.yaml": "4f309531d960dba3b4027fa04108e71066e4154f5a8d445c5e688bb1e721e054",
+    "templates/openness.yaml": "f89a6da4e7176bdbe5d3fa565ee40391aa420317c1059508c6b0e31677672934",
+    "templates/outcomes.yaml": "0daeeb855a458c1764099d0e771275cbcbfebbe7adcd3072d5097a0a843ce0f2",
+    "templates/protocol.yaml": "b53f8011101d7b8a733e263faee3408dcc3eca56a9258ea5cd50d0d7fea84272",
+    "templates/study.yaml": "4b90634de888550adf6152343a381a54d355d61d9fd9043a67d47d12d573a053",
+    "templates/theory.yaml": "90c0229a8d89e7179dbc28d871e28148c2bfb2e960812c7d21bc936a4a95c1a0",
+    "theory-templates/interpretation-enactment.yaml": "c23e2748dabae099e0444d814ac265af29f351d8a4b13b3707bf5a273352e55f",
+    "theory-templates/variation-selection-retention.yaml": "36a7e49d13452a4c5f12d1ba365b4c5ec462fda5284872846bc532f9065125ed",
+    "workflow.yaml": "b6e7b474afa70ab6a46729bedc894cebf574f7ac78a720c0868e91bc1ca263ba"
+  },
+  "package": "workflows/three-layer-study"
+}

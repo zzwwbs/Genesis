@@ -49,16 +49,34 @@ processes: []
 #   outputs: [{artifact_type: strategy, schema_ref: strategy-schema}]
 #   state_effects:
 #   - {field: strategies, op: put, from: strategy, key: actor}
-#       # field: a Layer 3 state id. op: set|append|increment|remove|put|
-#       # add-relation|remove-relation. from: which output feeds the effect.
+#   - {field: reposts, op: increment, from: strategy.repost_delta}
+#       # field: a Layer 3 state id. The ops a model call may declare:
+#       # ops: set | append | increment | remove | put | add-relation | remove-relation
+#       # from is a dotted path into the output: <artifact>.<field>
+#       # <artifact> is the process's first declared output; a model call returns
+#       # only that one, stored under it (and as "response").
+#       # The domain state's value_type must be one the op applies to:
+#       # increment needs value_type: `integer` | `number`
+#       # put needs value_type: `object` | `json`
+#       # append needs value_type: `array`
+#       # append with key: actor needs value_type: `object` | `json`
+#       # add-relation needs value_type: `array`
+#       # remove-relation needs value_type: `array`
+#       # set and remove replace the state whole, so they restrict no value_type.
+#       # increment from needs schema type: `integer` | `number`
+#       #   The dotted from must reach a node of that type in the output schema.
+#       # key values: `actor`
+#       #   The ONLY supported key: it writes under the acting actor, and a
+#       #   process whose effect uses it must fan out one invocation per actor.
+#       #   put requires key: actor, and only put and append use a key.
 #       # The draft says which declared state each process writes, and why.
 #       # 'from' belongs to a MODEL CALL only (generative or semantic-evaluator).
 #       # A deterministic or stochastic executor computes its own writes, so its
 #       # state_effects declare {field, op} (and 'key' where the op needs one)
 #       # and never 'from'.
-#       # key: required for 'put'. The ONLY supported value is the literal
-#       # 'actor', which writes under the acting actor's id; a process whose
-#       # effect uses it must fan out one invocation per actor.
+#       # when a stated effect cannot be expressed in this grammar, say so; do not draft an effect that cannot apply
+#       #   For example, "increment the reposted post's count" is an increment keyed by anything other than the acting actor.
+#       #   Increment adds to one number, and no key other than actor exists, so say it instead.
 #   information_timing: {mode: simultaneous, order: listed}
 #       # REQUIRED when a batched process can see its own siblings' results this
 #       # phase. sequential = later siblings see earlier ones; simultaneous = all
@@ -71,6 +89,11 @@ processes: []
 #                  {path: protocol.phase, op: gte, value: 20}]}
 #   openness_rationale: Strategy content cannot be enumerated in advance.
 #   closure_rationale: Timing and authorised inputs are fixed by the experiment.
+#   retry_policy: {max_attempts: 2, failure_policy: use_declared_fallback, fallback_outputs: {strategy: []}}
+#       # retry_policy keys: max_attempts | failure_policy | fallback_outputs
+#       # failure_policy values: fail_run | use_declared_fallback | skip_with_event
+#       # fallback_outputs required with: use_declared_fallback
+#       # max_attempts counts the first attempt: retry up to n times is max_attempts: n+1
 #
 # A process that reads another process's STATE cannot also gate that use with
 # 'when' -- state cannot be withheld per condition. Read it as an input artifact.

@@ -73,7 +73,12 @@ def test_the_golden_studies_reproduce_their_results(
 
     service = _workspace_for(tmp_path, "community_formation")
     try:
-        service.execute_run("community-formation-run")
+        service.execute_run(
+            "community-formation-run",
+            # enact-response is marked supplied_at_run_time; this executor returns
+            # what the build's inert one did, so the results are unchanged (#293).
+            executor_overrides={"enact-response": lambda _invocation: {}},
+        )
         captured["community_formation"] = _results(service, "community-formation-run")
     finally:
         service.close()

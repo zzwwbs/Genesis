@@ -331,6 +331,7 @@
         <div class="context-title"><strong id="workspace-study-title">Untitled study</strong><span id="workspace-stage-summary">Five-stage specification</span></div>
         <span class="context-chip profile-chip">Model <strong id="workspace-model-profile">—</strong></span>
         <span class="context-chip">Version <strong id="workspace-version">—</strong></span>
+        <span class="context-chip">Mode <strong id="workspace-session-mode">Guided</strong></span>
         <span class="context-chip"><span class="dot"></span><strong id="workspace-session-status">Active</strong></span>
         <button id="mobile-review-toggle" class="mobile-panel-toggle" onclick="toggleReviewPanel()" aria-label="Show specification review">Review</button>
       </header>
@@ -386,6 +387,8 @@
             <button id="approve-btn" data-action="approve" onclick="approveElicitation()">Approve this stage</button>
             <button id="revise-btn" data-action="revise" onclick="reviseElicitation()">Request revision</button>
             <button id="reopen-btn" data-action="reopen_stage" onclick="reopenElicitation()">Reopen a stage</button>
+            <button id="mode-agent-btn" onclick="continueInAgentMode()">Continue in agent mode</button>
+            <button id="mode-guided-btn" onclick="returnToGuided()">Return to guided</button>
             <span class="action-spacer"></span>
             <button id="cancel-btn" class="danger-quiet" data-action="cancel" onclick="cancelElicitation()">End session</button>
           </footer>
@@ -394,6 +397,7 @@
 
         <aside id="elicitation-review-panel" aria-label="Specification review">
           <div class="review-heading"><h3>Specification review</h3><p class="muted">Inspect the generated package before approval.</p></div>
+          <p id="review-proposer" class="muted review-proposer" hidden></p>
           <button onclick="previewElicitation()">Refresh draft validation</button>
           <div class="review-tabs" role="tablist">
             <button class="review-tab active" role="tab" aria-selected="true" data-review-tab="diff" onclick="showElicitationTab('diff')">Changes</button>
@@ -401,6 +405,7 @@
             <button class="review-tab" role="tab" aria-selected="false" data-review-tab="meta" onclick="showElicitationTab('meta')">Evidence</button>
             <button class="review-tab" role="tab" aria-selected="false" data-review-tab="validation" onclick="showElicitationTab('validation')">Validation</button>
             <button class="review-tab" role="tab" aria-selected="false" data-review-tab="intent" onclick="showElicitationTab('intent')">Intent<span id="intent-badge" hidden></span></button>
+            <button class="review-tab" role="tab" aria-selected="false" data-review-tab="code" onclick="showElicitationTab('code')" hidden>Code</button>
           </div>
           <div id="elicitation-preview-panel">
             <div id="review-empty" class="review-empty">A deterministic preview will appear here after the stage draft is generated.</div>
@@ -618,6 +623,11 @@
       document.getElementById('run').disabled = true;
       if (document.getElementById('tab-run').classList.contains('active')) refreshCompileAvailability();
     }
+    // The definition the page holds is exactly one (workflow id, version); the
+    // rail and titles use it only while that key is the shown session's own.
+    // Declared before initTabs, which starts the page's first load.
+    let elicitationWorkflowKey = null;
+    let elicitationWorkflowRequest = null;
     (function initTabs() {
       const requested = (location.hash || '').replace('#', '');
       if (['models', 'specification', 'run', 'outputs'].includes(requested)) switchTab(requested);
@@ -854,9 +864,56 @@
         }
       } catch (e) { /* session start provides an actionable error */ }
     }
-    async function loadElicitationWorkflow() {
-      try { elicitationWorkflow = await request('/elicitation/workflows/three-layer-study'); }
-      catch (_) { elicitationWorkflow = {stages: []}; }
+    function workflowKey(workflowId, version) {
+      return workflowId && version ? `${workflowId}\u0000${version}` : null;
+    }
+    function sessionWorkflowKey(session) {
+      return session ? workflowKey(session.workflow_id, session.workflow_version) : null;
+    }
+    function workflowStagesFor(session) {
+      if (!session) return elicitationWorkflow.stages || [];
+      const wanted = sessionWorkflowKey(session);
+      if (!wanted) return elicitationWorkflow.stages || [];
+      return elicitationWorkflowKey === wanted ? (elicitationWorkflow.stages || []) : [];
+    }
+    async function loadElicitationWorkflow(workflowId = 'three-layer-study', version = null) {
+      const key = workflowKey(workflowId, version);
+      const requestToken = {};
+      elicitationWorkflowRequest = {key, token:requestToken};
+      let url = `/elicitation/workflows/${encodeURIComponent(workflowId)}`;
+      if (version) url += `?version=${encodeURIComponent(version)}`;
+      try {
+        const workflow = await request(url);
+        const heldKey = workflowKey(workflow && workflow.id, workflow && workflow.version);
+        const shownKey = sessionWorkflowKey(elicitationSession);
+        // A reply for a version the page no longer shows is discarded: a late
+        // load of the latest (or of an earlier session) must not replace the
+        // rail of the session the researcher is looking at.
+        if (key) {
+          if (shownKey !== key) return workflow;
+        } else if (shownKey && heldKey !== shownKey) {
+          return workflow;
+        }
+        if (elicitationWorkflowRequest && elicitationWorkflowRequest.token !== requestToken) return workflow;
+        elicitationWorkflow = workflow;
+        elicitationWorkflowKey = heldKey;
+        if (elicitationSession) refreshElicitationFromWorkflow(elicitationSession);
+        return workflow;
+      } catch (_) {
+        // A version not held (or an unreachable request) leaves the rail on the
+        // shown session's own stage ids; another version's stages never fill in.
+        return null;
+      } finally {
+        if (elicitationWorkflowRequest && elicitationWorkflowRequest.token === requestToken) elicitationWorkflowRequest = null;
+      }
+    }
+    function ensureElicitationWorkflow(session) {
+      const wanted = sessionWorkflowKey(session);
+      if (!wanted || elicitationWorkflowKey === wanted) return;
+      if (elicitationWorkflowRequest && elicitationWorkflowRequest.key === wanted) return;
+      // A session that does not name its version keeps the definition already
+      // held, as the page's own handlers do when a test sets one directly.
+      loadElicitationWorkflow(session.workflow_id, session.workflow_version);
     }
     function setElicitationBusy(isBusy, label = 'Working…') {
       const loading = document.getElementById('elicitation-loading');
@@ -899,7 +956,6 @@
       }
       document.getElementById('elicitation-chat').style.display = 'block';
       await performElicitationAction('Starting the specification workspace…', async () => {
-        if (!elicitationWorkflow.stages.length) await loadElicitationWorkflow();
         const body = {specification_id: specificationId, workflow_id: 'three-layer-study', model_profile_id: profileId, researcher_id: 'researcher'};
         const session = await request('/elicitation/sessions', {method:'POST', body:JSON.stringify(body)});
         elicitationSessionId = session.session_id;
@@ -925,7 +981,6 @@
     }
     async function resumeElicitation(sessionId) {
       await performElicitationAction('Restoring saved session…', async () => {
-        await loadElicitationWorkflow();
         const session = await request(`/elicitation/sessions/${encodeURIComponent(sessionId)}`);
         elicitationSessionId = session.session_id;
         document.getElementById('elicitation-chat').style.display = 'block';
@@ -936,11 +991,12 @@
       });
     }
     function stageDefinition(stageId) {
-      return (elicitationWorkflow.stages || []).find(stage => stage.id === stageId) || {id: stageId, title: stageId};
+      const stages = workflowStagesFor(elicitationSession);
+      return stages.find(stage => stage.id === stageId) || {id: stageId, title: stageId};
     }
     function renderStageRail(session) {
-      const workflowStages = elicitationWorkflow.stages.length
-        ? elicitationWorkflow.stages
+      const workflowStages = workflowStagesFor(session).length
+        ? workflowStagesFor(session)
         : Object.keys(session.stages || {}).map(id => ({id, title: id}));
       const approved = workflowStages.filter(stage => (session.stages[stage.id] || {}).status === 'approved').length;
       document.getElementById('elicitation-progress').textContent = `${approved} / ${workflowStages.length}`;
@@ -985,14 +1041,64 @@
         document.getElementById('stage-history-status').textContent = `${progress.status.replaceAll('_', ' ')} · ${progress.turn_count || 0} clarification turns used${progress.accepted_revision ? ` · accepted revision ${progress.accepted_revision}` : ''}`;
         document.getElementById('stage-history-summary').textContent = progress.accepted_summary || 'Viewing this stage does not reopen it or change your active work.';
         const transcript = document.getElementById('stage-history-transcript');
-        renderConversationTurns(transcript, (session.turns || []).filter(turn => turn.stage_id === stageId));
+        renderConversationTurns(
+          transcript,
+          (session.turns || []).filter(turn => turn.stage_id === stageId),
+          (session.mode_changes || []).filter(change => change && change.stage_id === stageId)
+        );
       }
       renderStageRail(session);
       toggleStageRail(false);
     }
-    function renderConversationTurns(transcript, turns) {
+    // A change of mode belongs among the turns of the stage it happened in:
+    // after every turn whose created_at is not later than its at, and before
+    // the first that is later. A turn with no created_at (a view from an older
+    // server) predates every change. Both are ISO-8601 strings the service
+    // writes, so they compare as strings, and changes of one stage keep their
+    // recorded order.
+    function modeChangesByTurnIndex(turns, changes) {
+      const grouped = new Map();
+      for (const change of changes) {
+        const at = change.at == null ? '' : String(change.at);
+        let index = 0;
+        for (const turn of turns) {
+          const created = turn && turn.created_at != null ? String(turn.created_at) : null;
+          if (created === null || created <= at) index += 1;
+        }
+        if (!grouped.has(index)) grouped.set(index, []);
+        grouped.get(index).push(change);
+      }
+      return grouped;
+    }
+    function renderModeChangeLine(change) {
+      const line = document.createElement('div');
+      line.className = 'transcript-line transcript-mode-change';
+      const content = document.createElement('div');
+      const label = document.createElement('div');
+      label.className = 'transcript-speaker';
+      label.textContent = 'Mode';
+      const bubble = document.createElement('div');
+      bubble.className = 'transcript-bubble';
+      // Every value is text: an agent id, a requester and a timestamp arrive in
+      // the session view and must never be read as markup.
+      const direction = change.to === 'agent' ? 'agent mode' : 'guided mode';
+      const agent = change.agent_id == null ? '' : String(change.agent_id);
+      const requestedBy = change.requested_by == null ? '' : String(change.requested_by);
+      const at = change.at == null ? '' : String(change.at);
+      bubble.textContent = `Changed to ${direction}${agent ? ` · agent ${agent}` : ''} · requested by ${requestedBy} · ${at}`;
+      content.appendChild(label);
+      content.appendChild(bubble);
+      line.appendChild(content);
+      return line;
+    }
+    function renderConversationTurns(transcript, turns, modeChanges = []) {
       transcript.replaceChildren();
-      for (const turn of turns) {
+      const shownTurns = turns || [];
+      const changes = (modeChanges || []).filter(change => change && typeof change === 'object');
+      const byIndex = modeChangesByTurnIndex(shownTurns, changes);
+      const appendChange = change => transcript.appendChild(renderModeChangeLine(change));
+      shownTurns.forEach((turn, index) => {
+        (byIndex.get(index) || []).forEach(appendChange);
         const messages = [];
         if (typeof turn.question === 'string' && turn.question.trim()) {
           messages.push(['Assistant', turn.question]);
@@ -1014,7 +1120,11 @@
           bubble.textContent = text;
           const meta = document.createElement('div');
           meta.className = 'transcript-meta';
-          meta.textContent = `${speaker === 'You' && turn.response_mode ? turn.response_mode.replaceAll('_', ' ') + ' · ' : ''}turn ${turn.id}`;
+          // An agent-recorded statement is still the researcher's words, so the
+          // speaker stays "You"; the recorder's id is the fact that the agent,
+          // not the researcher, wrote the turn into the session.
+          const recorder = speaker === 'You' && turn.recorded_by ? String(turn.recorded_by) : '';
+          meta.textContent = `${speaker === 'You' && turn.response_mode ? turn.response_mode.replaceAll('_', ' ') + ' · ' : ''}turn ${turn.id}${recorder ? ` · recorded by ${recorder}` : ''}`;
           content.appendChild(label);
           content.appendChild(bubble);
           content.appendChild(meta);
@@ -1022,7 +1132,8 @@
           line.appendChild(content);
           transcript.appendChild(line);
         }
-      }
+      });
+      (byIndex.get(shownTurns.length) || []).forEach(appendChange);
     }
     function renderAllowedActions(allowedActions) {
       Object.values(actionIds).forEach(id => {
@@ -1044,6 +1155,17 @@
       if (primaryAction && actionIds[primaryAction]) document.getElementById(actionIds[primaryAction]).classList.add('primary');
       document.getElementById('elicitation-status-hint').textContent = actionHints[primaryAction || allowed[0]] || 'The session is ready.';
       document.getElementById('elicitation-composer').disabled = !allowed.includes('submit_message');
+    }
+    function renderModeActions(session) {
+      // The service, not the portal, decides who may change the mode; the
+      // portal offers the change on any open session and follows the view's
+      // own mode, the same mode the header chip reads.
+      const open = session.status !== 'completed' && session.status !== 'cancelled';
+      const agentMode = session.mode === 'agent';
+      const agentButton = document.getElementById('mode-agent-btn');
+      const guidedButton = document.getElementById('mode-guided-btn');
+      if (agentButton) agentButton.classList.toggle('action-visible', open && !agentMode);
+      if (guidedButton) guidedButton.classList.toggle('action-visible', open && agentMode);
     }
     function renderCompletedState(session) {
       const completed = session.status === 'completed';
@@ -1069,6 +1191,32 @@
         ? `Remaining simulation decisions: ${remainingDecisions.join(', ')}`
         : 'All required simulation decisions are covered.';
     }
+    // A workflow reply changes only what the held definition supplies: the rail,
+    // the active stage's titles, a shown history stage's title and, for a pending
+    // preview, which owned files the editor offers. It must not rebuild the
+    // stage view: doing so reloaded draft-editor-content and erased unsaved YAML
+    // when the reply for the session's recorded version arrived late (Issue
+    // #234). A file already on show keeps its text and its place.
+    function refreshElicitationFromWorkflow(session) {
+      const stage = stageDefinition(session.current_stage);
+      document.getElementById('workspace-stage-summary').textContent = stage.title;
+      document.getElementById('current-stage-title').textContent = stage.title;
+      if (viewedElicitationStage && viewedElicitationStage !== session.current_stage) {
+        document.getElementById('stage-history-title').textContent = stageDefinition(viewedElicitationStage).title;
+      }
+      renderStageRail(session);
+      if (!session.pending_preview) return;
+      elicitationPreview = session.pending_preview;
+      const files = document.getElementById('draft-editor-file');
+      const shown = files.value;
+      if (shown && Array.from(files.options).some(option => option.value === shown)) return;
+      files.replaceChildren();
+      Object.keys(elicitationPreview.yaml_files || {}).filter(name => (stage.owned_paths || []).includes('/' + name.replace(/\.yaml$/, ''))).forEach(name => {
+        const option = document.createElement('option'); option.value = name; option.textContent = name; files.appendChild(option);
+      });
+      document.getElementById('draft-editor').hidden = !files.options.length;
+      if (files.options.length) loadDraftEditorFile();
+    }
     function renderElicitation(session) {
       elicitationSession = session;
       viewedElicitationStage = session.current_stage;
@@ -1083,14 +1231,28 @@
       document.getElementById('workspace-stage-summary').textContent = stage.title;
       document.getElementById('workspace-model-profile').textContent = session.model_profile_id;
       document.getElementById('workspace-version').textContent = session.base_specification_version;
+      // A view with no mode key predates agent mode and is a guided session.
+      const agentMode = session.mode === 'agent';
+      document.getElementById('workspace-session-mode').textContent = agentMode
+        ? `Agent${session.agent_id ? ` · ${session.agent_id}` : ''}`
+        : 'Guided';
       document.getElementById('workspace-session-status').textContent = session.status.replaceAll('_', ' ');
+      const proposerLine = document.getElementById('review-proposer');
+      if (proposerLine) {
+        proposerLine.hidden = !session.pending_proposed_by;
+        proposerLine.textContent = session.pending_proposed_by ? `Proposed by ${session.pending_proposed_by}` : '';
+      }
       document.getElementById('current-stage-kicker').textContent = `Current stage · ${session.current_stage}`;
       document.getElementById('current-stage-title').textContent = stage.title;
       document.getElementById('elicitation-question').textContent = session.current_question || 'No further question is required for this stage.';
       renderStageRail(session);
       renderAllowedActions(session.allowed_actions);
+      renderModeActions(session);
       renderClarificationProgress(session);
       renderCompletedState(session);
+      // The rail and titles above used the definition only when it matched the
+      // shown session's own version; fetch that version when it does not.
+      ensureElicitationWorkflow(session);
 
       const suggestions = document.getElementById('elicitation-suggestions');
       suggestions.innerHTML = '';
@@ -1126,8 +1288,9 @@
 
       const transcript = document.getElementById('elicitation-transcript');
       const currentTurns = (session.turns || []).filter(turn => turn.stage_id === session.current_stage);
-      renderConversationTurns(transcript, currentTurns);
-      if (!currentTurns.length) transcript.innerHTML = '<div class="transcript-empty">This stage begins with the assistant question below.</div>';
+      const currentChanges = (session.mode_changes || []).filter(change => change && change.stage_id === session.current_stage);
+      renderConversationTurns(transcript, currentTurns, currentChanges);
+      if (!currentTurns.length && !currentChanges.length) transcript.innerHTML = '<div class="transcript-empty">This stage begins with the assistant question below.</div>';
 
       const diagnostics = session.last_assistant_attempts || [];
       document.getElementById('elicitation-diagnostics-content').textContent = diagnostics.length ? JSON.stringify(diagnostics, null, 2) : 'No model repairs were needed for the latest action.';
@@ -1167,6 +1330,14 @@
         document.getElementById('elicitation-preview-tab').hidden = true;
         document.getElementById('intent-findings').hidden = true;
         refreshIntentBadge();
+      }
+      // The Code tab belongs to agent sessions. A guided view never shows it,
+      // and moving from an agent view to a guided one must not leave it
+      // selected.
+      const codeTab = Array.from(document.querySelectorAll('.review-tab')).find(button => button.dataset.reviewTab === 'code');
+      if (codeTab) {
+        codeTab.hidden = !agentMode;
+        if (!agentMode && codeTab.classList.contains('active')) showElicitationTab('diff');
       }
     }
     async function elicitationRequestTimeout(profileId = elicitationSession.model_profile_id) {
@@ -1215,11 +1386,19 @@
     }
     async function approveElicitation() {
       if (!requireElicitationSession()) return;
+      // An agent session, and a session that has been in agent mode, accepts
+      // approval only from its own researcher_id; a guided session that never
+      // changed mode keeps naming the local researcher, as it always has.
+      const wasAgent = elicitationSession.mode === 'agent'
+        || (Array.isArray(elicitationSession.mode_changes) && elicitationSession.mode_changes.length > 0);
+      const approvedBy = wasAgent && elicitationSession.researcher_id
+        ? elicitationSession.researcher_id
+        : 'researcher';
       // Carry whatever the researcher ticked in the Intent tab. The service
       // refuses the approval if a contradiction is still unacknowledged, so
       // this is the only way past that gate -- and it takes a deliberate act.
       const mutate = prepareElicitationMutation('approve', {
-        approved_by: 'researcher',
+        approved_by: approvedBy,
         acknowledged_findings: acknowledgedIntentFindings()
       });
       await performElicitationAction('Recording explicit stage approval…', async () => {
@@ -1248,6 +1427,37 @@
         const session = await mutate();
         renderElicitation(session);
         document.getElementById('elicitation-composer').focus();
+      });
+    }
+    async function continueInAgentMode() {
+      if (!requireElicitationSession()) return;
+      const answer = prompt('Agent id to continue this session in agent mode:', '');
+      const agentId = answer == null ? '' : String(answer).trim();
+      if (!agentId) return;
+      // The service validates the agent id with start_elicitation's own rules;
+      // the portal adds none of its own and sends what the researcher typed.
+      const mutate = prepareElicitationMutation('mode', {
+        mode: 'agent',
+        requested_by: elicitationSession.researcher_id,
+        agent_id: agentId
+      });
+      await performElicitationAction('Continuing the session in agent mode…', async () => {
+        const session = await mutate();
+        renderElicitation(session);
+      });
+    }
+    async function returnToGuided() {
+      if (!requireElicitationSession()) return;
+      if (!confirm('Return this session to guided mode? This clears the pending review, the agent can no longer record statements or propose edits, and it stays one session.')) return;
+      // Returning writes no agent id: the service clears it and this session
+      // keeps its record, its researcher and its stage.
+      const mutate = prepareElicitationMutation('mode', {
+        mode: 'guided',
+        requested_by: elicitationSession.researcher_id
+      });
+      await performElicitationAction('Returning the session to guided mode…', async () => {
+        const session = await mutate();
+        renderElicitation(session);
       });
     }
     async function reopenElicitation(requestedStageId = null) {
@@ -1367,6 +1577,41 @@
       badge.hidden = !blocking;
       badge.textContent = blocking ? ` ${blocking}` : '';
     }
+    // The Code tab is plain text. Everything here is agent-supplied, so it is
+    // assembled as one string and written with textContent: no entry, module
+    // name, module source or diff can become markup on the page.
+    function elicitationCodeText(preview) {
+      const lines = [];
+      const declarations = (preview && preview.declarations) || [];
+      declarations.forEach(item => {
+        const declaration = item || {};
+        const moduleName = declaration.module == null ? '' : String(declaration.module);
+        const entryText = JSON.stringify(declaration.entry, null, 2);
+        lines.push(`Module ${moduleName}`);
+        lines.push('');
+        lines.push('Declaration:');
+        lines.push(entryText === undefined ? String(declaration.entry) : entryText);
+        lines.push('');
+        if (declaration.module_text == null) {
+          lines.push(`Module code for ${moduleName || 'this declaration'} was not found.`);
+        } else {
+          lines.push(`Code in ${moduleName || 'this module'}:`);
+          lines.push(String(declaration.module_text));
+        }
+        lines.push('');
+      });
+      const codeDiffs = Object.entries((preview && preview.diffs) || {})
+        .filter(([name]) => name.startsWith('code/'));
+      codeDiffs.forEach(([name, diff]) => {
+        lines.push(`Diff ${name}`);
+        lines.push(String(diff));
+        lines.push('');
+      });
+      if (!declarations.length && !codeDiffs.length) {
+        return 'This proposal carries no package code.';
+      }
+      return lines.join('\n');
+    }
     function showElicitationTab(tab) {
       document.querySelectorAll('.review-tab').forEach(button => {
         const active = button.dataset.reviewTab === tab;
@@ -1380,7 +1625,8 @@
       findings.hidden = tab !== 'intent';
       target.hidden = tab === 'intent';
       if (tab === 'intent') { renderIntentFindings(); return; }
-      if (tab === 'diff') target.textContent = Object.entries(elicitationPreview.diffs || {}).map(([name, diff]) => `--- ${name}\n${diff}`).join('\n\n') || 'No YAML changes in this stage.';
+      if (tab === 'code') target.textContent = elicitationCodeText(elicitationPreview);
+      else if (tab === 'diff') target.textContent = Object.entries(elicitationPreview.diffs || {}).map(([name, diff]) => `--- ${name}\n${diff}`).join('\n\n') || 'No YAML changes in this stage.';
       else if (tab === 'full') target.textContent = Object.entries(elicitationPreview.yaml_files || {}).map(([name, text]) => `# ${name}\n${text}`).join('\n');
       else if (tab === 'validation') {
         const compileErrors = (elicitationPreview.validation && elicitationPreview.validation.compile_errors) || [];
@@ -1405,12 +1651,16 @@
           invalidations: elicitationPreview.invalidations || []
         }, null, 2);
       }
-      else target.textContent = JSON.stringify({
-        evidence: elicitationPreview.evidence || [],
-        assumptions: elicitationPreview.assumptions || [],
-        unresolved_questions: elicitationPreview.unresolved_questions || [],
-        checklist_changes: elicitationPreview.checklist_changes || []
-      }, null, 2);
+      else {
+        const evidence = {};
+        const proposer = elicitationSession && elicitationSession.pending_proposed_by;
+        if (proposer) evidence.proposed_by = proposer;
+        evidence.evidence = elicitationPreview.evidence || [];
+        evidence.assumptions = elicitationPreview.assumptions || [];
+        evidence.unresolved_questions = elicitationPreview.unresolved_questions || [];
+        evidence.checklist_changes = elicitationPreview.checklist_changes || [];
+        target.textContent = JSON.stringify(evidence, null, 2);
+      }
     }
     // Was "Review patch": it GET a /draft endpoint that does not exist, so it
     // threw before reaching its own fallback and could only ever print "Not
@@ -1961,6 +2211,30 @@
         }
       } catch (e) { show('control-output', e.message); }
     }
+    // The run's estimated cost as the server summed it, and the warning that
+    // says the total is not complete. Both keys are returned together, or
+    // neither when the response carries no readable summary; the warning
+    // follows ``incomplete`` alone, never the counts.
+    function controlEstimatedCost(summary) {
+      if (summary === null || typeof summary !== 'object' || Array.isArray(summary)) return {};
+      const cost = {};
+      for (const key of ['total', 'priced_results', 'unpriced_results',
+        'discarded_priced', 'discarded_unpriced', 'discarded_unknown']) {
+        if (key in summary) cost[key] = summary[key];
+      }
+      if (summary.incomplete === false) return {estimated_cost: cost};
+      if (summary.incomplete !== true) {
+        return {estimated_cost: cost, estimated_cost_warning:
+          'The estimated cost total is shown, but the summary does not say whether the total is complete.'};
+      }
+      const unpriced = summary.unpriced_results ?? 0;
+      const discardedUnpriced = summary.discarded_unpriced ?? 0;
+      const discardedUnknown = summary.discarded_unknown ?? 0;
+      return {estimated_cost: cost, estimated_cost_warning:
+        `The estimated cost total is incomplete: ${unpriced} result${unpriced === 1 ? '' : 's'} unpriced, ` +
+        `${discardedUnpriced} discarded call${discardedUnpriced === 1 ? '' : 's'} unpriced and ` +
+        `${discardedUnknown} discarded call${discardedUnknown === 1 ? '' : 's'} of unknown cost.`};
+    }
     async function showRunControl() {
       const runId = controlledRun();
       if (!runId) return;
@@ -1985,6 +2259,7 @@
                 error: failed.error ?? undefined,
               }
             : 'The reason this run failed was not recorded.';
+        const cost = controlEstimatedCost(run.estimated_cost_summary);
         show('control-output', {
           run_id: run.id,
           status: run.status,
@@ -1993,6 +2268,8 @@
           actors: paused && paused.kind === 'output_invalid' ? paused.actors : undefined,
           phase: paused && paused.kind === 'output_invalid' ? paused.phase : undefined,
           failed_because: failedBecause,
+          estimated_cost: cost.estimated_cost,
+          estimated_cost_warning: cost.estimated_cost_warning,
           protocol_note: role === 'cell'
             ? `Protocol ${protocolTemplateId(run)} created this cell and did not start it. Running that protocol again with the same settings dispatches this cell.`
             : undefined,

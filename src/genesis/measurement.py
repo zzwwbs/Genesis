@@ -304,7 +304,13 @@ def _policy_state_reads(policy: Mapping[str, Any]) -> list[str]:
                     if isinstance(actor_record, str) and actor_record:
                         found.append(actor_record)
                     continue
-                found.append(str(selector).replace("${actor}", "actor"))
+                text = str(selector).replace("${actor}", "actor")
+                if text.split(".")[0] == "protocol":
+                    # ``protocol.phase`` is the scheduler's clock, not a state a
+                    # measurement process writes. Reading it as a read of a state
+                    # named ``protocol`` reported a leak that does not exist.
+                    continue
+                found.append(text)
     for conditions in _availability_conditions(policy):
         found.extend(_predicate_paths(conditions.get("predicate")))
     return found

@@ -39,7 +39,7 @@ SIGNAL, HINT, READING = 10, 1000, 100
 def _process(pid: str, phase: int, **extra: Any) -> dict[str, Any]:
     return {
         "id": pid,
-        "executor": {"mode": "deterministic"},
+        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
         "context_policy": "none",
         "trigger": {"type": "phase", "phase": phase},
         **extra,

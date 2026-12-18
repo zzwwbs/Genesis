@@ -131,6 +131,9 @@ COMPARISON_OPS: dict[str, Any] = {
     "lt": lambda a, b: _comparison("lt", a, b),
     "lte": lambda a, b: _comparison("lte", a, b),
 }
+DATASET_CONDITION_OPS: frozenset[str] = frozenset(
+    {"eq", "ne", "truthy", "falsy"} | set(COMPARISON_OPS)
+)
 
 
 # Columns the store writes around a row. A payload copy repeats the row's own

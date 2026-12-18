@@ -44,7 +44,11 @@ FULL_PAYLOAD = {
             "dependencies": {"after": [], "delay": {"rounds": 1}},
             "openness_rationale": "strategy form is focal",
             "closure_rationale": "a menu would remove the variation",
-            "executor": {"mode": "deterministic", "parameters": {"step": 1}},
+            "executor": {
+                "mode": "deterministic",
+                "parameters": {"step": 1},
+                "supplied_at_run_time": True,
+            },
             "context_policy": "public",
             "prompt_ref": None,
             "inputs": ["creator-strategy"],
@@ -83,7 +87,8 @@ FULL_PAYLOAD = {
         "mechanisms": [{"id": "platform-recommendation", "implements": "variation"}],
         "institutions": [{"id": "moderation-policy", "type": "rule_set"}],
         "initialization": {"mode": "researcher"},
-        "visibility": [{"id": "public", "allow": ["retained-strategy"]}],
+        # The id read tells base and alternative apart.
+        "visibility": [{"id": "public", "allow": ["retained-strategy", "condition.id"]}],
         "availability": [{"path": "retained-strategy", "available_when": {"after_round": 1}}],
         "updates": [{"state": "retained-strategy", "op": "set"}],
         "persistence": [{"object": "creator-strategy", "policy": "retain_with_lineage"}],

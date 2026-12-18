@@ -2290,7 +2290,7 @@ def _artifact_flow_package(tmp_path: Path, *, produce_history: bool) -> Path:
     processes = [
         {
             "id": "publish",
-            "executor": {"mode": "deterministic"},
+            "executor": {"mode": "deterministic", "supplied_at_run_time": True},
             "context_policy": "ctx",
             "trigger": {"phase": 0, "repeat": True},
             "inputs": ["history"],
@@ -2301,7 +2301,7 @@ def _artifact_flow_package(tmp_path: Path, *, produce_history: bool) -> Path:
         processes.append(
             {
                 "id": "record",
-                "executor": {"mode": "deterministic"},
+                "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                 "context_policy": "ctx",
                 "trigger": {"phase": 0, "repeat": True},
                 "outputs": [{"artifact_type": "history", "schema_ref": "s"}],
@@ -2355,7 +2355,7 @@ def test_an_input_naming_an_artifact_type_rather_than_its_id_is_accepted(tmp_pat
                 "processes": [
                     {
                         "id": "formulate",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "ctx",
                         "trigger": {"phase": 0, "repeat": True},
                         "inputs": ["creator-strategy"],
@@ -2382,7 +2382,7 @@ def test_a_state_nothing_writes_is_reported(tmp_path: Path) -> None:
                 "processes": [
                     {
                         "id": "act",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "ctx",
                         "trigger": {"phase": 0, "repeat": True},
                         "state_effects": [{"field": "written", "op": "append"}],
@@ -2413,7 +2413,7 @@ def test_a_state_with_initial_data_is_reported_as_fixed_not_unseeded(tmp_path: P
                 "processes": [
                     {
                         "id": "act",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "ctx",
                         "trigger": {"phase": 0, "repeat": True},
                         "state_effects": [{"field": "written", "op": "append"}],
@@ -2518,10 +2518,16 @@ def test_a_deterministic_process_that_declares_work_is_reported(tmp_path: Path) 
         },
         "inert-effects-study",
     )
-    warnings = _warnings_for(source, tmp_path / "build")
-    inert = [w for w in warnings if w.get("code") == "EXECUTOR_INERT"]
+    from genesis.compiler import StudyCompiler, ValidationIssue
+
+    # Refused, not merely warned: a run would settle nothing (finding BA).
+    with pytest.raises(ValidationIssue) as raised:
+        StudyCompiler(source).compile(tmp_path / "build")
+    inert = [issue for issue in raised.value.issues if issue.code == "EXECUTOR_INERT"]
     # Only the one that declares work it cannot do.
-    assert [w["path"] for w in inert] == ["openness.processes.settle.executor"]
+    assert len(inert) == 1
+    assert "settle" in inert[0].message
+    assert not any("watch" in issue.message for issue in raised.value.issues)
 
 
 def _actor_source_package(tmp_path: Path, source: str) -> Path:

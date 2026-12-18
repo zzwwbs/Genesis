@@ -40,7 +40,12 @@ def _workspace(tmp_path: Path, *, empirical: bool = False) -> Path:
             "processes": [
                 {
                     "id": "tick",
-                    "executor": {},
+                    # The tick reads its condition's id, so base and alt are two
+                    # studies rather than one run twice.
+                    "executor": {
+                        "parameters": {"reads_condition": ["condition.id"]},
+                        "supplied_at_run_time": True,
+                    },
                     "context_policy": "public",
                     "state_effects": [{"field": "counter", "op": "set"}],
                 }
@@ -76,6 +81,12 @@ def _workspace(tmp_path: Path, *, empirical: bool = False) -> Path:
     return workspace
 
 
+# Every study here marks tick supplied_at_run_time, so a run supplies it (issue
+# #293). It returns what the build's inert executor returned, so each run is
+# the one it was. A replay is not refused, so only its source needs it.
+TICK_SUPPLIED = {"tick": lambda _invocation: {}}
+
+
 @pytest.fixture
 def service(tmp_path: Path) -> GenesisService:
     genesis = GenesisService(_workspace(tmp_path))
@@ -92,7 +103,7 @@ def test_by_default_one_draw_of_one_world_per_condition(service: GenesisService)
 
 
 def test_the_run_sets_the_number_of_draws_not_the_package(service: GenesisService) -> None:
-    result = service.execute_protocol("exp", replications=3)
+    result = service.execute_protocol("exp", replications=3, executor_overrides=TICK_SUPPLIED)
     assert len(result["runs"]) == 6  # 2 conditions x 3 draws
     assert {service.get_run(r)["manifest"]["replication"] for r in result["runs"]} == {1, 2, 3}
 
@@ -101,8 +112,8 @@ def test_a_study_can_be_extended_with_more_draws_against_the_same_build(
     service: GenesisService,
 ) -> None:
     """Adding draws later must not require editing the specification."""
-    first = service.execute_protocol("exp", replications=1)
-    second = service.execute_protocol("exp", replications=3)
+    first = service.execute_protocol("exp", replications=1, executor_overrides=TICK_SUPPLIED)
+    second = service.execute_protocol("exp", replications=3, executor_overrides=TICK_SUPPLIED)
     assert set(first["runs"]) < set(second["runs"])
     builds = {service.get_run(r)["manifest"]["build_hash"] for r in second["runs"]}
     assert len(builds) == 1
@@ -157,6 +168,7 @@ def test_each_world_is_its_own_experiment_so_its_draws_differ(
         "exp",
         replications=1,
         initializations=["data/world-a.json", "data/world-b.json"],
+        executor_overrides=TICK_SUPPLIED,
     )
     assert len(result["runs"]) == 4  # 2 worlds x 2 conditions
     experiments = {
@@ -173,7 +185,9 @@ def test_each_world_is_its_own_experiment_so_its_draws_differ(
 
 def test_a_world_seeds_the_population_it_names(empirical: GenesisService) -> None:
     empirical.execute_protocol(
-        "exp", initializations=[{"id": "w-b", "data_source": "data/world-b.json"}]
+        "exp",
+        initializations=[{"id": "w-b", "data_source": "data/world-b.json"}],
+        executor_overrides=TICK_SUPPLIED,
     )
     history = empirical.persistence.list_state_history("exp-w-b-base-1")
     seeded = history[0][1]["population"]
@@ -393,7 +407,7 @@ def test_a_run_cut_short_by_its_cap_still_reads_as_completed(tmp_path: Path) -> 
 def test_a_run_that_reached_its_own_termination_carries_no_such_mark(
     service: GenesisService,
 ) -> None:
-    result = service.execute_protocol("exp")
+    result = service.execute_protocol("exp", executor_overrides=TICK_SUPPLIED)
     run = service.get_run(result["runs"][0])
     assert run["status"] == "completed"
     assert all("stopped_by" not in entry for entry in run.get("executions", []))
@@ -459,9 +473,13 @@ def test_the_manifest_states_the_cap_including_when_there_is_none(
 ) -> None:
     """Stated, not implied by absence: a reader must not have to guess whether
     an old manifest predates the field or the run simply had no cap."""
-    capped = service.execute_protocol("exp", max_events=7, only_conditions=["base"])
+    capped = service.execute_protocol(
+        "exp", max_events=7, only_conditions=["base"], executor_overrides=TICK_SUPPLIED
+    )
     assert service.get_run(capped["runs"][0])["manifest"]["realisation"]["max_events"] == 7
-    plain = service.execute_protocol("exp", only_conditions=["alt"])
+    plain = service.execute_protocol(
+        "exp", only_conditions=["alt"], executor_overrides=TICK_SUPPLIED
+    )
     realisation = service.get_run(plain["runs"][0])["manifest"]["realisation"]
     assert realisation["max_events"] is None
     assert realisation["initialization"] is None
@@ -473,7 +491,9 @@ def test_the_manifest_records_the_world_the_run_was_actually_seeded_from(
 ) -> None:
     """data_provenance held the package's declaration, so a reader could not
     tell which population produced these numbers."""
-    result = empirical.execute_protocol("exp", initializations=["data/world-b.json"])
+    result = empirical.execute_protocol(
+        "exp", initializations=["data/world-b.json"], executor_overrides=TICK_SUPPLIED
+    )
     manifest = empirical.get_run(result["runs"][0])["manifest"]
     assert manifest["realisation"]["initialization"]["data_source"] == "data/world-b.json"
     provenance = manifest["data_provenance"]
@@ -537,7 +557,9 @@ def test_two_worlds_are_not_the_same_effective_configuration(
     from genesis.execution_manifest import scientific_config_digest
 
     result = empirical.execute_protocol(
-        "exp", initializations=["data/world-a.json", "data/world-b.json"]
+        "exp",
+        initializations=["data/world-a.json", "data/world-b.json"],
+        executor_overrides=TICK_SUPPLIED,
     )
     digests = {
         scientific_config_digest(empirical.get_run(run)["manifest"]["execution"])
@@ -549,7 +571,9 @@ def test_two_worlds_are_not_the_same_effective_configuration(
 
 def test_a_run_choosing_neither_keeps_the_digest_it_had_before(service: GenesisService) -> None:
     """Same back-compatibility contract as executor_code_digest."""
-    result = service.execute_protocol("exp", only_conditions=["base"])
+    result = service.execute_protocol(
+        "exp", only_conditions=["base"], executor_overrides=TICK_SUPPLIED
+    )
     execution = service.get_run(result["runs"][0])["manifest"]["execution"]
     assert "max_events" not in execution
     assert "initialization_digest" not in execution
@@ -582,7 +606,7 @@ def _repeating_study(workspace: Path, rounds: int) -> GenesisService:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "trigger": {"phase": 0, "repeat": True},
                         "state_effects": [{"field": "counter", "op": "increment"}],
@@ -612,7 +636,9 @@ def _capped_run(tmp_path: Path, rounds: int, cap: int | None) -> tuple[int, list
     """Run that study under a cap; report how far it got and what was recorded."""
     service = _repeating_study(tmp_path / f"cap-{rounds}-{cap}", rounds)
     try:
-        run_id = service.execute_protocol("e", max_events=cap)["runs"][0]
+        run_id = service.execute_protocol("e", max_events=cap, executor_overrides=TICK_SUPPLIED)[
+            "runs"
+        ][0]
         run = service.get_run(run_id)
         marks = [e.get("stopped_by") for e in run.get("executions", []) if e.get("stopped_by")]
         return len(service.trace_run(run_id)), marks
@@ -624,7 +650,9 @@ def _truncated_run(tmp_path: Path) -> tuple[GenesisService, str]:
     """A genuinely cut-short run, with its service left open for inspection."""
     natural, _ = _capped_run(tmp_path, rounds=3, cap=None)
     service = _repeating_study(tmp_path / "truncated", 3)
-    run_id = service.execute_protocol("e", max_events=natural - 1)["runs"][0]
+    run_id = service.execute_protocol(
+        "e", max_events=natural - 1, executor_overrides=TICK_SUPPLIED
+    )["runs"][0]
     return service, run_id
 
 
@@ -744,11 +772,13 @@ def test_a_run_created_directly_cannot_smuggle_a_world_in(
         }
     )
     with pytest.raises(ValueError, match="RUN_INITIALIZATION"):
-        empirical.execute_run("smuggled")
+        empirical.execute_run("smuggled", executor_overrides=TICK_SUPPLIED)
 
 
 def test_the_build_s_own_asset_is_still_accepted(empirical: GenesisService) -> None:
-    result = empirical.execute_protocol("exp", initializations=["data/world-b.json"])
+    result = empirical.execute_protocol(
+        "exp", initializations=["data/world-b.json"], executor_overrides=TICK_SUPPLIED
+    )
     history = empirical.persistence.list_state_history(result["runs"][0])
     assert history[0][1]["population"]["rows"][0]["seed"] == 2
 
@@ -869,6 +899,6 @@ def test_a_legacy_build_is_refused_on_the_direct_run_path_too(service: GenesisSe
     legacy = _legacy_build(service, budgets={"max_events": 1})
     service.create_run({"id": "direct", "study_id": "exec-study", "build": str(legacy)})
     with pytest.raises(ValueError, match="which the run now decides"):
-        service.execute_run("direct")
+        service.execute_run("direct", executor_overrides=TICK_SUPPLIED)
     # And refused before the transition, so the run is left runnable.
     assert service.get_run("direct")["status"] == "created"

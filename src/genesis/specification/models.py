@@ -19,7 +19,9 @@ from pydantic import (
     model_validator,
 )
 
-StableId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")]
+STABLE_ID_PATTERN = r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+
+StableId = Annotated[str, StringConstraints(pattern=STABLE_ID_PATTERN)]
 SemVer = Annotated[
     str,
     StringConstraints(pattern=r"^(?:0|[1-9][0-9]*)\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?$"),
@@ -143,10 +145,24 @@ class ExecutorBinding(StrictModel):
         "computational",
         "extension",
         "recorded_artifact",
+        "operations",
     ] = "deterministic"
     model_profile: StableId | None = None
     extension_ref: StableId | None = None
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # The author's statement that the run supplies this executor through
+    # ``executor_overrides``, so a deterministic process that declares outputs
+    # or state effects may compile. Accepted on ``deterministic`` only; compile
+    # refuses it elsewhere. Left out of the dump unless true, so an unmarked
+    # package hashes as it did before the field existed.
+    supplied_at_run_time: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unmarked_supplied_at_run_time(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("supplied_at_run_time"):
+            data.pop("supplied_at_run_time", None)
+        return data
 
     @model_validator(mode="after")
     def required_binding(self) -> ExecutorBinding:
@@ -442,8 +458,21 @@ class StateSpec(StrictModel):
     value_type: str = "object"
     initial: Any | None = None
     persistence: str | None = None
+    # Opt-in: the state holds a value for each phase or day. Compile refuses an
+    # allow that hands such a state whole to actors, because nothing in its
+    # value tells a timeline from a lookup table.
+    indexed_by: Literal["phase", "day"] | None = None
     origin: OriginMetadata | None = None
     approval: ApprovalMetadata | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_marking(self, handler: Any) -> Any:
+        # Left out when unset, so no unmarked package's canonical form -- and so
+        # its build hash -- moves.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("indexed_by") is None:
+            data.pop("indexed_by", None)
+        return data
 
 
 def _without_empty_provenance(data: Any) -> Any:
@@ -497,14 +526,21 @@ class VisibilitySpec(StrictModel):
     # policy can hand over part of a record (an article without its author's
     # private strategy text) rather than all or none of it.
     project: dict[str, Any] = Field(default_factory=dict)
+    # Per allowed path: the researcher's reason for handing the whole view over.
+    # The recorded decision accepts a time-indexed state's ungated allow, and is
+    # what silences the CONTEXT_UNBOUNDED warning for that path.
+    whole_view: dict[str, str] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_undeclared_projection(self, handler: Any) -> Any:
         # Left out when empty, so a policy without projections serializes -- and
         # hashes -- exactly as it did before the field existed.
         data = handler(self)
-        if isinstance(data, dict) and not data.get("project"):
-            data.pop("project", None)
+        if isinstance(data, dict):
+            if not data.get("project"):
+                data.pop("project", None)
+            if not data.get("whole_view"):
+                data.pop("whole_view", None)
         return data
 
 

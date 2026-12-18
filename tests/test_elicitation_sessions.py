@@ -162,7 +162,8 @@ def test_base_version_and_metadata_are_pinned(
     session = _start(engine, spec_id="v-study", base_version=3)
     assert session.base_specification_version == 3
     assert session.workflow_id == "three-layer-study"
-    assert session.workflow_version == "1.0"
+    # Issue #181: the shipped three-layer-study is 2.0, so a new session records 2.0.
+    assert session.workflow_version == "2.0"
     assert session.researcher_id == "researcher"
     assert session.model_profile_id == "assistant"
 

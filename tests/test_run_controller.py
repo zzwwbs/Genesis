@@ -232,7 +232,7 @@ def test_service_level_cancellation_stops_active_run(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                         "trigger": {"type": "phase", "phase": 0, "repeat": True},

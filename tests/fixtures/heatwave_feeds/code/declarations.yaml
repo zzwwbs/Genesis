@@ -1,0 +1,14 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+functions:
+  - id: feeds-union
+    module: feeds
+    function: union
+    assumption: The union of the followed posts and the new top-3 reposted posts is study code.
+    rationale: No admitted operation merges two collections or joins ranked keys back to full post records.
+    draws_random: false
+    reads:
+      artifacts: [followed-items, top-repost-items]
+      states: [posts]
+    writes:
+      artifacts: [home-feed]

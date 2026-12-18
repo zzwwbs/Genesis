@@ -25,7 +25,9 @@ GUARD = "if __name__ == '__main__'"
 
 
 def _workspace(tmp_path: Path) -> Path:
-    workspace = _setup(tmp_path)
+    # Process workers cannot carry executor_overrides, so tick is the
+    # unmarked variant (issue #293).
+    workspace = _setup(tmp_path, process_workers=True)
     service = GenesisService(workspace)
     try:
         service.create_run(

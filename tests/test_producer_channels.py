@@ -54,7 +54,7 @@ def _codes(tmp_path: Path, producer: dict[str, Any], name: str) -> list[str]:
 def test_the_ordinary_outputs_channel_still_counts(tmp_path: Path) -> None:
     producer = {
         "id": "write",
-        "executor": {"mode": "deterministic"},
+        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
         "context_policy": "p",
         "trigger": {"type": "phase", "phase": 0},
         "outputs": [{"artifact_type": "report", "schema_ref": "report"}],
@@ -107,7 +107,7 @@ def test_an_input_matched_only_by_type_is_flagged(tmp_path: Path) -> None:
                 "processes": [
                     {
                         "id": "write",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "p",
                         "trigger": {"type": "phase", "phase": 0},
                         "outputs": [{"artifact_type": "document", "schema_ref": "document"}],

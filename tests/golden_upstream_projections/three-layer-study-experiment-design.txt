@@ -1,0 +1,276 @@
+### study
+schema_version: '1.0'
+study_id: owned-factors
+extensions: {}
+title: Heatwave information spread
+description: A four-day heatwave in which two official accounts and eight users act
+  once per day; the warning reaches the official accounts from day 1 (early) or day
+  3 (late).
+owners:
+- researcher
+source_citations: []
+artifact_refs: []
+package_compatibility: null
+origin: null
+approval: null
+
+### openness
+schema_version: '1.0'
+study_id: owned-factors
+extensions: {}
+processes:
+- id: agency-post
+  name: null
+  actors:
+  - weather-agency
+  - news-outlet
+  trigger:
+    phase: 1
+    repeat: true
+  dependencies: {}
+  openness_rationale: What each official account says is generated from that day's
+    conditions.
+  closure_rationale: The official accounts and the warning rule are fixed by the design.
+  executor:
+    mode: generative
+    model_profile: heatwave-model
+    extension_ref: null
+    parameters:
+      temperature: 0.7
+  context_policy: official-context
+  prompt_ref: agency-post
+  inputs: []
+  outputs:
+  - artifact_type: post-record
+    schema_ref: post-record
+  state_effects:
+  - field: posts
+    op: append
+    from: post-record
+  trace_policy:
+    record_context: true
+    record_raw_response: true
+    retention: null
+  retry_policy: {}
+  terminal_skip: false
+  measurement: false
+  origin: null
+  approval: null
+- id: user-act
+  name: null
+  actors:
+    ids: null
+    source: users
+    id_field: id
+    fan_out: true
+  trigger:
+    phase: 1
+    repeat: true
+  dependencies:
+    after:
+    - agency-post
+  openness_rationale: How each user reacts to the day's feed is generated, not fixed.
+  closure_rationale: The feed scope and the one-action-per-day rule are fixed by the
+    design.
+  executor:
+    mode: generative
+    model_profile: heatwave-model
+    extension_ref: null
+    parameters:
+      temperature: 0.7
+  context_policy: user-feed
+  prompt_ref: user-act
+  inputs:
+  - post-record
+  outputs:
+  - artifact_type: post-record
+    schema_ref: post-record
+  state_effects:
+  - field: posts
+    op: append
+    from: post-record
+  - field: repost-counts
+    op: append
+    from: post-record.repost_delta
+  - field: concern
+    op: put
+    from: post-record.concern
+    key: actor
+  trace_policy:
+    record_context: true
+    record_raw_response: true
+    retention: null
+  retry_policy: {}
+  terminal_skip: false
+  measurement: false
+  information_timing:
+    mode: simultaneous
+    order: listed
+  origin: null
+  approval: null
+
+### theory
+schema_version: '1.0'
+study_id: owned-factors
+extensions: {}
+theory_family: exploratory
+constructs: []
+process_mappings:
+- process: agency-post
+  theory_function: information-seeding
+- process: user-act
+  theory_function: exposure-and-response
+relations: []
+feedback: []
+delays: []
+observables:
+- id: repost-rate
+  definition: Reposts plus quotes of official posts per day by condition.
+- id: mean-concern
+  definition: Mean reported concern per day by condition.
+
+### domain
+schema_version: '1.0'
+study_id: owned-factors
+extensions: {}
+actors:
+- id: official-account
+  theory_role: information source
+  description: null
+  origin: null
+  approval: null
+- id: user
+  theory_role: audience member
+  description: null
+  origin: null
+  approval: null
+attributes: []
+states:
+- id: users
+  value_type: array
+  initial:
+  - id: u1
+    persona: older person
+    trust: high
+    follows:
+    - weather-agency
+    - news-outlet
+  - id: u2
+    persona: outdoor worker
+    trust: low
+    follows:
+    - news-outlet
+  - id: u3
+    persona: parent
+    trust: high
+    follows:
+    - weather-agency
+  - id: u4
+    persona: young city-dweller
+    trust: low
+    follows: []
+  - id: u5
+    persona: rural resident
+    trust: high
+    follows:
+    - weather-agency
+    - news-outlet
+  - id: u6
+    persona: student
+    trust: low
+    follows:
+    - news-outlet
+  - id: u7
+    persona: nurse
+    trust: high
+    follows:
+    - weather-agency
+    - news-outlet
+  - id: u8
+    persona: commuter
+    trust: low
+    follows: []
+  persistence: null
+  origin: null
+  approval: null
+- id: posts
+  value_type: array
+  initial: []
+  persistence: null
+  origin: null
+  approval: null
+- id: repost-counts
+  value_type: array
+  initial: []
+  persistence: null
+  origin: null
+  approval: null
+- id: concern
+  value_type: object
+  initial: {}
+  persistence: null
+  origin: null
+  approval: null
+artifacts:
+- id: post-record
+  artifact_type: post-record
+  schema_ref: post-record
+  owner: user
+  visibility: null
+  lifecycle_scope: null
+  origin: null
+  approval: null
+mechanisms: []
+institutions: []
+initialization:
+  mode: researcher
+  data_source: null
+  state_field: null
+  origin: null
+visibility:
+- id: official-context
+  allow:
+  - condition.factors.warning-timing
+  redact: []
+  scope: {}
+  cardinality: {}
+  aggregate: {}
+  available_when:
+    condition.factors.warning-timing:
+      any:
+      - path: condition.factors.warning-timing
+        op: eq
+        value: early
+      - all:
+        - path: condition.factors.warning-timing
+          op: eq
+          value: late
+        - path: protocol.phase
+          op: gte
+          value: 3
+- id: user-feed
+  allow:
+  - posts
+  - users
+  redact: []
+  scope:
+    posts:
+      field: author
+      in:
+      - actor_record: state.users
+        list: follows
+  cardinality: {}
+  aggregate: {}
+  available_when: {}
+availability: []
+updates:
+- state: posts
+  op: append
+  declared_by: user-act
+- state: repost-counts
+  op: append
+  declared_by: user-act
+- state: concern
+  op: put
+  declared_by: user-act
+persistence: []

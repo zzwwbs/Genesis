@@ -23,6 +23,11 @@ from tests.test_replay_execution import RaisingProvider, _source_run
 from tests.test_run_interruption import _raising_at
 from tests.test_run_interruption import _service as _tick_service
 
+# The golden community study marks enact-response supplied_at_run_time, so a run
+# of it supplies that process (issue #293). This executor returns what the
+# build's inert executor returned, so the run under test is unchanged.
+ENACT_SUPPLIED = {"enact-response": lambda _invocation: {}}
+
 MISSING_KEY = (
     "PROVIDER_CREDENTIAL: credential unavailable; set GENESIS_GOLDEN_KEY "
     "or store an api_key on the model profile"
@@ -56,7 +61,7 @@ def test_a_run_with_no_key_is_refused_before_it_starts(
     service = _workspace_for(tmp_path, "community_formation")
     try:
         with pytest.raises(ValueError, match="^PROVIDER_CREDENTIAL") as refused:
-            service.execute_run("community-formation-run")
+            service.execute_run("community-formation-run", executor_overrides=ENACT_SUPPLIED)
         assert "GENESIS_GOLDEN_KEY" in str(refused.value)
         run = service.get_run("community-formation-run")
         assert run["status"] == "created"
@@ -91,7 +96,8 @@ def test_a_supplied_executor_needs_no_key(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", GoldenProvider)
     service = _workspace_for(tmp_path, "community_formation")
     try:
-        assert service.execute_run("community-formation-run")["status"] == "completed"
+        run = service.execute_run("community-formation-run", executor_overrides=ENACT_SUPPLIED)
+        assert run["status"] == "completed"
     finally:
         service.close()
 

@@ -1,0 +1,13 @@
+id: closing
+title: Closing
+opening_question: 'VERSION-TWO closing question: which outcomes are recorded?'
+instructions: Draft the outcomes the study records.
+owned_paths:
+- /outcomes
+clarification:
+  max_turns: 4
+depends_on:
+- foundation
+templates:
+  outcomes: templates/outcomes.yaml
+approval_required: true

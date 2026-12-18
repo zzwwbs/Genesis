@@ -1,0 +1,15 @@
+{
+  "base": "8602dd4af896dec848fe0ddfa33fb1b6eb355636",
+  "packages": {
+    "current-phase-scope-unmarked": {
+      "build_hash": "91be68350bd61e39e6dcee7984f54e7cbf5d0b33d0da73fc8ca5865e82c17b0f",
+      "errors": [],
+      "warnings": [
+        [
+          "STATE_NEVER_WRITTEN",
+          "domain.states.heatwave-timeline"
+        ]
+      ]
+    }
+  }
+}

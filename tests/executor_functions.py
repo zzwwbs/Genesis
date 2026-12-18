@@ -18,6 +18,11 @@ def computational_double(invocation) -> dict[str, object]:
     return {"counter": int(value) * 2}
 
 
+def writes_counter_and_ticks(invocation) -> dict[str, object]:
+    """Outside code writing two fields; no package declaration can name it (#331)."""
+    return {"counter": 1, "ticks": 2}
+
+
 def extension_probe(invocation) -> dict[str, object]:
     """A declared workspace extension factory."""
     return {"extension": True, "value": 7}

@@ -1,0 +1,13 @@
+id: framing
+title: Framing
+opening_question: 'VERSION-TWO framing question: which constructs does the study name?'
+instructions: 'VERSION-TWO-INSTRUCTIONS: list the constructs under /theory/constructs.'
+owned_paths:
+- /theory/constructs
+clarification:
+  max_turns: 5
+depends_on:
+- foundation
+templates:
+  theory: templates/theory.yaml
+approval_required: true

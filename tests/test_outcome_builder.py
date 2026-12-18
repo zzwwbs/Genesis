@@ -14,6 +14,11 @@ EVENTS = [
 ]
 
 
+# tick is marked supplied_at_run_time, so a run supplies it (issue #293). It
+# returns what the build's inert executor returned, so each run is unchanged.
+TICK_SUPPLIED = {"tick": lambda _invocation: {}}
+
+
 def test_trajectory_operation_returns_ordered_values() -> None:
     plan = OutcomePlan(
         id="t", source="events", select="value", group_by="group", operation="trajectory"
@@ -69,7 +74,7 @@ def test_service_evaluates_artifact_source_outcomes(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -166,7 +171,7 @@ def test_state_and_lineage_sources_are_exposed(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -230,7 +235,7 @@ def test_service_enforces_declared_outcome_output_schema(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -268,7 +273,7 @@ def test_service_enforces_declared_outcome_output_schema(tmp_path) -> None:
         service.create_run(
             {"id": "oc-run", "study_id": "oc-schema-study", "build": compiled["path"]}
         )
-        service.execute_run("oc-run")
+        service.execute_run("oc-run", executor_overrides=TICK_SUPPLIED)
         outcomes = service.evaluate_outcomes("oc-run")
         by_id = {row["outcome_id"]: row for row in outcomes}
         assert by_id["bounded-count"]["phase_count"] >= 1
@@ -291,7 +296,7 @@ def test_service_enforces_declared_outcome_output_schema(tmp_path) -> None:
         service.create_run(
             {"id": "oc-run-2", "study_id": "oc-schema-study", "build": compiled2["path"]}
         )
-        service.execute_run("oc-run-2")
+        service.execute_run("oc-run-2", executor_overrides=TICK_SUPPLIED)
         with pytest.raises(ValueError, match="OUTPUT_SCHEMA_VIOLATION"):
             service.evaluate_outcomes("oc-run-2")
     finally:
@@ -312,7 +317,7 @@ def test_outcome_join_is_expressible_in_specification(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -363,7 +368,7 @@ def test_outcome_consumes_declared_artifact_values(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "record",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -445,7 +450,7 @@ def test_duckdb_aggregate_path_matches_engine(tmp_path, monkeypatch) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -475,7 +480,7 @@ def test_duckdb_aggregate_path_matches_engine(tmp_path, monkeypatch) -> None:
         service.approve_specification("duck-study", draft["version"], "researcher")
         compiled = service.compile_study(None, "builds/duck-study", specification_id="duck-study")
         service.create_run({"id": "duck-run", "study_id": "duck-study", "build": compiled["path"]})
-        service.execute_run("duck-run")
+        service.execute_run("duck-run", executor_overrides=TICK_SUPPLIED)
         engine_rows = service.evaluate_outcomes("duck-run")
         assert service.last_outcome_engine == "python"
         monkeypatch.setenv("GENESIS_USE_DUCKDB", "1")
@@ -516,7 +521,7 @@ def test_join_is_used_unconditionally_and_cardinality_is_exact(tmp_path) -> None
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }
@@ -573,7 +578,7 @@ def test_join_with_empty_right_side_produces_zero_rows(tmp_path) -> None:
                 "processes": [
                     {
                         "id": "tick",
-                        "executor": {},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }

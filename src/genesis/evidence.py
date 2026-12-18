@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -62,11 +62,20 @@ def evaluate_capabilities(
     has_checkpoint_evidence: bool,
     has_outcomes: bool,
     has_executor_code: bool = True,
+    executor_code_missing: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     """Individually evaluate every capability with missing prerequisites.
 
     A bundle may support reexecution without exact recorded replay when
     provider responses were not retained, and vice versa.
+
+    ``has_executor_code=False`` keeps its meaning for the exploration export, the
+    only caller that still passes it: such a bundle carries no study code, so the
+    capability names the bare ``executor_code`` token. A reproducibility export
+    passes ``True`` and counts carried code as carried, package or outside;
+    ``executor_code_missing`` names the processes whose code that export could not
+    carry, each adding ``executor_code:<process-id>`` and withholding the
+    capability.
     """
     capabilities: list[dict[str, Any]] = []
 
@@ -112,13 +121,14 @@ def evaluate_capabilities(
         missing_reexecute.append("package_closure")
     if not has_build:
         missing_reexecute.append("build")
-    # A study whose processes run module:attribute code cannot be re-executed
-    # from the bundle alone: that code lives outside the package, so the bundle
-    # carries its digest but never its bytes. Advertising the capability made a
-    # promise no recipient could keep.
+    # The exploration export carries no study code at all, so it withholds the
+    # capability with the bare token. A reproducibility export carries the code
+    # it records, or names each process whose code it could not carry below.
     if not has_executor_code:
         missing_reexecute.append("executor_code")
-    available_reexecute = has_build and has_closure and has_executor_code
+    missing_code = sorted({str(process_id) for process_id in executor_code_missing})
+    missing_reexecute.extend(f"executor_code:{process_id}" for process_id in missing_code)
+    available_reexecute = has_build and has_closure and has_executor_code and not missing_code
     add(
         "reexecute",
         available_reexecute,
@@ -172,6 +182,7 @@ def write_bundle_manifest(
     capabilities: list[dict[str, Any]],
     omissions: list[str],
     retention_policy: str,
+    executor_code: Mapping[str, Any] | None = None,
 ) -> Path:
     """EVD-001: one machine-readable bundle manifest with digest-backed members."""
     members = []
@@ -201,6 +212,9 @@ def write_bundle_manifest(
         "omissions": omissions,
         "retention_policy": retention_policy,
     }
+    if executor_code:
+        # Left out for runs without study code, so their bundles keep their shape.
+        manifest["executor_code"] = dict(executor_code)
     target = destination / "bundle_manifest.json"
     target.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return target

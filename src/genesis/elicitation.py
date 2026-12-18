@@ -11,6 +11,7 @@ specification subsystem.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -18,7 +19,7 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from genesis.errors import NotFoundError
 from genesis.specification.models import StableId
@@ -50,6 +51,7 @@ CANONICAL_SECTIONS = frozenset(
         "domain.states",
         "openness.inputs",
         "protocol.conditions",
+        "protocol.factors",
         "outcomes.outcomes",
         "prompts",
         "schemas",
@@ -108,6 +110,10 @@ class WorkflowStage(BaseModel):
     template_texts: dict[str, str] = Field(default_factory=dict)
     depends_on: tuple[StableId, ...] = ()
     approval_required: bool = True
+    # A stage-specific instruction for the intent check, appended to the request
+    # as its own section when non-empty. Empty by default so the requests of
+    # every stage that does not set it stay byte-identical to what they were.
+    intent_check: str = ""
 
 
 class TheoryTemplate(BaseModel):
@@ -117,6 +123,13 @@ class TheoryTemplate(BaseModel):
     id: StableId
     functions: tuple[StableId, ...]
     questions: tuple[str, ...] = ()
+
+
+#: The response contracts a kept version must carry, beside the top-level package's.
+RESPONSE_SCHEMA_NAMES = (
+    "assistant-evaluation.schema.json",
+    "specification-patch.schema.json",
+)
 
 
 class WorkflowDefinition(BaseModel):
@@ -130,6 +143,13 @@ class WorkflowDefinition(BaseModel):
     stages: tuple[WorkflowStage, ...]
     invalidation: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     theory_templates: dict[str, TheoryTemplate] = Field(default_factory=dict)
+    # The response contracts loaded from this definition's own package directory.
+    # They travel with the definition so a session runs against the schemas of
+    # the version it recorded, never against the package the root points at now.
+    response_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    def response_schema(self, name: str) -> dict[str, Any]:
+        return self.response_schemas.get(name, {})
 
     def stage(self, stage_id: str) -> WorkflowStage:
         for stage in self.stages:
@@ -270,6 +290,215 @@ def apply_operations(
     return result
 
 
+def _path_segments(path: str) -> list[str]:
+    return [segment for segment in path.split("/") if segment]
+
+
+def _value_at_path(document: Any, path: str) -> tuple[bool, Any]:
+    """The value at a slash path, and whether the path is present at all."""
+    node = document
+    for segment in _path_segments(path):
+        if isinstance(node, Mapping):
+            if segment not in node:
+                return False, None
+            node = node[segment]
+            continue
+        if isinstance(node, list):
+            if not segment.isdigit() or int(segment) >= len(node):
+                return False, None
+            node = node[int(segment)]
+            continue
+        return False, None
+    return True, node
+
+
+def _canonical_value_at(document: Mapping[str, Any], path: str) -> tuple[bool, Any]:
+    """The value at a path after its canonical section model fills its defaults.
+
+    A patch that writes a factor without the model's ``branchable`` default is
+    changing nothing, so comparing the raw operation value with the accepted
+    one would refuse a value the researcher did not actually change.
+    """
+    from genesis.compiler import CANONICAL
+
+    segments = _path_segments(path)
+    if not segments:
+        return _value_at_path(document, path)
+    section = segments[0]
+    model = CANONICAL.get(section)
+    section_present, section_value = _value_at_path(document, f"/{section}")
+    if model is None or not section_present or not isinstance(section_value, Mapping):
+        return _value_at_path(document, path)
+    try:
+        normalized = model.model_validate(section_value).model_dump(mode="json")
+    except ValidationError:
+        return _value_at_path(document, path)
+    if len(segments) == 1:
+        return True, normalized
+    return _value_at_path(normalized, "/" + "/".join(segments[1:]))
+
+
+def _normalized_owned_path(path: str) -> str:
+    return path.rstrip("/") or "/"
+
+
+def _paths_owned_within(
+    workflow: WorkflowDefinition, stage: WorkflowStage
+) -> dict[str, tuple[str, str]]:
+    """Paths another stage owns under one this stage owns, with the broader path.
+
+    The value is the broader path and its owning stage.  ``/protocol/factors``
+    under ``/protocol`` is the case a workflow may declare: the more specific
+    owner takes the value, and the broader owner must leave it alone.
+    """
+    protected: dict[str, tuple[str, str]] = {}
+    for candidate in workflow.stages:
+        if candidate.id == stage.id:
+            continue
+        for owned in candidate.owned_paths:
+            normalized = _normalized_owned_path(owned)
+            for broader in stage.owned_paths:
+                # This is the one nesting relation: the broader path's
+                # normalisation deliberately keeps the root's empty prefix, so
+                # ``/`` protects every path beneath it.
+                if normalized != broader.rstrip("/") and normalized.startswith(
+                    broader.rstrip("/") + "/"
+                ):
+                    protected.setdefault(normalized, (broader, candidate.id))
+                    break
+    return protected
+
+
+def paths_owned_within(workflow: WorkflowDefinition, stage: WorkflowStage) -> dict[str, str]:
+    """Paths another stage owns strictly beneath one this stage owns."""
+    return {path: owner for path, (_broader, owner) in _paths_owned_within(workflow, stage).items()}
+
+
+def _protected_sub_paths(workflow: WorkflowDefinition) -> dict[str, tuple[str, str]]:
+    """Each owned path that lies strictly beneath a path another stage owns.
+
+    The nesting relation is the one ``paths_owned_within`` reads: a path owned by
+    one stage and lying under a path another stage owns is protected.  The value
+    is that broader path and the stage that owns it.
+    """
+    protected: dict[str, tuple[str, str]] = {}
+    for broader_owner in workflow.stages:
+        for sub_path, (broader, _sub_owner) in _paths_owned_within(workflow, broader_owner).items():
+            protected.setdefault(sub_path, (broader, broader_owner.id))
+    return protected
+
+
+def _protected_path_refusal(path: str, owner: str) -> ValueError:
+    return ValueError(
+        f"PATCH_PATH_FORBIDDEN: operation path '{path}' is protected: the "
+        f"'{owner}' stage owns it, and only that stage may change it"
+    )
+
+
+def validate_protected_paths(
+    workflow: WorkflowDefinition,
+    stage: WorkflowStage,
+    current: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> None:
+    """Refuse a patch that changes a path another stage owns more specifically.
+
+    The comparison is on the applied result, so a whole-section ``replace`` is
+    covered as well as an operation on the protected path itself. Both sides are
+    the canonical form: a section that leaves out a field its model defaults
+    still holds that default, so omitting an empty ``factors`` list changes
+    nothing, while a genuinely missing value counts as a value the broader stage
+    may neither create nor remove. A write that keeps the value is accepted.
+    """
+    for path, owner in paths_owned_within(workflow, stage).items():
+        current_present, current_value = _canonical_value_at(current, path)
+        candidate_present, candidate_value = _canonical_value_at(candidate, path)
+        if current_present != candidate_present:
+            raise _protected_path_refusal(path, owner)
+        if current_present and current_value != candidate_value:
+            raise _protected_path_refusal(path, owner)
+
+
+_CODE_PREFIX = "/code"
+_CODE_DECLARATIONS = "declarations.yaml"
+
+
+def is_code_path(path: str) -> bool:
+    """Whether an operation names the package's ``code/`` directory."""
+    return path == _CODE_PREFIX or path.startswith(_CODE_PREFIX + "/")
+
+
+def code_file_name(path: str) -> str | None:
+    """The file under ``code/`` an operation may name, or None when it may not.
+
+    Only ``code/<module>.py`` with ``<module>`` a Python identifier and
+    ``code/declarations.yaml`` are code paths; everything else under ``code/``
+    is refused.
+    """
+    if not path.startswith(_CODE_PREFIX + "/"):
+        return None
+    name = path[len(_CODE_PREFIX) + 1 :]
+    if name == _CODE_DECLARATIONS:
+        return name
+    if not name.endswith(".py"):
+        return None
+    module = name[: -len(".py")]
+    return name if module.isidentifier() else None
+
+
+def _stage_owns_openness(stage: WorkflowStage) -> bool:
+    """Whether the stage owns ``/openness``, directly or through a broader path."""
+    for owned in stage.owned_paths:
+        normalized = _normalized_owned_path(owned)
+        if normalized == "/openness":
+            return True
+        if normalized == "/" or "/openness".startswith(normalized + "/"):
+            return True
+    return False
+
+
+def code_digest(code_dir: Path) -> str:
+    """The sha256 over ``code/``: each sorted POSIX path, NUL, then its bytes."""
+    digest = hashlib.sha256()
+    if code_dir.is_dir():
+        files = sorted(
+            (path.relative_to(code_dir).as_posix(), path)
+            for path in code_dir.rglob("*")
+            if path.is_file()
+        )
+        for relative, path in files:
+            digest.update(relative.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _declaration_items(code_dir: Path) -> list[dict[str, Any]]:
+    """Each declarations entry beside its module's text, malformed entries included."""
+    try:
+        document = yaml.safe_load((code_dir / _CODE_DECLARATIONS).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(document, Mapping):
+        return []
+    entries = document.get("functions")
+    if not isinstance(entries, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        module = entry.get("module") if isinstance(entry, Mapping) else None
+        if not isinstance(module, str):
+            module = None
+        module_text: str | None = None
+        if module is not None and module.isidentifier():
+            try:
+                module_text = (code_dir / f"{module}.py").read_text(encoding="utf-8")
+            except OSError:
+                module_text = None
+        items.append({"entry": entry, "module": module, "module_text": module_text})
+    return items
+
+
 class PatchPreviewService:
     """Deterministic patch preview: applies, canonicalizes, inspects, diffs (IEL-024)."""
 
@@ -285,18 +514,35 @@ class PatchPreviewService:
         current_form: dict[str, Any],
         source_turn_ids: set[int],
         package_hash: str,
+        package_provenance: Mapping[str, Any] | None = None,
         live_directory: Path | None = None,
+        code_operations: bool = False,
     ) -> dict[str, Any]:
         import difflib
         import tempfile as _tempfile
 
         patch.validate_turn_references(source_turn_ids)
-        patch.validate_owned_paths(stage.owned_paths)
+        if code_operations:
+            code_patch = tuple(
+                operation for operation in patch.operations if is_code_path(str(operation.path))
+            )
+            canonical_patch = tuple(
+                operation for operation in patch.operations if not is_code_path(str(operation.path))
+            )
+            patch.model_copy(update={"operations": canonical_patch}).validate_owned_paths(
+                stage.owned_paths
+            )
+            self.validate_code_operations(code_patch, stage=stage, live_directory=live_directory)
+        else:
+            code_patch = ()
+            canonical_patch = patch.operations
+            patch.validate_owned_paths(stage.owned_paths)
         current_canonical = self.service._canonical_specification(current_form)
         current_canonical["schemas"] = current_form.get("schemas", {})
         # Seeded so a patch that touches one prompt keeps the others.
         current_canonical["prompts"] = current_form.get("prompts", {})
-        candidate: dict[str, Any] = apply_operations(current_canonical, patch.operations)
+        candidate: dict[str, Any] = apply_operations(current_canonical, canonical_patch)
+        validate_protected_paths(workflow, stage, current_canonical, candidate)
         self.service._validate_schema_files(candidate.get("schemas", {}))
         candidate = sanitised_candidate(current_canonical, candidate)
         # A section the patch removed is written empty: the live overlay below
@@ -321,6 +567,49 @@ class PatchPreviewService:
                     target = tmp_path / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     _shutil.copy2(path, target)
+            live_code_digest: str | None = None
+            code_diffs: dict[str, str] = {}
+            declarations: list[dict[str, Any]] = []
+            if code_operations:
+                live_code = tmp_path / "code"
+                # The digest is the live package's, taken over the same bytes
+                # the copy above put in the temporary directory, before the
+                # code overlay changes them.
+                live_code_digest = code_digest(live_code)
+                code_files = [
+                    (operation, name)
+                    for operation in code_patch
+                    if (name := code_file_name(str(operation.path))) is not None
+                ]
+                changed = sorted({name for _operation, name in code_files})
+                before_text = {
+                    name: (live_code / name).read_text(encoding="utf-8")
+                    if (live_code / name).is_file()
+                    else ""
+                    for name in changed
+                }
+                for operation, name in code_files:
+                    target = live_code / name
+                    if str(operation.op) == "remove":
+                        target.unlink(missing_ok=True)
+                    else:
+                        live_code.mkdir(parents=True, exist_ok=True)
+                        target.write_text(str(operation.value), encoding="utf-8")
+                declarations = _declaration_items(live_code)
+                for name in changed:
+                    target = live_code / name
+                    after_text = target.read_text(encoding="utf-8") if target.is_file() else ""
+                    difference = list(
+                        difflib.unified_diff(
+                            before_text[name].splitlines(),
+                            after_text.splitlines(),
+                            fromfile=f"code/{name} (current)",
+                            tofile=f"code/{name} (candidate)",
+                            lineterm="",
+                        )
+                    )
+                    if difference:
+                        code_diffs[f"code/{name}"] = "\n".join(difference)
             for name, text in yaml_files.items():
                 (tmp_path / name).write_text(text)
             schema_dir = tmp_path / "schemas"
@@ -345,7 +634,12 @@ class PatchPreviewService:
                 if isinstance(prompts, dict) and prompts
                 else []
             )
-            validation = self._inspect(tmp_path, stage=stage, workflow=workflow)
+            validation = self._inspect(
+                tmp_path,
+                stage=stage,
+                workflow=workflow,
+                agent_session=code_operations,
+            )
             if prompt_errors:
                 validation = dict(validation)
                 validation["errors"] = [*(validation.get("errors") or []), *prompt_errors]
@@ -359,6 +653,7 @@ class PatchPreviewService:
                 _Compiler(
                     tmp_path,
                     theory_templates=self.service._workflow_registry.theory_templates(),
+                    package_provenance=package_provenance,
                 ).compile(tmp_path / "build")
                 validation = dict(validation)
                 validation["compile_errors"] = []
@@ -431,10 +726,10 @@ class PatchPreviewService:
             )
             if difference:
                 diffs[f"{name}.yaml"] = "\n".join(difference)
-        return {
+        result = {
             "candidate_form": candidate_form,
             "yaml_files": yaml_files,
-            "diffs": diffs,
+            "diffs": {**code_diffs, **diffs},
             "validation": validation,
             "base_package_version": patch.base_specification_version,
             "package_hash": package_hash,
@@ -443,6 +738,45 @@ class PatchPreviewService:
             "unresolved_questions": list(patch.unresolved_questions),
             "checklist_changes": [{"item_id": item} for item in patch.affected_checklist_items],
         }
+        if code_operations:
+            result["code_digest"] = live_code_digest
+            result["declarations"] = declarations
+        return result
+
+    @staticmethod
+    def validate_code_operations(
+        operations: Iterable[Any],
+        *,
+        stage: WorkflowStage,
+        live_directory: Path | None,
+    ) -> None:
+        """Refuse code paths and values the preview may not overlay."""
+        operations = tuple(operations)
+        if not operations:
+            return
+        if not _stage_owns_openness(stage):
+            raise ValueError(
+                "PATCH_PATH_FORBIDDEN: a code operation needs a stage that owns /openness"
+            )
+        live_code = (live_directory / "code") if live_directory is not None else None
+        for operation in operations:
+            path = str(operation.path)
+            name = code_file_name(path)
+            if name is None:
+                raise ValueError(
+                    f"PATCH_PATH_FORBIDDEN: operation path '{path}' is not package code"
+                )
+            if str(operation.op) in {"add", "replace"}:
+                if not isinstance(operation.value, str) or not operation.value:
+                    raise ValueError(
+                        f"ASSISTANT_OUTPUT_INVALID: code operation '{path}' needs the file's "
+                        "whole text as a non-empty string"
+                    )
+            elif live_code is None or not (live_code / name).is_file():
+                raise ValueError(
+                    f"PATCH_PATH_FORBIDDEN: operation path '{path}' removes a file the live "
+                    "code/ lacks"
+                )
 
     def _inspect(
         self,
@@ -450,6 +784,7 @@ class PatchPreviewService:
         *,
         stage: WorkflowStage,
         workflow: WorkflowDefinition,
+        agent_session: bool = False,
     ) -> dict[str, Any]:
         from genesis.assistant import StudyAssistant
         from genesis.checklists import evaluate_rules
@@ -460,30 +795,18 @@ class PatchPreviewService:
             .as_dict()
         )
         issues = report.get("issues", []) if isinstance(report, dict) else []
-        current_index = next(
-            index for index, item in enumerate(workflow.stages) if item.id == stage.id
-        )
-        downstream_sections = {
-            path.split("/", 2)[1]
-            for later_stage in workflow.stages[current_index + 1 :]
-            for path in later_stage.owned_paths
-            if path.startswith("/") and len(path.split("/", 2)) > 1
-        }
-        errors = []
-        warnings = [issue for issue in issues if issue.get("severity") == "warning"]
-        for issue in issues:
-            if issue.get("severity") != "error":
-                continue
-            dependency = issue.get("dependency_section")
-            if dependency in downstream_sections:
-                deferred = dict(issue)
-                deferred["severity"] = "warning"
-                deferred["message"] = (
-                    f"{issue.get('message', '')} (deferred until the {dependency} stage)"
-                )
-                warnings.append(deferred)
-            else:
-                errors.append(issue)
+        errors, warnings = stage_scoped_issues(issues, workflow=workflow, stage=stage)
+        # The guided path cannot bind study code, so its openness preview lists
+        # every process whose executor needs it beside the package's own issues.
+        errors = [
+            *errors,
+            *guided_needs_study_code_issues(
+                package_dir,
+                workflow=workflow,
+                stage=stage,
+                agent_session=agent_session,
+            ),
+        ]
         checklist = {}
         try:
             checklist = evaluate_rules(package_dir)
@@ -495,6 +818,380 @@ class PatchPreviewService:
             "checklist": {key: value for key, value in checklist.items() if isinstance(value, str)},
             "summary": report.get("summary", "") if isinstance(report, dict) else "",
         }
+
+
+GUIDED_NEEDS_STUDY_CODE = "GUIDED_NEEDS_STUDY_CODE"
+
+_GUIDED_NEEDS_STUDY_CODE_PHRASE = "the guided path cannot build it without study code"
+
+# The remedy an agent session gets: it is already on the agent path, and a
+# declared package code binding is what makes the process buildable there.
+_AGENT_NEEDS_STUDY_CODE_REMEDY = (
+    "In an agent session, a computational or stochastic process is built from a "
+    "package:<module>:<function> reference that an entry of code/declarations.yaml "
+    "binds; propose the code and its declaration at this stage."
+)
+
+# Appended after the remedy sentence when a refused process reads a stated
+# factor whose every reader the guided path refuses. The factor names go in
+# ``{noun}`` and ``{names}``; the rest is one fixed phrase for every refusal.
+_GUIDED_FACTOR_DEPENDENCE_PHRASE = (
+    "The design cannot be run on the guided path without the stated {noun} {names}."
+)
+
+
+def _guided_reads_factor(path: str, factor: str) -> bool:
+    """Whether ``path`` reads ``factor``, by the terms ``FACTOR_UNREAD`` uses."""
+    if path in {"condition", "condition.factors"}:
+        return True
+    named = f"condition.factors.{factor}"
+    return path == named or path.startswith(f"{named}.")
+
+
+def _guided_path_factors(paths: Iterable[str], factors: Iterable[str]) -> set[str]:
+    """The stated factors among ``factors`` that any of ``paths`` reads."""
+    return {factor for path in paths for factor in factors if _guided_reads_factor(path, factor)}
+
+
+def _guided_document(package_dir: Path, name: str) -> Mapping[str, Any]:
+    """A package document as a mapping, or an empty one when absent or unreadable."""
+    try:
+        document = yaml.safe_load((Path(package_dir) / name).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    return document if isinstance(document, Mapping) else {}
+
+
+def _guided_rule_paths(rule: Any) -> Iterator[str]:
+    """The paths an availability rule reads, inline or under ``predicate``."""
+    from genesis.information_timing import _predicate_paths
+
+    if not isinstance(rule, Mapping):
+        return
+    nested = rule.get("predicate")
+    source = nested if isinstance(nested, Mapping) else rule
+    yield from _predicate_paths(source)
+
+
+def _guided_domain_factor_reads(domain: Mapping[str, Any], factors: Iterable[str]) -> set[str]:
+    """The stated factors a domain rule reads; the guided path builds those."""
+    read: set[str] = set()
+
+    def _collect(paths: Iterable[str]) -> None:
+        read.update(_guided_path_factors(paths, factors))
+
+    visibility = domain.get("visibility")
+    if isinstance(visibility, list | tuple):
+        for policy in visibility:
+            if not isinstance(policy, Mapping):
+                continue
+            allow = policy.get("allow")
+            if isinstance(allow, list | tuple):
+                _collect(str(path) for path in allow)
+            available_when = policy.get("available_when")
+            if isinstance(available_when, Mapping):
+                for rule in available_when.values():
+                    _collect(_guided_rule_paths(rule))
+    availability = domain.get("availability")
+    if isinstance(availability, list | tuple):
+        for entry in availability:
+            if isinstance(entry, Mapping):
+                _collect(_guided_rule_paths(entry.get("available_when")))
+    return read
+
+
+def _guided_factor_readers(
+    package_dir: Path, processes: list[Mapping[str, Any]]
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Attribute every stated-factor read to the process it belongs to.
+
+    Returns the factors each process reads and the factors a domain rule reads.
+    A process's trigger, any string in its executor parameters and a use it
+    declares are its own reads. A ``measurement_use`` declared by a measurement
+    belongs to each non-measurement process consuming what the use's source
+    produces; with no such consumer it stays with the declaring measurement.
+    """
+    from genesis.compiler import _string_values
+    from genesis.information_timing import _predicate_paths
+    from genesis.measurement import produced_refs
+
+    protocol = _guided_document(package_dir, "protocol.yaml")
+    declared = protocol.get("factors")
+    factors = (
+        [str(item["id"]) for item in declared if isinstance(item, Mapping) and item.get("id")]
+        if isinstance(declared, list | tuple)
+        else []
+    )
+
+    by_id = {str(process.get("id")): process for process in processes if process.get("id")}
+    measurements = {
+        process_id for process_id, process in by_id.items() if process.get("measurement") is True
+    }
+    reads: dict[str, set[str]] = {process_id: set() for process_id in by_id}
+
+    def _collect(process_id: str, paths: Iterable[str]) -> None:
+        reads.setdefault(process_id, set()).update(_guided_path_factors(paths, factors))
+
+    for process_id, process in by_id.items():
+        trigger = process.get("trigger")
+        if isinstance(trigger, Mapping) and trigger.get("type") == "condition":
+            _collect(process_id, _predicate_paths(trigger.get("predicate")))
+        executor = process.get("executor")
+        parameters = executor.get("parameters") if isinstance(executor, Mapping) else None
+        if isinstance(parameters, Mapping):
+            _collect(process_id, _string_values(parameters))
+        uses = process.get("measurement_use")
+        if not isinstance(uses, list | tuple):
+            continue
+        for use in uses:
+            if not isinstance(use, Mapping):
+                continue
+            use_factors = _guided_path_factors(_predicate_paths(use.get("when")), factors)
+            if not use_factors:
+                continue
+            if process_id not in measurements:
+                reads[process_id].update(use_factors)
+                continue
+            source = by_id.get(str(use.get("source")))
+            refs = produced_refs(source) if source is not None else set()
+            consumers = []
+            for other_id, other in by_id.items():
+                it_inputs = other.get("inputs")
+                if other_id in measurements or not isinstance(it_inputs, list | tuple):
+                    continue
+                if any(str(ref) in refs for ref in it_inputs):
+                    consumers.append(other_id)
+            if consumers:
+                for consumer_id in consumers:
+                    reads[consumer_id].update(use_factors)
+            else:
+                reads[process_id].update(use_factors)
+
+    domain = _guided_document(package_dir, "domain.yaml")
+    return reads, _guided_domain_factor_reads(domain, factors)
+
+
+def _guided_factor_names(factors: Iterable[str]) -> str:
+    """The appended sentence naming each qualifying factor once."""
+    quoted = [f"'{factor}'" for factor in sorted(factors)]
+    if len(quoted) == 1:
+        noun, names = "factor", quoted[0]
+    else:
+        noun = "factors"
+        names = ", ".join(quoted[:-1]) + " and " + quoted[-1]
+    return _GUIDED_FACTOR_DEPENDENCE_PHRASE.format(noun=noun, names=names)
+
+
+def _guided_executor_refusal(process: Mapping[str, Any]) -> str | None:
+    """Why the guided path cannot build this process's executor, or ``None``.
+
+    The guided path writes no module, binds no ``computational`` entry point and
+    supplies no executor at run time, so a process whose executor names or needs
+    study code cannot be built from its draft. The four bindings below are that
+    set; every other mode is built by the runtime from the package alone. A
+    ``deterministic`` process that declares no work is inert but harmless, and
+    ``extension`` names code the workspace already registered.
+    """
+    executor = process.get("executor")
+    if not isinstance(executor, Mapping):
+        executor = {}
+    mode = str(executor.get("mode") or "deterministic")
+    if mode == "computational":
+        return (
+            "its computational executor names an entry point in study code (parameters.entry_point)"
+        )
+    if mode == "stochastic":
+        return "its stochastic executor names a function in study code (parameters.function)"
+    if mode != "deterministic":
+        return None
+    if executor.get("supplied_at_run_time"):
+        return (
+            "its deterministic executor is marked supplied_at_run_time, and the guided "
+            "path supplies no executor at run time"
+        )
+    declared = []
+    if process.get("outputs"):
+        declared.append("outputs")
+    if process.get("state_effects"):
+        declared.append("state effects")
+    if declared:
+        return (
+            "its unmarked deterministic executor produces nothing for the declared "
+            + " and ".join(declared)
+        )
+    return None
+
+
+def _read_declared_package_bindings(package_dir: Path) -> set[tuple[str, str]]:
+    """The bindings the compiler reads from ``package_dir``'s declarations file.
+
+    The bytes are handed to the compiler's own rule, so the openness stage and
+    compile can never disagree about which ``package:`` references are bound.
+    """
+    from genesis.compiler import _DECLARATION_FILE, _declared_package_bindings
+
+    path = Path(package_dir) / _DECLARATION_FILE
+    try:
+        contents = {_DECLARATION_FILE: path.read_bytes()}
+    except OSError:
+        contents = {}
+    return _declared_package_bindings(contents)
+
+
+def _agent_builds_from_declared_package_code(
+    process: Mapping[str, Any], bindings: set[tuple[str, str]]
+) -> bool:
+    """Whether an agent session may build this process from declared package code.
+
+    Only a ``computational`` or ``stochastic`` process whose reference has the
+    ``package:<module>:<function>`` form and whose pair the declarations file
+    binds qualifies; every other executor needs study code in any session.
+    """
+    executor = process.get("executor")
+    if not isinstance(executor, Mapping):
+        return False
+    mode = str(executor.get("mode") or "deterministic")
+    if mode not in {"computational", "stochastic"}:
+        return False
+    key = "function" if mode == "stochastic" else "entry_point"
+    parameters = executor.get("parameters")
+    if not isinstance(parameters, Mapping):
+        return False
+    reference = parameters.get(key)
+    if not isinstance(reference, str):
+        return False
+    parts = reference.split(":")
+    if len(parts) != 3 or parts[0] != "package":
+        return False
+    return (parts[1], parts[2]) in bindings
+
+
+def guided_needs_study_code_issues(
+    package_dir: Path,
+    *,
+    workflow: WorkflowDefinition,
+    stage: WorkflowStage,
+    agent_session: bool = False,
+) -> list[dict[str, Any]]:
+    """List the openness processes whose executor needs study code, one issue each.
+
+    A guided session has no way to bind study code, so approving the stage that
+    owns ``/openness`` must refuse every process whose executor is one the
+    package cannot build. Both the fresh preview and the unchanged re-approval
+    of a marked stage read this function, so they cannot disagree. It is
+    deliberately not part of ``StudyAssistant.inspect_package`` or the compiler:
+    the agent path still builds these executors.
+
+    An agent session binds code through ``code/declarations.yaml``, so with
+    ``agent_session`` true a ``computational`` or ``stochastic`` process whose
+    ``package:`` reference that file binds is accepted: compile accepts it too.
+    Every other process is refused in either session, with the remedy the
+    session can use.
+    """
+    if "/openness" not in stage.owned_paths:
+        return []
+    try:
+        document = yaml.safe_load((Path(package_dir) / "openness.yaml").read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    processes = document.get("processes") if isinstance(document, Mapping) else None
+    if not isinstance(processes, list):
+        return []
+    listed = [process for process in processes if isinstance(process, Mapping)]
+    reads, domain_reads = _guided_factor_readers(Path(package_dir), listed)
+    bindings = _read_declared_package_bindings(Path(package_dir)) if agent_session else set()
+    exempt = {
+        str(process.get("id") or "")
+        for process in listed
+        if agent_session and _agent_builds_from_declared_package_code(process, bindings)
+    }
+    refused = {
+        str(process.get("id") or "")
+        for process in listed
+        if _guided_executor_refusal(process) is not None
+        and str(process.get("id") or "") not in exempt
+    }
+    readers_by_factor: dict[str, set[str]] = {}
+    for process_id, factor_set in reads.items():
+        for factor in factor_set:
+            readers_by_factor.setdefault(factor, set()).add(process_id)
+    named: dict[str, set[str]] = {}
+    for factor, factor_readers in readers_by_factor.items():
+        if factor in domain_reads or any(reader not in refused for reader in factor_readers):
+            continue
+        for reader in factor_readers:
+            named.setdefault(reader, set()).add(factor)
+    issues: list[dict[str, Any]] = []
+    for process in listed:
+        process_id = str(process.get("id") or "")
+        reason = _guided_executor_refusal(process)
+        if reason is None or process_id in exempt:
+            continue
+        if agent_session:
+            message = (
+                f"process '{process_id}' is not bound to declared package code: {reason}. "
+                f"{_AGENT_NEEDS_STUDY_CODE_REMEDY}"
+            )
+        else:
+            message = (
+                f"process '{process_id}' cannot be built by the guided path: {reason}; "
+                f"{_GUIDED_NEEDS_STUDY_CODE_PHRASE}. Build this study through the "
+                "agent path (Part 1 of the README), where the study code can be "
+                "written and bound."
+            )
+        if named.get(process_id):
+            message = f"{message} {_guided_factor_names(named[process_id])}"
+        issues.append(
+            {
+                "code": GUIDED_NEEDS_STUDY_CODE,
+                "severity": "error",
+                "source_file": "openness.yaml",
+                "json_pointer": f"/openness/processes/{process_id}/executor",
+                "path": f"openness.processes.{process_id}.executor",
+                "message": message,
+            }
+        )
+    return issues
+
+
+def stage_scoped_issues(
+    issues: Iterable[Mapping[str, Any]],
+    *,
+    workflow: WorkflowDefinition,
+    stage: WorkflowStage,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split an inspection's issues into this stage's errors and its warnings.
+
+    An error whose ``dependency_section`` is a section a *later* stage owns
+    cannot be cleared at this stage: the preview shows it as a warning
+    ("deferred until the ... stage") and a marked stage's unchanged approval
+    must not refuse on it. Both paths read this one function, so they cannot
+    disagree about which errors belong to the stage being approved.
+    """
+    listed = list(issues)
+    current_index = next(index for index, item in enumerate(workflow.stages) if item.id == stage.id)
+    downstream_sections = {
+        path.split("/", 2)[1]
+        for later_stage in workflow.stages[current_index + 1 :]
+        for path in later_stage.owned_paths
+        if path.startswith("/") and len(path.split("/", 2)) > 1
+    }
+    errors: list[dict[str, Any]] = []
+    warnings = [dict(issue) for issue in listed if issue.get("severity") == "warning"]
+    for issue in listed:
+        if issue.get("severity") != "error":
+            continue
+        dependency = issue.get("dependency_section")
+        if dependency in downstream_sections:
+            deferred = dict(issue)
+            deferred["severity"] = "warning"
+            deferred["message"] = (
+                f"{issue.get('message', '')} (deferred until the {dependency} stage)"
+            )
+            warnings.append(deferred)
+        else:
+            errors.append(dict(issue))
+    return errors, warnings
 
 
 def write_candidate_prompts(prompt_dir: Path, prompts: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -619,14 +1316,19 @@ def attribute_specification_error(
     section = _section_of(error)
     if not section or workflow is None:
         return message
+    # An error in a section belongs to the stage owning that whole section, not
+    # to a stage that owns a sub-path under it: work in the broader stage is
+    # what clears a protocol error, even one pointing under /protocol/factors.
     owner = None
     for candidate in workflow.stages:
-        if any(
-            owned == f"/{section}" or owned.startswith(f"/{section}/")
-            for owned in candidate.owned_paths
-        ):
+        if any(owned.rstrip("/") == f"/{section}" for owned in candidate.owned_paths):
             owner = candidate
             break
+    if owner is None:
+        for candidate in workflow.stages:
+            if any(owned.startswith(f"/{section}/") for owned in candidate.owned_paths):
+                owner = candidate
+                break
     if owner is None:
         return f"{message} [in {section}]"
     if stage is not None and owner.id == stage.id:
@@ -652,8 +1354,11 @@ class ElicitationAssistant:
         checklist_state: dict[str, Any] | None = None,
         pending_answer: str | None = None,
         clarification_state: dict[str, Any] | None = None,
+        response_schema: dict[str, Any] | None = None,
+        theory_declarations: tuple[Mapping[str, list[str]], Iterable[str]] | None = None,
     ) -> str:
         clarification_state = clarification_state or {}
+        schema = self.response_schema if response_schema is None else response_schema
         lines = [
             workflow.instructions_text().strip(),
             "",
@@ -692,6 +1397,8 @@ class ElicitationAssistant:
                 lines.append(f"### {section}\n{text}")
         else:
             lines.append("(none yet)")
+        if theory_declarations is not None:
+            lines += ["", render_declared_theory_inputs(*theory_declarations)]
         lines += [
             "",
             "## Relevant checklist state",
@@ -723,19 +1430,73 @@ class ElicitationAssistant:
             ),
             "",
             "## Response schema",
-            _json_schema_text(self.response_schema or {}),
+            _json_schema_text(schema or {}),
         ]
         return "\n".join(lines)
 
     def parse_evaluation(
-        self, text: str, existing_turn_ids: set[int], local_map: dict[int, int] | None = None
+        self,
+        text: str,
+        existing_turn_ids: set[int],
+        local_map: dict[int, int] | None = None,
+        *,
+        response_schema: dict[str, Any] | None = None,
     ) -> AssistantEvaluation:
         payload = _extract_json_object(text)
         if payload is None:
             raise ValueError("ASSISTANT_OUTPUT_INVALID: evaluation is not valid JSON")
         evaluation = AssistantEvaluation.model_validate(payload)
         evaluation.validate_turn_references(existing_turn_ids, local_map)
+        errors = validate_reply_contract(response_schema or {}, payload, AssistantEvaluation)
+        if errors:
+            raise ValueError("ASSISTANT_OUTPUT_INVALID: " + "; ".join(errors[:5]))
         return evaluation
+
+
+DEPENDENCIES_HEADING = "Dependencies openness declares"
+MECHANISMS_HEADING = "Mechanisms the domain declares"
+
+
+def render_declared_theory_inputs(
+    dependencies: Mapping[str, list[str]] | None = None,
+    mechanisms: Iterable[str] | None = None,
+) -> str:
+    """Render the two theory sections that say what the package declares.
+
+    The facts come from ``genesis.compiler.read_declared_theory_inputs``; this
+    only writes them, so the draft and evaluation requests carry the same
+    sections. An empty mapping or iterable writes the "none" form, which is
+    also what an unreadable stored package gives.
+    """
+    declared_dependencies = dependencies or {}
+    declared_mechanisms = sorted(set(mechanisms or ()))
+    edges = [
+        (producer, consumer)
+        for consumer, producers in declared_dependencies.items()
+        for producer in producers
+    ]
+    lines = [f"## {DEPENDENCIES_HEADING}"]
+    if edges:
+        lines += [f"- `{producer} -> {consumer}`" for producer, consumer in edges]
+        lines.append(
+            "A theory precedence must not restate a listed edge, with or without "
+            "`lag_rounds`; a relation about a listed edge is written without an "
+            "execution binding, as an annotation."
+        )
+    else:
+        lines.append("(none declared)")
+    lines += ["", f"## {MECHANISMS_HEADING}"]
+    if declared_mechanisms:
+        lines += [f"- `{mechanism}`" for mechanism in declared_mechanisms]
+        lines.append(
+            "A `mechanism_binding` names one of the listed mechanism ids and never a process id."
+        )
+    else:
+        lines += [
+            "(none declared)",
+            "A mechanism relation is written without an execution binding, as an annotation.",
+        ]
+    return "\n".join(lines)
 
 
 def _render_templates(stage: WorkflowStage) -> str:
@@ -835,6 +1596,118 @@ def _json_schema_text(schema: dict[str, Any]) -> str:
     return json.dumps(schema, indent=2, sort_keys=True)
 
 
+def _resolve_model_ref(node: Any, root: Mapping[str, Any]) -> Any:
+    """Follow a local pydantic-schema ``$ref`` for the relaxation walk."""
+    seen: set[str] = set()
+    while isinstance(node, Mapping) and isinstance(node.get("$ref"), str):
+        ref = node["$ref"]
+        if not ref.startswith("#/") or ref in seen:
+            return node
+        seen.add(ref)
+        target: Any = root
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if not isinstance(target, Mapping):
+                return node
+            target = target.get(part)
+        if not isinstance(target, Mapping):
+            return node
+        node = target
+    return node
+
+
+def _contract_allows_null(schema: Any) -> bool:
+    """Whether a JSON schema accepts ``null`` (explicitly, or through a union)."""
+    if not isinstance(schema, Mapping):
+        return False
+    if schema.get("type") == "null":
+        return True
+    for key in ("anyOf", "oneOf"):
+        options = schema.get(key)
+        if isinstance(options, list) and any(_contract_allows_null(item) for item in options):
+            return True
+    return False
+
+
+def _relaxed_contract(schema: Any, model_node: Any, model_root: Mapping[str, Any]) -> Any:
+    """The version schema as a local check on a raw reply.
+
+    The pydantic contract decides which fields are required and nullable: the
+    JSON schema can name a field the models default (``Ambiguity.decision_id``
+    is ``None`` by default while the bundled contract requires a string), and
+    the base accepted a reply that omitted it. Enforcing the projection of the
+    dumped model would make the version check stricter than the contract the
+    engine actually applies. So the schema is relaxed only where pydantic
+    already decides: its required lists shrink to the model's, and a property
+    the model allows to be ``None`` also accepts ``null``. Every value
+    constraint the version schema carries is kept, which is what distinguishes
+    one version's contract from another's.
+    """
+    model_node = _resolve_model_ref(model_node, model_root)
+    if isinstance(schema, Mapping):
+        relaxed = dict(schema)
+        if isinstance(model_node, Mapping):
+            model_required = model_node.get("required")
+            if isinstance(relaxed.get("required"), list) and isinstance(model_required, list):
+                required = set(model_required)
+                relaxed["required"] = [name for name in relaxed["required"] if name in required]
+            properties = relaxed.get("properties")
+            model_properties = model_node.get("properties")
+            if isinstance(properties, Mapping):
+                relaxed_properties: dict[str, Any] = {}
+                for name, subschema in properties.items():
+                    model_subschema = None
+                    if isinstance(model_properties, Mapping):
+                        model_subschema = model_properties.get(name)
+                    child = _relaxed_contract(subschema, model_subschema, model_root)
+                    if (
+                        model_subschema is not None
+                        and _contract_allows_null(_resolve_model_ref(model_subschema, model_root))
+                        and not _contract_allows_null(subschema)
+                    ):
+                        child = {"anyOf": [child, {"type": "null"}]}
+                    relaxed_properties[name] = child
+                relaxed["properties"] = relaxed_properties
+            if "items" in relaxed:
+                relaxed["items"] = _relaxed_contract(
+                    relaxed["items"], model_node.get("items"), model_root
+                )
+        for key in ("anyOf", "oneOf", "allOf"):
+            options = relaxed.get(key)
+            if isinstance(options, list):
+                relaxed[key] = [
+                    _relaxed_contract(option, model_node, model_root) for option in options
+                ]
+        return relaxed
+    if isinstance(schema, list):
+        return [_relaxed_contract(item, model_node, model_root) for item in schema]
+    return schema
+
+
+def validate_reply_contract(
+    schema: dict[str, Any],
+    payload: Any,
+    model: type[BaseModel] | None = None,
+) -> list[str]:
+    """Check a raw assistant reply against its workflow version's schema.
+
+    The raw payload is what the version contract applies to: validating a
+    pydantic dump instead would fill defaults (a ``None`` the contract types as
+    a string) and newly refuse a reply the engine's own contract accepts. When
+    ``model`` is given, the pydantic contract decides required and nullable
+    fields and the schema's other constraints are enforced unchanged.
+    """
+    if not schema:
+        return []
+    from genesis.schema_validation import validate_schema
+
+    contract = schema
+    if model is not None:
+        root = model.model_json_schema()
+        contract = _relaxed_contract(schema, root, root)
+    return validate_schema(contract, payload)
+
+
 def _render_checklist(checklist_state: dict[str, Any], items: tuple[str, ...]) -> str:
     lines = []
     for item in items:
@@ -916,22 +1789,99 @@ class WorkflowRegistry:
         self.checklist_ids = (
             set(checklist_ids) if checklist_ids is not None else known_checklist_ids()
         )
+        # The latest definition per id; the listing and the "start a new
+        # session" path both read this, and a kept version never appears here.
         self._definitions: dict[str, WorkflowDefinition] = {}
+        # Every definition the registry holds, kept versions included, keyed by
+        # exactly what a session records: its workflow id and version.
+        self._versions: dict[tuple[str, str], WorkflowDefinition] = {}
         self._load_all()
 
     def _load_all(self) -> None:
         if not self.root.is_dir():
             return
+        package_dirs: list[Path] = []
         if (self.root / "workflow.yaml").is_file():
-            definition = self._load_package(self.root)
-            self._definitions[definition.id] = definition
+            package_dirs.append(self.root)
         for manifest_path in sorted(self.root.glob("*/workflow.yaml")):
             if manifest_path.parent == self.root:
                 continue
-            definition = self._load_package(manifest_path.parent)
-            self._definitions[definition.id] = definition
+            package_dirs.append(manifest_path.parent)
+        for package_dir in package_dirs:
+            self._load_package_with_versions(package_dir)
 
-    def _load_package(self, package_dir: Path) -> WorkflowDefinition:
+    def _load_package_with_versions(self, package_dir: Path) -> None:
+        definition = self._load_package(package_dir)
+        if definition.id in self._definitions:
+            raise ValueError(
+                f"WORKFLOW_INVALID: duplicate workflow id '{definition.id}' in {self.root}"
+            )
+        self._register(definition)
+        self._definitions[definition.id] = definition
+        versions_dir = package_dir / "versions"
+        if not versions_dir.is_dir():
+            return
+        for version_dir in sorted(path for path in versions_dir.iterdir() if path.is_dir()):
+            manifest_path = version_dir / "workflow.yaml"
+            if not manifest_path.is_file():
+                raise ValueError(
+                    f"WORKFLOW_INVALID: kept version '{version_dir}' has no workflow.yaml"
+                )
+            kept = self._load_package(version_dir, require_response_schemas=True)
+            if kept.id != definition.id:
+                raise ValueError(
+                    f"WORKFLOW_INVALID: kept version '{version_dir}' declares id "
+                    f"'{kept.id}', not its package's id '{definition.id}'"
+                )
+            if kept.version != version_dir.name:
+                raise ValueError(
+                    f"WORKFLOW_INVALID: kept version '{version_dir}' declares version "
+                    f"'{kept.version}', not its directory's name"
+                )
+            self._register(kept)
+
+    def _register(self, definition: WorkflowDefinition) -> None:
+        key = (definition.id, definition.version)
+        if key in self._versions:
+            raise ValueError(
+                f"WORKFLOW_INVALID: duplicate workflow '{definition.id}' "
+                f"version '{definition.version}'"
+            )
+        self._versions[key] = definition
+
+    @staticmethod
+    def _validate_owned_path_order(workflow: WorkflowDefinition) -> None:
+        """Refuse a stage that lists a protected sub-path before its own paths.
+
+        A workflow may give one stage a path under another stage's section.  The
+        projection emits a stage's owned paths in declaration order, so a
+        sub-path listed before the stage's other owned paths would show that
+        sub-path's heading first.  The declaration is refused by name instead of
+        being reordered silently.
+        """
+        protected = _protected_sub_paths(workflow)
+        for stage in workflow.stages:
+            first_protected: str | None = None
+            for owned in stage.owned_paths:
+                normalized = _normalized_owned_path(owned)
+                if normalized in protected:
+                    if first_protected is None:
+                        first_protected = normalized
+                    continue
+                if first_protected is None:
+                    continue
+                broader, broader_owner = protected[first_protected]
+                raise ValueError(
+                    f"WORKFLOW_STAGE_INVALID: stage '{stage.id}' in workflow "
+                    f"'{workflow.id}' version '{workflow.version}' lists protected "
+                    f"sub-path '{first_protected}' before its own path '{normalized}'; "
+                    f"'{first_protected}' lies under '{broader}', owned by stage "
+                    f"'{broader_owner}', and must follow the stage's other owned paths"
+                )
+
+    def _load_package(
+        self, package_dir: Path, *, require_response_schemas: bool = False
+    ) -> WorkflowDefinition:
         manifest = yaml.safe_load((package_dir / "workflow.yaml").read_text())
         if not isinstance(manifest, dict):
             raise ValueError("WORKFLOW_INVALID: workflow.yaml must be a mapping")
@@ -978,7 +1928,7 @@ class WorkflowRegistry:
                 raise ValueError(f"WORKFLOW_INVALID: missing instructions file {instructions_file}")
             instructions = instructions_file.read_text()
         theory_templates = self._load_theory_templates(package_dir, manifest)
-        return WorkflowDefinition(
+        definition = WorkflowDefinition(
             id=str(manifest.get("id")),
             version=str(manifest.get("version", "1.0")),
             title=str(manifest.get("title", "")),
@@ -988,7 +1938,51 @@ class WorkflowRegistry:
             stages=tuple(stages),
             invalidation=invalidation,
             theory_templates=theory_templates,
+            response_schemas=self._load_response_schemas(
+                package_dir, required=require_response_schemas
+            ),
         )
+        self._validate_owned_path_order(definition)
+        return definition
+
+    @staticmethod
+    def _load_response_schemas(package_dir: Path, *, required: bool) -> dict[str, dict[str, Any]]:
+        """Load a package's response contracts, which a kept version must carry.
+
+        A top-level package that has no ``schemas/`` keeps today's fallback: its
+        requests and validation fall back to the pydantic contracts alone, as
+        the repository's test workflows behave. A kept version must be
+        self-contained, because it is the whole record of what its sessions run
+        against; a missing or malformed contract is refused at load.
+        """
+        schemas: dict[str, dict[str, Any]] = {}
+        for name in RESPONSE_SCHEMA_NAMES:
+            path = package_dir / "schemas" / name
+            if not path.is_file():
+                if required:
+                    raise ValueError(
+                        f"WORKFLOW_INVALID: kept version '{package_dir.name}' is missing "
+                        f"response schema 'schemas/{name}'"
+                    )
+                continue
+            try:
+                payload = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                if required:
+                    raise ValueError(
+                        f"WORKFLOW_INVALID: kept version '{package_dir.name}' has an invalid "
+                        f"response schema 'schemas/{name}': {exc}"
+                    ) from exc
+                continue
+            if not isinstance(payload, dict):
+                if required:
+                    raise ValueError(
+                        f"WORKFLOW_INVALID: kept version '{package_dir.name}' response schema "
+                        f"'schemas/{name}' must be a JSON object"
+                    )
+                continue
+            schemas[name] = payload
+        return schemas
 
     @staticmethod
     def _validate_dependencies(stages: tuple[WorkflowStage, ...]) -> None:
@@ -1105,17 +2099,43 @@ class WorkflowRegistry:
             template_texts[key] = resolved.read_text()
         return stage.model_copy(update={"template_texts": template_texts})
 
-    def get(self, workflow_id: str) -> WorkflowDefinition:
+    def get(self, workflow_id: str, version: str | None = None) -> WorkflowDefinition:
+        """Serve the latest definition, or exactly the version a session recorded.
+
+        A version the registry does not hold is refused by name, before anything
+        a caller would do with the definition: a session must never be routed to
+        whatever package the root happens to point at now.
+        """
+        if version is None:
+            try:
+                definition = self._definitions[workflow_id]
+            except KeyError as exc:
+                raise NotFoundError(f"WORKFLOW_INVALID: unknown workflow '{workflow_id}'") from exc
+            return definition.model_copy(deep=True)
         try:
-            definition = self._definitions[workflow_id]
-        except KeyError as exc:
-            raise NotFoundError(f"WORKFLOW_INVALID: unknown workflow '{workflow_id}'") from exc
+            definition = self._versions[(workflow_id, version)]
+        except KeyError:
+            # A session names the version it recorded; if its whole package has
+            # since gone, that version is not held either, and the refusal still
+            # has to name it instead of reporting a workflow the caller knew.
+            held = ", ".join(self.versions_held(workflow_id)) or "(none)"
+            raise ValueError(
+                f"WORKFLOW_VERSION_UNKNOWN: workflow '{workflow_id}' version "
+                f"'{version}' is not held; held versions: {held}"
+            ) from None
         return definition.model_copy(deep=True)
+
+    def versions_held(self, workflow_id: str) -> tuple[str, ...]:
+        return tuple(
+            sorted(version for (held_id, version) in self._versions if held_id == workflow_id)
+        )
 
     def list(self) -> list[WorkflowDefinition]:
         return [definition.model_copy(deep=True) for definition in self._definitions.values()]
 
     def theory_templates(self) -> dict[str, dict[str, Any]]:
+        # Compile-time templates stay the latest version's: a kept version is a
+        # session's record, not a second set of site-wide theory functions.
         result: dict[str, dict[str, Any]] = {}
         for definition in self._definitions.values():
             for template_id, template in definition.theory_templates.items():
@@ -1473,6 +2493,8 @@ class ElicitationTurn(BaseModel):
     evaluation: dict[str, Any] | None = None
     provider: str | None = None
     model: str | None = None
+    # Who recorded this turn. ``None`` for every turn saved before agent mode.
+    recorded_by: str | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
@@ -1509,6 +2531,15 @@ class ElicitationSession(BaseModel):
     workflow_version: str
     model_profile_id: str
     researcher_id: str
+    # The session's mode. A session saved before agent mode loads as guided,
+    # with no agent, because the defaults are the guided values.
+    mode: Literal["guided", "agent"] = "guided"
+    agent_id: str | None = None
+    # Every change of mode, in order: ``from``, ``to``, ``agent_id`` (the agent
+    # entering agent mode, or the one leaving it), ``requested_by``, the
+    # ``stage_id`` current at the change, and ``at``. The empty default loads
+    # sessions saved before the field existed.
+    mode_changes: list[dict[str, Any]] = Field(default_factory=list)
     current_stage: str
     status: Literal[
         "active",
@@ -1525,6 +2556,14 @@ class ElicitationSession(BaseModel):
     turns: list[ElicitationTurn] = Field(default_factory=list)
     pending_patch: dict[str, Any] | None = None
     pending_preview: dict[str, Any] | None = None
+    # The agent that submitted ``pending_patch`` as a proposal, or None when the
+    # pending patch is the researcher's edit or the model's draft. Every path
+    # that sets or clears the pending patch clears this with it.
+    pending_proposed_by: str | None = None
+    # A pending draft kept across an upstream reopen, keyed by its own stage. It
+    # is restored, and removed from here, by the advance that makes that stage
+    # current again. The empty default loads sessions saved before the field.
+    kept_drafts: dict[str, dict[str, Any]] = Field(default_factory=dict)
     last_assistant_attempts: list[dict[str, Any]] = Field(default_factory=list)
     invalidations: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -1834,6 +2873,9 @@ class ElicitationSessionStore:
     def put_pending_patch(self, session_id: str, patch: dict[str, Any] | None) -> None:
         def _mutate(session: ElicitationSession) -> None:
             session.pending_patch = patch
+            # The proposer belongs to the patch: every path that sets or clears
+            # the pending patch clears it in the same save.
+            session.pending_proposed_by = None
 
         self.update(session_id, _mutate)
 
@@ -1897,10 +2939,9 @@ class ElicitationEngine:
         researcher_id: str,
         base_specification_version: int = 1,
         session_id: str | None = None,
+        mode: str = "guided",
+        agent_id: str | None = None,
     ) -> ElicitationSession:
-        workflow = self.registry.get(workflow_id)
-        if not workflow.stages:
-            raise ValueError(f"WORKFLOW_INVALID: workflow '{workflow_id}' has no stages")
         if session_id:
             try:
                 existing = self.store.get(session_id)
@@ -1918,7 +2959,13 @@ class ElicitationEngine:
                         f"specification '{existing.specification_id}' (workflow "
                         f"'{existing.workflow_id}'), not '{specification_id}' ({workflow_id})"
                     )
+                # An existing session keeps the definition it recorded, so a
+                # reissued start is a read of that definition, not of the latest.
+                self.registry.get(existing.workflow_id, existing.workflow_version)
                 return existing
+        workflow = self.registry.get(workflow_id)
+        if not workflow.stages:
+            raise ValueError(f"WORKFLOW_INVALID: workflow '{workflow_id}' has no stages")
         first = workflow.stages[0]
         session = ElicitationSession(
             session_id=str(session_id or uuid.uuid4()),
@@ -1927,6 +2974,8 @@ class ElicitationEngine:
             workflow_version=workflow.version,
             model_profile_id=model_profile_id,
             researcher_id=researcher_id,
+            mode=cast(Any, mode),
+            agent_id=agent_id,
             current_stage=first.id,
             current_question=first.opening_question,
             base_specification_version=int(base_specification_version),
@@ -1947,8 +2996,17 @@ class ElicitationEngine:
     def require_session(self, session_id: str) -> ElicitationSession:
         return self.store.get(session_id)
 
+    def workflow_for(self, session: ElicitationSession) -> WorkflowDefinition:
+        """The definition exactly as the session recorded it.
+
+        Every action on an existing session goes through this, so a version the
+        registry no longer holds is refused here, before any cache lookup or
+        write, instead of being served by whatever version is latest.
+        """
+        return self.registry.get(session.workflow_id, session.workflow_version)
+
     def stage_for(self, session: ElicitationSession) -> tuple[WorkflowDefinition, Any]:
-        workflow = self.registry.get(session.workflow_id)
+        workflow = self.workflow_for(session)
         return workflow, workflow.stage(session.current_stage)
 
     def record_researcher_answer(
@@ -1975,6 +3033,39 @@ class ElicitationEngine:
             session.session_id,
             lambda stored: stored.__dict__.update(session.model_copy(deep=True).__dict__),
         )
+        return turn
+
+    def record_agent_statement(
+        self,
+        session_id: str,
+        *,
+        answer: str,
+        recorded_by: str,
+        question: str | None = None,
+    ) -> ElicitationTurn:
+        """Append a statement the agent recorded, as a turn, without a model call.
+
+        The turn carries its recorder and the current stage and question. It
+        is the only thing this writes: unlike an assistant-evaluated answer it
+        leaves the stage's turn count and decision coverage untouched, so the
+        agent's statement does not advance the guided clarification loop.
+        """
+        turn: ElicitationTurn | None = None
+
+        def _mutate(stored: ElicitationSession) -> None:
+            nonlocal turn
+            turn = ElicitationTurn(
+                id=len(stored.turns) + 1,
+                stage_id=stored.current_stage,
+                question=stored.current_question if question is None else question,
+                answer=answer,
+                response_mode="free_form",
+                recorded_by=recorded_by,
+            )
+            stored.turns = [*stored.turns, turn]
+
+        self.store.update(session_id, _mutate)
+        assert turn is not None
         return turn
 
     def transition(

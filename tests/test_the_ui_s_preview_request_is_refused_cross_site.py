@@ -33,7 +33,8 @@ def _ui_preview_method(html: str) -> str:
 def test_the_ui_s_preview_request_works_from_its_page_and_not_from_another_site(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.test_elicitation_api import ApiScriptedProvider, _drafted_session
+    from tests.elicitation_session_support import _drafted_session
+    from tests.test_elicitation_api import ApiScriptedProvider
 
     monkeypatch.setattr("genesis.service.OpenAICompatibleProvider", ApiScriptedProvider)
     client = TestClient(create_app(tmp_path / "workspace"), base_url=OWN_ORIGIN)

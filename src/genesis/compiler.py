@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -18,7 +20,14 @@ import yaml  # type: ignore[import-untyped]
 from pydantic import ValidationError
 
 from .execution_manifest import _exclusion_reason, build_package_closure, symlink_refusal
-from .information_timing import _predicate_paths, model_effect_problems, timing_diagnostics
+from .information_timing import (
+    KEYED_APPEND_VALUE_TYPES,
+    MODEL_EFFECT_VALUE_TYPES,
+    _predicate_paths,
+    declared_ops,
+    model_effect_problems,
+    timing_diagnostics,
+)
 from .measurement import measurement_diagnostics
 from .providers import split_prompt_roles
 from .runtime import (
@@ -28,13 +37,16 @@ from .runtime import (
     _actor_record_values,
     _ActorRecordError,
     _cap_rule,
+    _is_round_bound,
     _project_rule,
     _resolve_path,
+    context_availability_rule,
     edge_delays,
     expand_protocol_conditions,
 )
 from .schema_validation import PackageSchemaCatalog, SchemaValidationError
 from .specification.models import (
+    STABLE_ID_PATTERN,
     SUPPORTED_MODEL_PROVIDERS,
     ActorSelector,
     DomainSpec,
@@ -210,7 +222,16 @@ class ValidationRecord:
 class ValidationIssue(ValueError):
     def __init__(self, issues: list[ValidationRecord]):
         self.issues = issues
-        super().__init__("\n".join(f"{item.code}: {item.message}" for item in issues))
+        # A message that already names its code (the actor-source check needs
+        # that so an approval refusal carries it) should not print it twice.
+        super().__init__(
+            "\n".join(
+                item.message
+                if item.message.startswith(f"{item.code}: ")
+                else f"{item.code}: {item.message}"
+                for item in issues
+            )
+        )
 
 
 def _exact_file(path: Path) -> bool:
@@ -690,6 +711,137 @@ def _validate_input_producers(
     return errors
 
 
+def _update_type_problem(
+    index: int, state_id: str, op: str, value_type: str, process: Any
+) -> str | None:
+    """Why an update's op cannot apply to its state's declared ``value_type``.
+
+    The table is the one ``STATE_EFFECT_INVALID`` reads. An op the table does
+    not list (``set``, ``remove``, a custom op) fits any type. An ``append``
+    normally fits an array, but a keyed append writes under the acting actor on
+    an object/json state; an update carries no key, so it describes such a
+    write only when its declaring process's append effect on the state is keyed.
+    """
+    allowed = MODEL_EFFECT_VALUE_TYPES.get(op)
+    keyed_append = False
+    if op == "append" and value_type in KEYED_APPEND_VALUE_TYPES and process is not None:
+        keyed_append = any(
+            isinstance(effect, Mapping)
+            and str(effect.get("field")) == state_id
+            and str(effect.get("op", "set")) == "append"
+            and effect.get("key") is not None
+            for effect in process.state_effects or ()
+        )
+        if keyed_append:
+            allowed = KEYED_APPEND_VALUE_TYPES
+    if allowed is None or value_type in allowed:
+        return None
+    if op == "increment":
+        expected = "an integer or number"
+    elif op == "put":
+        expected = "an object or json"
+    elif op == "append" and value_type in KEYED_APPEND_VALUE_TYPES:
+        expected = "an array, or an object/json state its declaring process appends with a key"
+    else:
+        expected = "an array"
+    return (
+        f"DOMAIN_UPDATE_TYPE_INVALID: update {index} on state '{state_id}' uses op '{op}', "
+        f"which fits {expected}, not the state's value_type '{value_type}'"
+    )
+
+
+def _validate_domain_updates(domain: DomainSpec, openness: OpennessSpec) -> list[dict[str, str]]:
+    """Refuse an update whose op its state cannot hold or no process performs.
+
+    ``domain.updates`` says which process changes a state and with which op. The
+    runtime checks writes against ``openness.processes.<id>.state_effects``, so
+    an entry naming a process that declares no effect on its state -- or an
+    effect on it with a different op -- describes a change nobody makes: the
+    state keeps its initial value for the whole run, and whatever reads it -- a
+    ranking counter, a stored concern -- stays at that value in every round.
+    ``STATE_NEVER_WRITTEN`` warns about the state alone and does not catch it.
+    The op must also fit the state's declared ``value_type``: the first domain
+    draft wrote a stated repost count as an ``increment`` on the ``posts``
+    array, and the runtime turned the list into a number.
+    """
+    processes = {str(process.id): process for process in openness.processes}
+    state_types = {str(state.id): str(state.value_type) for state in domain.states}
+    errors: list[dict[str, str]] = []
+    for index, update in enumerate(domain.updates):
+        state_id = str(update.state)
+        op = str(update.op)
+        declared_by = update.declared_by
+        process = processes.get(str(declared_by)) if declared_by is not None else None
+        value_type = state_types.get(state_id)
+        if value_type is not None:
+            type_problem = _update_type_problem(index, state_id, op, value_type, process)
+            if type_problem is not None:
+                errors.append(
+                    {
+                        "code": "DOMAIN_UPDATE_TYPE_INVALID",
+                        "severity": "error",
+                        "dependency_section": "domain",
+                        "path": f"domain.updates.{index}",
+                        "message": type_problem,
+                    }
+                )
+        if declared_by is None:
+            continue
+        process_id = str(declared_by)
+        if process is None:
+            errors.append(
+                {
+                    "code": "DOMAIN_UPDATE_UNPERFORMED",
+                    "severity": "error",
+                    "dependency_section": "domain",
+                    "path": f"domain.updates.{index}",
+                    "message": (
+                        f"DOMAIN_UPDATE_UNPERFORMED: update {index} on state '{state_id}' "
+                        f"for op '{op}' is declared by '{process_id}', but no such process "
+                        f"is declared in openness.processes; no process performs the update"
+                    ),
+                }
+            )
+            continue
+        performed = [
+            effect_op
+            for field, effect_op in declared_ops(process.model_dump(mode="json"))
+            if field == state_id
+        ]
+        if op in performed:
+            continue
+        if performed:
+            names = ", ".join(f"'{name}'" for name in sorted(set(performed)))
+            errors.append(
+                {
+                    "code": "DOMAIN_UPDATE_UNPERFORMED",
+                    "severity": "error",
+                    "dependency_section": "domain",
+                    "path": f"domain.updates.{index}",
+                    "message": (
+                        f"DOMAIN_UPDATE_UNPERFORMED: update {index} on state '{state_id}' "
+                        f"is declared by process '{process_id}', which performs {names} on "
+                        f"'{state_id}', not '{op}'; no process performs the update as declared"
+                    ),
+                }
+            )
+            continue
+        errors.append(
+            {
+                "code": "DOMAIN_UPDATE_UNPERFORMED",
+                "severity": "error",
+                "dependency_section": "domain",
+                "path": f"domain.updates.{index}",
+                "message": (
+                    f"DOMAIN_UPDATE_UNPERFORMED: update {index} on state '{state_id}' "
+                    f"for op '{op}' is declared by process '{process_id}', which declares "
+                    f"no state effect on '{state_id}'; the state would never change"
+                ),
+            }
+        )
+    return errors
+
+
 def _advise_unwritten_states(domain: DomainSpec, openness: OpennessSpec) -> list[dict[str, Any]]:
     """Flag a declared state nothing writes, naming fixed initial data apart."""
     written = {
@@ -850,7 +1002,7 @@ def _validate_datasets(
     outcomes: Any, domain: DomainSpec, openness: OpennessSpec
 ) -> list[dict[str, str]]:
     """Refuse a dataset the materialiser would build empty or fail on after the run."""
-    from .outcome_plan import ARITHMETIC_OPS, COMPARISON_OPS
+    from .outcome_plan import ARITHMETIC_OPS, COMPARISON_OPS, DATASET_CONDITION_OPS
 
     declared = {
         "artifact_type": {str(item.id) for item in domain.artifacts},
@@ -894,7 +1046,7 @@ def _validate_datasets(
                     f"the materialiser does not implement; it has {', '.join(sorted(table))}",
                 )
             condition_op = str((step.condition or {}).get("op", "eq"))
-            matched = {"eq", "ne", "truthy", "falsy", *COMPARISON_OPS}
+            matched = DATASET_CONDITION_OPS
             if step.op == "conditional" and condition_op not in matched:
                 refuse(
                     "DATASET_OPERATOR_UNKNOWN",
@@ -1579,6 +1731,52 @@ def _validate_engine_fields(openness: OpennessSpec, source: Path) -> list[dict[s
 # The envelope _load_empirical_data wraps an imported asset in.
 EMPIRICAL_ENVELOPE = frozenset({"origin", "data_source", "rows"})
 
+# The shape a state id must have. A source's first segment names a state, so a
+# segment that cannot have this shape is not a state id, and openness, which
+# owns the source, has to refuse it -- including when the state is seeded
+# empirically and its ``state_field`` used as the source. The pattern is
+# ``StableId``'s, so the check and the model cannot drift apart.
+STATE_ID_PATTERN = STABLE_ID_PATTERN
+_STATE_ID = re.compile(STATE_ID_PATTERN)
+
+
+def _state_id_suggestion(segment: str) -> str:
+    """The conforming state id closest to ``segment``, or '' when none exists.
+
+    An openness draft may use a display name for a state -- ``official_accounts``
+    for the state id ``official-accounts``. Lowercasing and folding each run
+    outside ``[a-z0-9]`` into one ``-`` recovers the id its author meant. When
+    the result still cannot be a state id (it starts with a digit, or is empty),
+    there is no id to suggest and the caller states the pattern instead.
+    """
+    candidate = re.sub(r"[^a-z0-9]+", "-", segment.lower()).strip("-")
+    return candidate if _STATE_ID.fullmatch(candidate) else ""
+
+
+def _actor_source_not_state_id(source: str, root: str, path: str, *, per: bool) -> dict[str, str]:
+    """Refuse a source whose first segment can never be a state id."""
+    suggestion = _state_id_suggestion(root)
+    if suggestion:
+        fix = f"name it '{suggestion}' so it can name a declared state"
+    else:
+        fix = f"no conforming id can be suggested; state ids match {STATE_ID_PATTERN}"
+    kind = "per source" if per else "actor source"
+    # A one-segment source *is* its root, so "starts from" would name it twice;
+    # a dotted source's root differs and carries information.
+    if source == root:
+        refused = f"{kind} '{source}' is not a state id; {fix}"
+    else:
+        refused = f"{kind} '{source}' starts from '{root}', which is not a state id; {fix}"
+    return {
+        # The approval path renders only the message, not the code, so the
+        # message names the code; otherwise the refusal would not say which
+        # check refused it.
+        "code": "ACTOR_SOURCE_NOT_STATE_ID",
+        "severity": "error",
+        "path": path,
+        "message": f"ACTOR_SOURCE_NOT_STATE_ID: {refused}",
+    }
+
 
 def _validate_actor_sources(
     domain: DomainSpec, openness: OpennessSpec, warnings: list[dict[str, Any]] | None = None
@@ -1590,6 +1788,13 @@ def _validate_actor_sources(
     the build has been paid for. The usual mistake is naming the collection
     rather than the state that holds it -- ``creators`` where the state is
     ``population`` and the path is ``population.creators``.
+
+    A source whose first segment does not match ``STATE_ID_PATTERN`` is not a
+    state id, even when it names an empirically seeded state: a seeded state
+    used as an actor source must have a kebab-case ``state_field``. That is
+    refused before the declared-state check, with its own code and no dependency
+    on the domain, so openness reports it as a blocking error rather than
+    deferring it to a later stage that can only rename the state.
     """
     warnings = [] if warnings is None else warnings
     states = {str(state.id) for state in domain.states}
@@ -1619,8 +1824,26 @@ def _validate_actor_sources(
             # The segment after the root is the outer actor's own id, bound at
             # expansion; only the root has to be a state declared up front.
             per_root = per_source.partition(".")[0]
-            if per_root not in states:
+            if "${" not in per_root and not _STATE_ID.fullmatch(per_root):
+                # The root is the state; a ``${actor}`` root binds a later
+                # segment and is not a state id to check here.
+                errors.append(
+                    _actor_source_not_state_id(
+                        per_source,
+                        per_root,
+                        f"openness.processes.{process.id}.actors.per.source",
+                        per=True,
+                    )
+                )
+            elif per_root not in states:
                 known = ", ".join(sorted(states)) or "none"
+                if per_source == per_root:
+                    refused = f"per source '{per_source}' is not a declared state"
+                else:
+                    refused = (
+                        f"per source '{per_source}' starts from '{per_root}', "
+                        "which is not a declared state"
+                    )
                 errors.append(
                     {
                         "code": "ACTOR_SOURCE_UNKNOWN",
@@ -1628,8 +1851,7 @@ def _validate_actor_sources(
                         "dependency_section": "domain",
                         "path": f"openness.processes.{process.id}.actors.per.source",
                         "message": (
-                            f"per source '{per_source}' starts from '{per_root}', which is not "
-                            f"a declared state (declared: {known}); name the state that holds "
+                            f"{refused} (declared: {known}); name the state that holds "
                             "each actor's own records"
                         ),
                     }
@@ -1638,6 +1860,19 @@ def _validate_actor_sources(
         if not isinstance(source, str) or not source:
             continue
         root, _, rest = source.partition(".")
+        if not _STATE_ID.fullmatch(root):
+            # A first segment that cannot be a state id is openness's fault,
+            # not the domain's: refuse it here and do not also report that no
+            # state declares it, which would point at the later stage.
+            errors.append(
+                _actor_source_not_state_id(
+                    source,
+                    root,
+                    f"openness.processes.{process.id}.actors.source",
+                    per=False,
+                )
+            )
+            continue
         if root in states:
             # An empirically seeded state holds a fixed envelope -- origin,
             # data_source, rows -- so a deeper path into it is decidable even
@@ -1677,6 +1912,10 @@ def _validate_actor_sources(
                 )
             continue
         known = ", ".join(sorted(states)) or "none"
+        if source == root:
+            refused = f"actor source '{source}' is not a declared state"
+        else:
+            refused = f"actor source '{source}' starts from '{root}', which is not a declared state"
         errors.append(
             {
                 "code": "ACTOR_SOURCE_UNKNOWN",
@@ -1684,8 +1923,7 @@ def _validate_actor_sources(
                 "dependency_section": "domain",
                 "path": f"openness.processes.{process.id}.actors.source",
                 "message": (
-                    f"actor source '{source}' starts from '{root}', which is not a declared "
-                    f"state (declared: {known}); name the state that holds the records, "
+                    f"{refused} (declared: {known}); name the state that holds the records, "
                     "as a dotted path if they are nested"
                 ),
             }
@@ -1693,17 +1931,74 @@ def _validate_actor_sources(
     return errors
 
 
-def _advise_inert_deterministic_processes(openness: OpennessSpec) -> list[dict[str, Any]]:
-    """Flag a deterministic process that declares work its executor cannot do.
+def _state_effect_not_state_id(process_id: str, field: str, path: str) -> dict[str, str]:
+    """Refuse a state-effect field that can never name a declared state."""
+    suggestion = _state_id_suggestion(field)
+    if suggestion:
+        fix = f"name it '{suggestion}' so it can name a declared state"
+    else:
+        fix = f"no conforming id can be suggested; state ids match {STATE_ID_PATTERN}"
+    return {
+        # The approval path renders only the message, not the code, so the
+        # message names the code; otherwise the refusal would not say which
+        # check refused it.
+        "code": "STATE_EFFECT_NOT_STATE_ID",
+        "severity": "error",
+        "path": path,
+        "message": (
+            f"STATE_EFFECT_NOT_STATE_ID: process '{process_id}' declares state effect "
+            f"field '{field}', which is not a state id; {fix}"
+        ),
+    }
 
-    The mode's executor returns ``{}``. A package may still intend to supply the
-    callable as a run-time override, so this is advice rather than a refusal --
-    but without one, every declared output goes unproduced and every declared
-    effect writes from nothing, silently.
+
+def _validate_state_effects(openness: OpennessSpec) -> list[dict[str, str]]:
+    """Refuse a state-effect field that is not a state id.
+
+    ``domain.states`` holds ``StableId`` ids, so a state-effect field that is not
+    lowercase kebab-case names a state the domain can never declare, and the run
+    can never perform the effect. Openness owns the field, so the refusal carries
+    no ``dependency_section``: the openness preview and approval see it as a
+    blocking error instead of deferring it to the domain stage, which could only
+    report that no such state exists.
+
+    Only a mapping effect has a ``field``; a bare-string effect is refused by the
+    schema before this check runs, so it is left alone here.
     """
-    advisories: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for process in openness.processes:
+        for effect in process.state_effects or ():
+            if not isinstance(effect, Mapping):
+                continue
+            field = effect.get("field")
+            if not isinstance(field, str) or not field:
+                continue
+            if _STATE_ID.fullmatch(field):
+                continue
+            errors.append(
+                _state_effect_not_state_id(
+                    str(process.id),
+                    field,
+                    f"openness.processes.{process.id}.state_effects",
+                )
+            )
+    return errors
+
+
+def _validate_inert_deterministic_processes(openness: OpennessSpec) -> list[dict[str, Any]]:
+    """Refuse a deterministic process that declares work its executor cannot do.
+
+    The mode's executor returns ``{}``. A package may intend to supply the
+    callable as a run-time override, and says so with
+    ``executor.supplied_at_run_time: true``; without either, every declared
+    output goes unproduced and every declared effect writes from nothing,
+    silently. The error names the process and both ways to produce its work.
+    """
+    errors: list[dict[str, Any]] = []
     for process in openness.processes:
         if process.executor.mode != "deterministic":
+            continue
+        if process.executor.supplied_at_run_time:
             continue
         declared = []
         if process.outputs:
@@ -1712,19 +2007,21 @@ def _advise_inert_deterministic_processes(openness: OpennessSpec) -> list[dict[s
             declared.append(f"{len(process.state_effects)} state effect(s)")
         if not declared:
             continue
-        advisories.append(
+        errors.append(
             {
                 "code": "EXECUTOR_INERT",
-                "severity": "warning",
+                "severity": "error",
                 "path": f"openness.processes.{process.id}.executor",
                 "message": (
                     f"process '{process.id}' declares {' and '.join(declared)} but its "
                     "deterministic executor produces nothing; bind mode 'computational' "
-                    "with an entry_point, or supply a run-time executor override"
+                    "with parameters.entry_point in module:attribute form, or mark the "
+                    "executor supplied_at_run_time: true when the run supplies the "
+                    "callable as an executor override"
                 ),
             }
         )
-    return advisories
+    return errors
 
 
 def _advise_dead_context_policies(
@@ -1799,6 +2096,612 @@ def _advise_unfed_feedback_slots(domain: DomainSpec, theory: TheorySpec) -> list
     return advisories
 
 
+def _resolvable_condition_paths(protocol: Mapping[str, Any]) -> set[str]:
+    """The ``condition.…`` paths a protocol's expanded conditions make readable.
+
+    Raises ``ValueError`` exactly as ``expand_protocol_conditions`` does, so a
+    caller that cannot read the protocol reports its own refusal instead.
+    """
+    resolvable: set[str] = set()
+    for condition in expand_protocol_conditions(protocol):
+        for key, value in condition.items():
+            if key == "factors" and isinstance(value, Mapping):
+                resolvable.update(f"condition.factors.{name}" for name in value)
+            else:
+                resolvable.add(f"condition.{key}")
+    return resolvable
+
+
+_OPERATION_KEYS: dict[str, frozenset[str]] = {
+    "route": frozenset({"id", "op", "from", "item_key", "relation", "select", "writes"}),
+    "aggregate": frozenset({"id", "op", "from", "where", "group_by", "aggregates", "writes"}),
+    "rank": frozenset({"id", "op", "from", "where", "order_by", "k", "writes"}),
+}
+
+
+def _validate_operations_processes(loaded: dict[str, Any]) -> list[dict[str, str]]:
+    """Refuse a malformed or undeclared ``mode: operations`` process at compile.
+
+    The runtime's ``OperationsExecutor`` used to be the first check, when a run
+    built its executors: a malformed list, an unknown op, a forward result
+    reference or an undeclared write failed only then, and route's grammar
+    failed only at the first invocation. This mirrors the build's refusals (and
+    T3's stricter route, key and ``item_key`` rules) at compile, reporting every
+    problem with its code and path so an author sees them together.
+    """
+    from .runtime import _AGGREGATE_OPS, CORE_OPERATIONS, OperationsExecutor, _validate_condition
+
+    errors: list[dict[str, str]] = []
+    domain = loaded["domain"]
+    domain_states = {str(state.id) for state in domain.states}
+    state_value_types = {
+        str(state.id): str(getattr(state, "value_type", "object")) for state in domain.states
+    }
+    resolved_policies = {
+        str(policy.get("id")): policy for policy in _resolve_context_policies(domain)
+    }
+    try:
+        condition_paths: set[str] | None = _resolvable_condition_paths(
+            loaded["protocol"].model_dump(mode="json")
+        )
+    except ValueError:
+        condition_paths = None
+
+    def add(code: str, path: str, message: str, *, dependency_section: str = "openness") -> None:
+        errors.append(
+            {
+                "code": code,
+                "severity": "error",
+                "dependency_section": dependency_section,
+                "path": path,
+                "message": message,
+            }
+        )
+
+    def one_actor_per_invocation(process: Any) -> bool:
+        actors = process.actors
+        if actors is None:
+            return False
+        if isinstance(actors, list):
+            return bool(actors)
+        return bool(getattr(actors, "fan_out", True)) and getattr(actors, "per", None) is None
+
+    def fans_out(process: Any) -> bool:
+        actors = process.actors
+        if actors is None:
+            return False
+        if isinstance(actors, list):
+            return bool(actors)
+        return bool(getattr(actors, "fan_out", True))
+
+    def known_source(source: str, input_ids: set[str]) -> bool:
+        roots = (
+            "events",
+            "feedback",
+            "exchanges",
+            "actor.ids",
+            "phase",
+            "protocol.phase",
+            "time",
+        )
+        if any(source == root or source.startswith(f"{root}.") for root in roots):
+            return True
+        if source == "inputs" or source.startswith("inputs."):
+            return bool(input_ids)
+        if source == "artifacts" or source.startswith("artifacts."):
+            parts = source.split(".")
+            return len(parts) >= 2 and parts[1] in input_ids
+        if source == "state" or source.startswith("state."):
+            parts = source.split(".")
+            if len(parts) >= 2 and parts[1] in domain_states:
+                return True
+        for state in domain_states:
+            if source == state or source.startswith(f"{state}."):
+                return True
+        if source == "condition" or source.startswith("condition."):
+            if condition_paths is None:
+                return True
+            return any(source == path or source.startswith(f"{path}.") for path in condition_paths)
+        return False
+
+    def read_admitted(source: str, allows: tuple[str, ...]) -> bool:
+        for free in ("actor.ids", "phase", "protocol.phase", "time"):
+            if source == free or source.startswith(f"{free}."):
+                return True
+        if source == "artifacts" or source.startswith("artifacts."):
+            return any(entry == "inputs" or entry.startswith("inputs.") for entry in allows)
+        return _path_equals_or_beneath(source, allows)
+
+    def list_state_name(source: str) -> str | None:
+        if source in domain_states:
+            return source
+        if source.startswith("state."):
+            candidate = source.removeprefix("state.")
+            if candidate in domain_states:
+                return candidate
+        return None
+
+    safety = OperationsExecutor._safe_path
+
+    for process in loaded["openness"].processes:
+        if process.executor.mode != "operations":
+            continue
+        parameters = getattr(process.executor, "parameters", None) or {}
+        input_ids = {str(item) for item in (process.inputs or ())}
+        allows = _effective_context_allows(process, resolved_policies)
+        one_actor = one_actor_per_invocation(process)
+        process_fans_out = fans_out(process)
+
+        def unknown_source_is_domain_caused(source_text: str) -> bool:
+            roots = (
+                "events",
+                "feedback",
+                "exchanges",
+                "actor.ids",
+                "phase",
+                "protocol.phase",
+                "time",
+                "inputs",
+                "artifacts",
+                "condition",
+            )
+            return not any(
+                source_text == root or source_text.startswith(f"{root}.") for root in roots
+            )
+
+        def check_source(
+            path: str, source_text: str, process_inputs: set[str], process_allows: tuple[str, ...]
+        ) -> None:
+            if not known_source(source_text, process_inputs):
+                add(
+                    "OPERATION_SOURCE_UNKNOWN",
+                    path,
+                    f"'{source_text}' names no declared state, process input or context path",
+                    dependency_section=(
+                        "domain" if unknown_source_is_domain_caused(source_text) else "openness"
+                    ),
+                )
+            elif not read_admitted(source_text, process_allows):
+                add(
+                    "OPERATION_READ_NOT_ALLOWED",
+                    path,
+                    f"reads '{source_text}', which the process context policy does not admit",
+                    dependency_section="domain",
+                )
+
+        def _check_where_reads(
+            operation: Mapping[str, Any],
+            operation_path: str,
+            process_allows: tuple[str, ...],
+        ) -> None:
+            checked: set[str] = set()
+            for raw_path in _predicate_paths(operation.get("where")):
+                path = str(raw_path)
+                if path == "record" or path.startswith("record.") or path in checked:
+                    continue
+                checked.add(path)
+                if not read_admitted(path, process_allows):
+                    add(
+                        "OPERATION_READ_NOT_ALLOWED",
+                        f"{operation_path}.where",
+                        f"reads '{path}', which the process context policy does not admit",
+                        dependency_section="domain",
+                    )
+
+        base = f"openness.processes.{process.id}.executor.parameters"
+        if not isinstance(parameters, Mapping):
+            add(
+                "OPERATION_PARAMETERS_INVALID",
+                f"{base}.operations",
+                "operations executor requires a mapping with an 'operations' list",
+            )
+            continue
+        operations = parameters.get("operations")
+        if not isinstance(operations, list) or not operations:
+            add(
+                "OPERATION_PARAMETERS_INVALID",
+                f"{base}.operations",
+                "operations executor requires a non-empty 'operations' list",
+            )
+        for key in parameters:
+            if key != "operations":
+                add(
+                    "OPERATION_PARAMETERS_INVALID",
+                    f"{base}.{key}",
+                    f"unknown executor parameter '{key}'; the operations executor takes only "
+                    "'operations'",
+                )
+        if not isinstance(operations, list):
+            continue
+
+        declared_outputs = {
+            str(getattr(output, "artifact_type", output)) for output in (process.outputs or ())
+        }
+        declared_effects: list[tuple[str, str, Any]] = []
+        for effect in process.state_effects or ():
+            if isinstance(effect, str):
+                declared_effects.append((effect, "set", None))
+            elif isinstance(effect, Mapping) and effect.get("field") is not None:
+                declared_effects.append(
+                    (
+                        str(effect["field"]),
+                        str(effect.get("op", "set")),
+                        effect.get("key"),
+                    )
+                )
+
+        seen_ids: set[str] = set()
+        for index, operation in enumerate(operations):
+            op_path = f"{base}.operations.{index}"
+            if not isinstance(operation, Mapping):
+                add(
+                    "OPERATION_PARAMETERS_INVALID",
+                    op_path,
+                    f"operations entry {index} must be a mapping",
+                )
+                continue
+            op_value = operation.get("op")
+            op = op_value if isinstance(op_value, str) else ""
+            if op not in CORE_OPERATIONS:
+                described = f"'{op_value}'" if "op" in operation else "no 'op'"
+                add(
+                    "OPERATION_UNKNOWN",
+                    op_path,
+                    f"unsupported operation {described}; expected one of "
+                    f"{', '.join(CORE_OPERATIONS)}",
+                )
+            else:
+                allowed = _OPERATION_KEYS[op]
+                for key in operation:
+                    if key not in allowed:
+                        add(
+                            "OPERATION_PARAMETERS_INVALID",
+                            f"{op_path}.{key}",
+                            f"unknown key '{key}' for a {op} operation",
+                        )
+            new_id: str | None = None
+            if "id" in operation:
+                raw_id = operation.get("id")
+                if not isinstance(raw_id, str) or not raw_id:
+                    add(
+                        "OPERATION_PARAMETERS_INVALID",
+                        f"{op_path}.id",
+                        "operation id must be a non-empty string",
+                    )
+                else:
+                    if raw_id in seen_ids:
+                        add(
+                            "OPERATION_PARAMETERS_INVALID",
+                            f"{op_path}.id",
+                            f"duplicate operation id '{raw_id}'",
+                        )
+                    new_id = raw_id
+            source = operation.get("from")
+            if not isinstance(source, str) or not source:
+                add(
+                    "OPERATION_PARAMETERS_INVALID",
+                    f"{op_path}.from",
+                    "operation requires a non-empty string 'from'",
+                )
+            elif source.startswith("result:"):
+                ref = source.split(":", 1)[1]
+                if ref not in seen_ids:
+                    add(
+                        "OPERATION_RESULT_UNKNOWN",
+                        f"{op_path}.from",
+                        f"'{source}' names no earlier operation",
+                    )
+            else:
+                check_source(f"{op_path}.from", source, input_ids, allows)
+            if op == "route":
+                if not one_actor:
+                    add(
+                        "OPERATION_ACTOR_REQUIRED",
+                        op_path,
+                        "route requires exactly one acting actor per invocation",
+                    )
+                item_key = operation.get("item_key")
+                if not safety(item_key):
+                    add(
+                        "OPERATION_PARAMETERS_INVALID",
+                        f"{op_path}.item_key",
+                        "route requires a safe dotted 'item_key' path",
+                    )
+                if "select" in operation:
+                    select = operation.get("select")
+                    if (
+                        not isinstance(select, list)
+                        or not select
+                        or any(not safety(path) for path in select)
+                    ):
+                        add(
+                            "OPERATION_PARAMETERS_INVALID",
+                            f"{op_path}.select",
+                            "route 'select' must be a non-empty list of safe dotted paths",
+                        )
+                relation = operation.get("relation")
+                if not isinstance(relation, Mapping):
+                    add(
+                        "OPERATION_RELATION_INVALID",
+                        f"{op_path}.relation",
+                        "route requires a relation mapping",
+                    )
+                else:
+                    relation_base = f"{op_path}.relation"
+                    relation_source = relation.get("from")
+                    if not isinstance(relation_source, str) or not relation_source:
+                        add(
+                            "OPERATION_RELATION_INVALID",
+                            f"{relation_base}.from",
+                            "route relation requires a non-empty string 'from'",
+                        )
+                    elif relation_source.startswith("result:"):
+                        ref = relation_source.split(":", 1)[1]
+                        if ref not in seen_ids:
+                            add(
+                                "OPERATION_RESULT_UNKNOWN",
+                                f"{relation_base}.from",
+                                f"'{relation_source}' names no earlier operation",
+                            )
+                    else:
+                        check_source(f"{relation_base}.from", relation_source, input_ids, allows)
+                        list_state = list_state_name(relation_source)
+                        if (
+                            list_state is not None
+                            and state_value_types.get(list_state) == "array"
+                            and "list_field" not in relation
+                        ):
+                            add(
+                                "OPERATION_RELATION_INVALID",
+                                f"{relation_base}.list_field",
+                                f"relation over list state '{list_state}' requires 'list_field'",
+                            )
+                    if relation.get("keyed_by") not in ("item", "actor"):
+                        add(
+                            "OPERATION_RELATION_INVALID",
+                            f"{relation_base}.keyed_by",
+                            "route relation 'keyed_by' must be 'item' or 'actor'",
+                        )
+                    for field in ("id_field", "list_field"):
+                        if field in relation and not safety(relation.get(field)):
+                            add(
+                                "OPERATION_RELATION_INVALID",
+                                f"{relation_base}.{field}",
+                                f"route relation '{field}' must be a safe dotted path",
+                            )
+                    for key in relation:
+                        if key not in {"from", "keyed_by", "id_field", "list_field"}:
+                            add(
+                                "OPERATION_RELATION_INVALID",
+                                f"{relation_base}.{key}",
+                                f"unknown route relation key '{key}'",
+                            )
+            elif op == "aggregate":
+                if "where" in operation:
+                    try:
+                        _validate_condition(operation.get("where"))
+                    except ValueError as exc:
+                        add("OPERATION_PREDICATE_INVALID", f"{op_path}.where", str(exc))
+                    _check_where_reads(operation, op_path, allows)
+                group_by = operation.get("group_by")
+                if not safety(group_by):
+                    add(
+                        "OPERATION_AGGREGATE_INVALID",
+                        f"{op_path}.group_by",
+                        "aggregate requires a safe dotted 'group_by' path",
+                    )
+                aggregates = operation.get("aggregates")
+                if not isinstance(aggregates, list) or not aggregates:
+                    add(
+                        "OPERATION_AGGREGATE_INVALID",
+                        f"{op_path}.aggregates",
+                        "aggregate requires a non-empty 'aggregates' list",
+                    )
+                else:
+                    names: set[str] = set()
+                    for entry_index, entry in enumerate(aggregates):
+                        entry_path = f"{op_path}.aggregates.{entry_index}"
+                        if not isinstance(entry, Mapping):
+                            add(
+                                "OPERATION_AGGREGATE_INVALID",
+                                entry_path,
+                                "aggregate entry must be a mapping",
+                            )
+                            continue
+                        name = entry.get("name")
+                        if not isinstance(name, str) or not name:
+                            add(
+                                "OPERATION_AGGREGATE_INVALID",
+                                f"{entry_path}.name",
+                                "aggregate entry requires a name",
+                            )
+                        elif name == "key":
+                            add(
+                                "OPERATION_AGGREGATE_INVALID",
+                                f"{entry_path}.name",
+                                "aggregate name 'key' is reserved for the group key",
+                            )
+                        else:
+                            if name in names:
+                                add(
+                                    "OPERATION_AGGREGATE_INVALID",
+                                    f"{entry_path}.name",
+                                    f"duplicate aggregate name '{name}'",
+                                )
+                            names.add(name)
+                        aggregate_op = entry.get("op")
+                        if aggregate_op not in _AGGREGATE_OPS:
+                            add(
+                                "OPERATION_AGGREGATE_INVALID",
+                                f"{entry_path}.op",
+                                f"unknown aggregate op '{aggregate_op}'",
+                            )
+                        elif aggregate_op != "count" and not safety(entry.get("field")):
+                            add(
+                                "OPERATION_AGGREGATE_INVALID",
+                                f"{entry_path}.field",
+                                f"aggregate '{name}' requires a safe dotted 'field' path",
+                            )
+            elif op == "rank":
+                if "where" in operation:
+                    try:
+                        _validate_condition(operation.get("where"))
+                    except ValueError as exc:
+                        add("OPERATION_PREDICATE_INVALID", f"{op_path}.where", str(exc))
+                    _check_where_reads(operation, op_path, allows)
+                order_by = operation.get("order_by")
+                if not isinstance(order_by, list) or not order_by:
+                    add(
+                        "OPERATION_ORDER_INVALID",
+                        f"{op_path}.order_by",
+                        "rank requires a non-empty 'order_by' list",
+                    )
+                else:
+                    for entry_index, entry in enumerate(order_by):
+                        entry_path = f"{op_path}.order_by.{entry_index}"
+                        if not isinstance(entry, Mapping):
+                            add(
+                                "OPERATION_ORDER_INVALID",
+                                entry_path,
+                                "order_by entry must be a mapping",
+                            )
+                            continue
+                        if not safety(entry.get("field")):
+                            add(
+                                "OPERATION_ORDER_INVALID",
+                                f"{entry_path}.field",
+                                "order_by entry requires a safe dotted 'field' path",
+                            )
+                        if entry.get("direction") not in ("asc", "desc"):
+                            add(
+                                "OPERATION_ORDER_INVALID",
+                                f"{entry_path}.direction",
+                                "order_by entry requires direction 'asc' or 'desc'",
+                            )
+                if "k" in operation:
+                    k = operation.get("k")
+                    if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+                        add(
+                            "OPERATION_LIMIT_INVALID",
+                            f"{op_path}.k",
+                            "rank 'k' must be a positive integer",
+                        )
+            writes = operation.get("writes")
+            if writes is not None:
+                if not isinstance(writes, list):
+                    add(
+                        "OPERATION_PARAMETERS_INVALID",
+                        f"{op_path}.writes",
+                        "operation writes must be a list",
+                    )
+                else:
+                    for write_index, write in enumerate(writes):
+                        write_path = f"{op_path}.writes.{write_index}"
+                        if not isinstance(write, Mapping):
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                write_path,
+                                "operation write must be a mapping",
+                            )
+                            continue
+                        for key in write:
+                            if key not in {"output", "state", "op", "key"}:
+                                add(
+                                    "OPERATION_PARAMETERS_INVALID",
+                                    f"{write_path}.{key}",
+                                    f"unknown write key '{key}'",
+                                )
+                        has_output = "output" in write
+                        has_state = "state" in write
+                        if has_output == has_state:
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                write_path,
+                                "operation write must name exactly one of 'output' or 'state'",
+                            )
+                            continue
+                        if has_output:
+                            artifact = str(write["output"])
+                            if artifact not in declared_outputs:
+                                add(
+                                    "OPERATION_WRITE_UNDECLARED",
+                                    write_path,
+                                    f"undeclared output '{artifact}'",
+                                )
+                            continue
+                        state = str(write["state"])
+                        state_op_value = write.get("op", "set")
+                        state_op = str(state_op_value)
+                        key_present = "key" in write
+                        key_value = write.get("key")
+                        if not isinstance(state_op_value, str) or state_op_value not in (
+                            "set",
+                            "put",
+                            "append",
+                        ):
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                f"{write_path}.op",
+                                "state write op must be 'set', 'put' or 'append', not "
+                                f"'{state_op_value}'",
+                            )
+                        if key_present and key_value != "actor":
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                f"{write_path}.key",
+                                f"state write key must be 'actor', not '{key_value}'",
+                            )
+                        elif state_op_value in ("put", "append") and not key_present:
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                f"{write_path}.key",
+                                f"state write op '{state_op}' requires key 'actor'",
+                            )
+                        if state_op_value == "set" and key_present:
+                            add(
+                                "OPERATION_PARAMETERS_INVALID",
+                                f"{write_path}.key",
+                                "state write with op 'set' takes no key",
+                            )
+                        matched = any(
+                            field == state and declared_op == state_op and declared_key == key_value
+                            for field, declared_op, declared_key in declared_effects
+                        )
+                        if state not in domain_states or not matched:
+                            key_text = f" and key '{key_value}'" if key_value is not None else ""
+                            add(
+                                "OPERATION_WRITE_UNDECLARED",
+                                write_path,
+                                f"undeclared state write to '{state}' with op '{state_op}'"
+                                f"{key_text}",
+                                dependency_section=(
+                                    "domain" if state not in domain_states else "openness"
+                                ),
+                            )
+                        if not one_actor and key_value == "actor":
+                            add(
+                                "OPERATION_ACTOR_REQUIRED",
+                                write_path,
+                                "a keyed state write requires exactly one acting actor per "
+                                "invocation",
+                            )
+                        if (
+                            process_fans_out
+                            and state_op_value == "set"
+                            and state_value_types.get(state) in {"object", "json"}
+                        ):
+                            add(
+                                "OPERATION_WHOLE_WRITE_CONFLICT",
+                                write_path,
+                                f"whole 'set' of {state_value_types.get(state)} state '{state}' "
+                                "in a fanned-out process conflicts with sibling writes",
+                                dependency_section="domain",
+                            )
+            if new_id is not None:
+                seen_ids.add(new_id)
+    return errors
+
+
 def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
     """Refuse a ``condition.<factor>`` path naming no declared factor.
 
@@ -1816,9 +2719,8 @@ def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
     # treatment never arrived still ran, still reported, and read as a null
     # result. Deriving both sides from one function is what stops that
     # recurring.
-    resolvable: set[str] = set()
     try:
-        expanded = expand_protocol_conditions(protocol.model_dump(mode="json"))
+        resolvable = _resolvable_condition_paths(protocol.model_dump(mode="json"))
     except ValueError as refused:
         if str(refused).startswith("CONDITION_ID_COLLISION"):
             return [
@@ -1834,12 +2736,6 @@ def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
         # PROTOCOL_CONDITIONS_AMBIGUOUS reports that; guessing which spelling
         # such a package would resolve is not this check's business.
         return []
-    for condition in expanded:
-        for key, value in condition.items():
-            if key == "factors" and isinstance(value, Mapping):
-                resolvable.update(f"condition.factors.{name}" for name in value)
-            else:
-                resolvable.add(f"condition.{key}")
     errors: list[dict[str, str]] = []
 
     def _check(predicate: Any, where: str) -> None:
@@ -1882,6 +2778,18 @@ def _validate_condition_factors(loaded: dict[str, Any]) -> list[dict[str, str]]:
                     rule.get("when"),
                     f"openness.processes.{process.id}.executor.parameters.rules.{index}.when",
                 )
+        # An operations aggregate or rank predicate reads the condition too; an
+        # undeclared factor there matches no record in any cell, just as in a rule.
+        if getattr(process.executor, "mode", None) == "operations":
+            operations = parameters.get("operations")
+            if isinstance(operations, list):
+                for index, operation in enumerate(operations):
+                    if isinstance(operation, Mapping):
+                        _check(
+                            operation.get("where"),
+                            f"openness.processes.{process.id}.executor.parameters."
+                            f"operations.{index}.where",
+                        )
     domain = loaded["domain"]
     for policy in domain.visibility:
         for path, rule in (policy.available_when or {}).items():
@@ -1916,23 +2824,17 @@ def _availability_rule_paths(rule: Any) -> Iterator[str]:
     yield from _predicate_paths(source)
 
 
-def _validate_factors_read(loaded: dict[str, Any]) -> list[dict[str, str]]:
-    """Refuse each declared factor that nothing in the package reads.
+def _read_paths(loaded: dict[str, Any]) -> set[str]:
+    """Every path the study reads at a site the engine evaluates.
 
-    A factor's level reaches the engine only as ``condition.factors.<id>``. If
-    the package never names that path at a site the engine evaluates -- a
-    trigger, a measurement use, an availability rule, a visibility ``allow``
-    entry or an executor parameter -- every cell of the design runs the same
-    study, and the treatment silently never arrives. The check is syntactic: a
-    factor read only inside a computational executor's code is named in that
-    executor's parameters, which is the spelling the message offers.
+    Both ``FACTOR_UNREAD`` and ``CONDITIONS_INDISTINGUISHABLE`` count a read at
+    these sites: a condition trigger's predicate, a measurement use's ``when``,
+    any string in a process's ``executor.parameters`` (which carries a rule's
+    ``when`` and a study-code declaration such as ``reads_condition``), a
+    visibility ``allow`` entry or ``available_when`` rule, and a
+    ``domain.availability`` entry's ``available_when``. Keeping the list in one
+    function means a new read site is added once and both checks see it.
     """
-    protocol = loaded["protocol"]
-    factors = [str(factor.id) for factor in protocol.factors]
-    if not factors or protocol.conditions:
-        # Explicit conditions declare no treatment to check, and a protocol
-        # declaring both is already refused with PROTOCOL_CONDITIONS_AMBIGUOUS.
-        return []
     read: set[str] = set()
 
     def _collect(predicate: Any) -> None:
@@ -1954,6 +2856,27 @@ def _validate_factors_read(loaded: dict[str, Any]) -> list[dict[str, str]]:
             read.update(_availability_rule_paths(rule))
     for entry in domain.availability:
         read.update(_availability_rule_paths(entry.available_when))
+    return read
+
+
+def _validate_factors_read(loaded: dict[str, Any]) -> list[dict[str, str]]:
+    """Refuse each declared factor that nothing in the package reads.
+
+    A factor's level reaches the engine only as ``condition.factors.<id>``. If
+    the package never names that path at a site the engine evaluates -- a
+    trigger, a measurement use, an availability rule, a visibility ``allow``
+    entry or an executor parameter -- every cell of the design runs the same
+    study, and the treatment silently never arrives. The check is syntactic: a
+    factor read only inside a computational executor's code is named in that
+    executor's parameters, which is the spelling the message offers.
+    """
+    protocol = loaded["protocol"]
+    factors = [str(factor.id) for factor in protocol.factors]
+    if not factors or protocol.conditions:
+        # Explicit conditions declare no treatment to check, and a protocol
+        # declaring both is already refused with PROTOCOL_CONDITIONS_AMBIGUOUS.
+        return []
+    read = _read_paths(loaded)
 
     def _reads(path: str, factor: str) -> bool:
         if path in {"condition", "condition.factors"}:
@@ -1978,6 +2901,91 @@ def _validate_factors_read(loaded: dict[str, Any]) -> list[dict[str, str]]:
                     f"as condition.factors.{factor} at one of those sites, or name it in the "
                     "executor's parameters (a factor read only in study code is named there, "
                     f"for example reads_condition: [condition.factors.{factor}])"
+                ),
+            }
+        )
+    return errors
+
+
+_UNREAD_CONDITION_VALUE = object()
+
+
+def _condition_value(condition: Mapping[str, Any], path: str) -> Any:
+    """What ``path`` resolves to in one expanded condition.
+
+    The path's root is the condition itself, so ``condition`` is the whole
+    mapping and ``condition.factors`` is its ``factors`` map. A path that
+    resolves to nothing is a value in its own right, so two conditions that
+    both resolve it to nothing are equal there.
+    """
+    value: Any = condition
+    for part in path.split(".")[1:]:
+        if not isinstance(value, Mapping) or part not in value:
+            return _UNREAD_CONDITION_VALUE
+        value = value[part]
+    return value
+
+
+def _condition_names(condition_ids: list[str]) -> str:
+    quoted = [f"'{condition_id}'" for condition_id in condition_ids]
+    if len(quoted) == 1:
+        return quoted[0]
+    return ", ".join(quoted[:-1]) + " and " + quoted[-1]
+
+
+def _validate_conditions_indistinguishable(
+    loaded: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Refuse conditions that differ in nothing the study reads.
+
+    A condition reaches the engine only through what the study reads of it: a
+    path under ``condition`` at one of the sites ``FACTOR_UNREAD`` scans. Two
+    conditions that resolve every such path to the same value are one study run
+    twice, so compile refuses them with ``CONDITIONS_INDISTINGUISHABLE``. The
+    conditions are the expansion the scheduler is given, so factorial and
+    explicit declarations are judged the same way; a read of ``condition`` or
+    ``condition.factors`` as a whole reads everything under it, and a read of
+    ``condition.id`` tells every condition apart.
+    """
+    protocol = loaded["protocol"]
+    try:
+        conditions = expand_protocol_conditions(protocol.model_dump(mode="json"))
+    except ValueError:
+        # CONDITION_ID_COLLISION and PROTOCOL_CONDITIONS_AMBIGUOUS refuse the
+        # design already; the new check adds nothing to either.
+        return []
+    if len(conditions) < 2:
+        return []
+    read_paths = sorted(
+        path for path in _read_paths(loaded) if path == "condition" or path.startswith("condition.")
+    )
+    grouped: list[tuple[tuple[Any, ...], list[str]]] = []
+    for condition in conditions:
+        values = tuple(_condition_value(condition, path) for path in read_paths)
+        for _existing, condition_ids in grouped:
+            if _existing == values:
+                condition_ids.append(str(condition.get("id", "")))
+                break
+        else:
+            grouped.append((values, [str(condition.get("id", ""))]))
+    path = "/protocol/factors" if protocol.factors else "/protocol/conditions"
+    errors: list[dict[str, str]] = []
+    for _values, condition_ids in grouped:
+        if len(condition_ids) < 2:
+            continue
+        names = _condition_names(condition_ids)
+        errors.append(
+            {
+                "code": "CONDITIONS_INDISTINGUISHABLE",
+                "severity": "error",
+                "dependency_section": "protocol",
+                "path": path,
+                "message": (
+                    f"conditions {names} are indistinguishable: nothing the study reads "
+                    "tells them apart, so every one of them would run the same study; "
+                    "read a value that differs between them, for example condition.<key>, "
+                    "at a trigger predicate, measurement use, availability rule, "
+                    "visibility allow entry or executor parameter"
                 ),
             }
         )
@@ -2163,7 +3171,188 @@ def _selector_problem(selector: Any, state_ids: set[str]) -> str | None:
         if named not in state_ids:
             return f"selector '{selector}': '{named}' is not a declared state field"
         return None
-    return f"selector '{selector}': must start with 'actor.ids' or 'state.<field>'"
+    if parts[0] == "protocol":
+        if selector != "protocol.phase":
+            return f"selector '{selector}': the protocol namespace offers only 'protocol.phase'"
+        return None
+    return (
+        f"selector '{selector}': must start with 'actor.ids', 'state.<field>' or 'protocol.phase'"
+    )
+
+
+def _is_phase_gate(rule: Mapping[str, Any]) -> bool:
+    """Whether the runtime applies a gate that reads the phase to this rule.
+
+    Two forms count, and only the runtime's own reading of them: a round bound
+    of a type it actually compares (``_is_round_bound``), or a normalised
+    predicate that reads ``protocol.phase`` anywhere under ``all``/``any``/
+    ``not``. A rule with no such gate leaves the item available in every round,
+    so it is not a gate however much it looks like one.
+    """
+    if _is_round_bound(rule.get("after_round")) or _is_round_bound(rule.get("before_round")):
+        return True
+    predicate = rule.get("predicate")
+    return isinstance(predicate, Mapping) and "protocol.phase" in set(_predicate_paths(predicate))
+
+
+def _time_indexed_exposed(entry: str, marked: Mapping[str, Any]) -> tuple[str, ...]:
+    """The marked states an allow entry hands over; the bare root hands over all.
+
+    A path entry names the marked state as its state segment -- ``timeline``,
+    ``state.timeline`` or any sub-path of either. The bare root ``state``
+    resolves, in ``ContextEngine.build``, to the whole state mapping, so it
+    exposes every marked state the domain declares.
+    """
+    parts = entry.split(".")
+    if parts == ["state"]:
+        return tuple(marked)
+    named = parts[1] if parts[0] == "state" and len(parts) > 1 else parts[0]
+    return (named,) if named in marked else ()
+
+
+def _current_phase_scope_bound(entry: str, policy: Mapping[str, Any], state: Any) -> bool:
+    """Whether the runtime filters this allow to the acting phase's record.
+
+    The third way past ``CONTEXT_TIME_INDEXED_UNGATED``, read with the keys the
+    runtime reads: the policy's ``scope[<entry>]``, its ``field`` and its
+    ``in``. Every condition matters, because the runtime checks none of them.
+
+    - The allow must name the state whole: ``timeline`` or ``state.timeline``.
+      A sub-path resolves to a string, which ``_apply_scope`` returns unchanged,
+      and the bare root ``state`` is never bounded by a scope.
+    - The value type must be a collection the engine filters element by element:
+      ``array``, ``object`` or ``json``, with ``object`` the ``StateSpec``
+      default. A string, number, integer or boolean is handed over whole.
+    - The scope must be keyed by that exact allow entry. The runtime looks it up
+      by the entry's string, so the other spelling does nothing.
+    - ``in`` must be ``protocol.phase`` alone, as the string or a one-entry
+      list; a union keeps a record matching any selector.
+    - ``field`` must be ``day`` or ``phase``. ``__key__`` compares mapping keys
+      with a numeric phase, and any other field can keep another day's record.
+    """
+    if entry == "state":
+        return False
+    if entry not in {str(state.id), f"state.{state.id}"}:
+        return False
+    value_type = str(getattr(state, "value_type", "object") or "object")
+    if value_type not in {"array", "object", "json"}:
+        return False
+    scope = policy.get("scope") or {}
+    if not isinstance(scope, Mapping):
+        return False
+    rule = scope.get(entry)
+    if not isinstance(rule, Mapping):
+        return False
+    if set(rule) - {"field", "in"}:
+        return False
+    field = rule.get("field")
+    if not isinstance(field, str) or field not in {"day", "phase"}:
+        return False
+    selector = rule.get("in")
+    if isinstance(selector, str):
+        return selector == "protocol.phase"
+    if isinstance(selector, list | tuple):
+        return len(selector) == 1 and selector[0] == "protocol.phase"
+    return False
+
+
+def _validate_time_indexed_context(domain: DomainSpec) -> list[dict[str, Any]]:
+    """Refuse an allow that hands a time-indexed state whole to actors ungated.
+
+    Nothing in a state's value tells a timeline from a lookup table, so the
+    domain marks the state ``indexed_by: phase`` or ``indexed_by: day``. An
+    allow that exposes such a state -- naming it, a sub-path of it, or the bare
+    root ``state`` -- is accepted only when the rule the runtime applies to that
+    entry is a phase gate, when the policy records the entry's path in
+    ``whole_view`` with the researcher's reason, or when it scopes that exact
+    entry to the current phase (``_current_phase_scope_bound``). The rule
+    selection, its normalisation and the round-bound type test are the runtime's
+    own, so the gate compile accepts is the gate the engine enforces.
+
+    A ``whole_view`` key the policy does not allow, or an empty reason, gates
+    nothing and is refused as inert -- the same reading ``AVAILABILITY_RULE_INERT``
+    gives a rule that never fires.
+    """
+    states = {str(state.id): state for state in domain.states}
+    marked = {
+        state_id: str(state.indexed_by)
+        for state_id, state in states.items()
+        if getattr(state, "indexed_by", None)
+    }
+    errors: list[dict[str, Any]] = []
+    for policy in _resolve_context_policies(domain):
+        policy_id = str(policy.get("id", ""))
+        allow = [str(path) for path in policy.get("allow") or ()]
+        redact = {str(path) for path in policy.get("redact") or ()}
+        recorded = policy.get("whole_view") or {}
+        recorded = dict(recorded) if isinstance(recorded, Mapping) else {}
+        for key, reason in recorded.items():
+            if str(key) not in allow or not str(reason or "").strip():
+                why = (
+                    "names a path the policy does not allow"
+                    if str(key) not in allow
+                    else "has no reason"
+                )
+                errors.append(
+                    {
+                        "code": "CONTEXT_WHOLE_VIEW_INERT",
+                        "severity": "error",
+                        "path": f"domain.visibility.{policy_id}.whole_view.{key}",
+                        "message": (
+                            "CONTEXT_WHOLE_VIEW_INERT: "
+                            f"whole_view entry '{key}' {why}, so it records a decision "
+                            "about nothing; name a path this policy's allow lists and give "
+                            "the researcher's reason for handing that whole view over"
+                        ),
+                    }
+                )
+        for entry in allow:
+            if entry in redact:
+                continue
+            exposed = _time_indexed_exposed(entry, marked)
+            if not exposed:
+                continue
+            if entry in recorded and str(recorded.get(entry) or "").strip():
+                continue
+            if _is_phase_gate(context_availability_rule(policy, entry)):
+                continue
+            if (
+                entry != "state"
+                and len(exposed) == 1
+                and _current_phase_scope_bound(entry, policy, states.get(exposed[0]))
+            ):
+                continue
+            for state in exposed:
+                if entry == "state":
+                    message = (
+                        "CONTEXT_TIME_INDEXED_UNGATED: "
+                        f"policy '{policy_id}' allows the bare root 'state', so it hands the "
+                        f"whole of time-indexed state '{state}' to every actor, and the rule "
+                        "the runtime applies to 'state' is not a phase gate; gate the root "
+                        "allow on protocol.phase in available_when, or record in whole_view "
+                        "why the whole view is intended"
+                    )
+                else:
+                    message = (
+                        "CONTEXT_TIME_INDEXED_UNGATED: "
+                        f"policy '{policy_id}' allows '{entry}', which hands the whole of "
+                        f"time-indexed state '{state}' to actors, and the rule the runtime "
+                        "applies to it is not a phase gate; gate the allow on protocol.phase "
+                        "in available_when, record in whole_view why the whole view is "
+                        "intended, or scope an allow that names the state whole to the "
+                        "current phase with field 'day' or 'phase' in protocol.phase (the "
+                        "value type must be array, object or json)"
+                    )
+                errors.append(
+                    {
+                        "code": "CONTEXT_TIME_INDEXED_UNGATED",
+                        "severity": "error",
+                        "dependency_section": "domain",
+                        "path": f"domain.visibility.{policy_id}.allow/{entry}",
+                        "message": message,
+                    }
+                )
+    return errors
 
 
 def _advise_unbounded_context(domain: DomainSpec) -> list[dict[str, Any]]:
@@ -2190,6 +3379,8 @@ def _advise_unbounded_context(domain: DomainSpec) -> list[dict[str, Any]]:
         scope = raw.get("scope") or {}
         cardinality = raw.get("cardinality") or {}
         aggregate = raw.get("aggregate") or {}
+        recorded = raw.get("whole_view") or {}
+        recorded = recorded if isinstance(recorded, Mapping) else {}
         for path in raw.get("allow") or ():
             name = str(path)
             parts = name.split(".")
@@ -2197,6 +3388,10 @@ def _advise_unbounded_context(domain: DomainSpec) -> list[dict[str, Any]]:
             if field not in collections:
                 continue
             if name in scope or name in cardinality or name in aggregate:
+                continue
+            if name in recorded:
+                # The researcher recorded that handing the whole view over is
+                # intended, which is exactly what this warning asks for.
                 continue
             advisories.append(
                 {
@@ -2346,6 +3541,929 @@ def _data_manifest_from_contents(contents: Mapping[str, bytes]) -> dict[str, str
     }
 
 
+def _code_manifest_from_contents(contents: Mapping[str, bytes]) -> dict[str, str]:
+    """Digests of the closure's carried code bytes, keyed by package path.
+
+    Path and byte digest together enter ``source_hash``: renaming a carried
+    module changes the build identity as much as editing it, while a package
+    that carries no code file yields an empty map and contributes no hash entry.
+    """
+    return {
+        Path(path).as_posix(): hashlib.sha256(content).hexdigest()
+        for path, content in sorted(contents.items())
+        if Path(path).parts[:1] == ("code",)
+    }
+
+
+_DECLARATION_FILE = "code/declarations.yaml"
+_DECLARATION_TOP_LEVEL_KEYS = frozenset({"schema_version", "study_id", "functions"})
+_DECLARATION_ENTRY_KEYS = frozenset(
+    {
+        "id",
+        "module",
+        "function",
+        "assumption",
+        "evidence_refs",
+        "parameters",
+        "reads",
+        "writes",
+        "draws_random",
+        "imports",
+        "rationale",
+    }
+)
+_DECLARATION_READ_KEYS = frozenset({"condition", "states", "artifacts"})
+_DECLARATION_WRITE_KEYS = frozenset({"states", "artifacts"})
+
+
+@dataclass(frozen=True)
+class _Declaration:
+    """One entry of ``code/declarations.yaml`` whose core fields are well typed.
+
+    ``parameters``, ``reads`` and ``writes`` hold the names of a well-shaped
+    field; a field the shape check refused is ``None`` so it is not checked
+    again under an undeclared-name code.
+    """
+
+    declaration_id: str
+    module: str
+    function: str
+    draws_random: bool
+    assumption: str
+    rationale: str
+    evidence_refs: Any
+    path: str
+    parameters: tuple[str, ...] | None = None
+    reads: Mapping[str, tuple[str, ...]] | None = None
+    writes: Mapping[str, tuple[str, ...]] | None = None
+
+
+def _declaration_issue(
+    code: str,
+    path: str,
+    message: str,
+    related_ids: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "path": path,
+        "message": message,
+        "related_ids": related_ids,
+    }
+
+
+def _declaration_string_list(value: Any, *, field: str, path: str) -> dict[str, Any] | None:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return _declaration_issue(
+            "DECLARATION_INVALID",
+            path,
+            f"{field} must be a list of strings",
+        )
+    return None
+
+
+def _declaration_states_evidence(value: Any) -> bool:
+    """Whether ``evidence_refs`` holds at least one non-blank string.
+
+    An absent key, ``[]``, ``[""]``, ``["  "]`` and a value that is not a list of
+    strings all state nothing. The refs are not resolved against a session's
+    turns; any non-blank string states them.
+    """
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) for item in value)
+        and any(item.strip() for item in value)
+    )
+
+
+def _declaration_parameters(value: Any, *, path: str) -> dict[str, Any] | None:
+    if not isinstance(value, list):
+        return _declaration_issue(
+            "DECLARATION_INVALID", path, "parameters must be a list of {name, type} pairs"
+        )
+    for item in value:
+        if (
+            not isinstance(item, Mapping)
+            or set(item) != {"name", "type"}
+            or not all(isinstance(item[key], str) for key in ("name", "type"))
+        ):
+            return _declaration_issue(
+                "DECLARATION_INVALID",
+                path,
+                "parameters must be a list of {name, type} string pairs",
+            )
+    return None
+
+
+def _declaration_path_map(
+    value: Any, *, field: str, allowed: frozenset[str], path: str
+) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return _declaration_issue(
+            "DECLARATION_INVALID", path, f"{field} must be a mapping of string lists"
+        )
+    for key, entries in value.items():
+        if key not in allowed:
+            return _declaration_issue(
+                "DECLARATION_INVALID",
+                f"{path}.{key}",
+                f"{field} does not name the key {key!r}; it admits {sorted(allowed)}",
+            )
+        if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+            return _declaration_issue(
+                "DECLARATION_INVALID",
+                f"{path}.{key}",
+                f"{field}.{key} must be a list of strings",
+            )
+    return None
+
+
+def _condition_name_declared(name: str, condition_paths: set[str] | None) -> bool:
+    """Whether a ``condition…`` name resolves in a declared condition.
+
+    ``condition`` and ``condition.factors`` are always readable. A deeper path
+    is readable when it equals or lies beneath a path the protocol's expanded
+    conditions make readable, the rule ``CONDITION_FACTOR_UNKNOWN`` uses.
+    ``None`` means the protocol could not be expanded, so no condition name is
+    judged; ``PROTOCOL_CONDITIONS_AMBIGUOUS`` or ``CONDITION_ID_COLLISION``
+    reports the package instead.
+    """
+    if name in {"condition", "condition.factors"}:
+        return True
+    if not name.startswith("condition."):
+        return False
+    if condition_paths is None:
+        return True
+    return any(name == known or name.startswith(f"{known}.") for known in condition_paths)
+
+
+def _parameter_name_declared(
+    name: str,
+    *,
+    condition_paths: set[str] | None,
+    allowed_context: frozenset[str],
+    input_ids: frozenset[str],
+) -> bool:
+    """Whether the package declares a ``parameters`` name, read by its root."""
+    if name in {
+        "phase",
+        "actor_ids",
+        "context.data",
+        "inputs",
+        "condition",
+        "condition.factors",
+    }:
+        return True
+    if name.startswith("condition."):
+        return _condition_name_declared(name, condition_paths)
+    if name.startswith("context.data."):
+        path = name.removeprefix("context.data.")
+        return any(path == allowed or path.startswith(f"{allowed}.") for allowed in allowed_context)
+    if name.startswith("inputs."):
+        return name.removeprefix("inputs.") in input_ids
+    return False
+
+
+def _read_name_declared(
+    key: str,
+    name: str,
+    *,
+    condition_paths: set[str] | None,
+    states: frozenset[str],
+    artifacts: frozenset[str],
+) -> bool:
+    """Whether the package declares a ``reads`` entry."""
+    if key == "condition":
+        return _condition_name_declared(name, condition_paths)
+    if key == "states":
+        return any(spelling in states for spelling in _state_spellings(name))
+    if key == "artifacts":
+        return name in artifacts
+    return False
+
+
+def _write_name_declared(
+    key: str,
+    name: str,
+    *,
+    states: frozenset[str],
+    artifacts: frozenset[str],
+) -> bool:
+    """Whether the package declares a ``writes`` entry."""
+    if key == "states":
+        return any(spelling in states for spelling in _state_spellings(name))
+    if key == "artifacts":
+        return name in artifacts
+    return False
+
+
+def _undeclared_declaration_issue(
+    code: str,
+    declaration: _Declaration,
+    field: str,
+    name: str,
+    verb: str,
+) -> dict[str, Any]:
+    """One issue naming the declaration and the package-undeclared name."""
+    return _declaration_issue(
+        code,
+        f"{declaration.path}/{field}",
+        f"declaration '{declaration.declaration_id}' {verb} '{name}', "
+        "which the package does not declare",
+        (declaration.declaration_id, name),
+    )
+
+
+def _unadmitted_declaration_issue(
+    code: str,
+    declaration: _Declaration,
+    field: str,
+    name: str,
+    process_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """One issue naming the declaration, the package-declared name and the process.
+
+    The message says what the binding process lacks, which is how it differs
+    from the package-level issue above.
+    """
+    return _declaration_issue(
+        code,
+        f"{declaration.path}/{field}",
+        f"declaration '{declaration.declaration_id}' names '{name}', which "
+        f"process '{process_id}' does not admit: {reason}",
+        (declaration.declaration_id, name, process_id),
+    )
+
+
+def _effective_context_allows(process: Any, policies: Mapping[str, Any]) -> tuple[str, ...]:
+    """The allow entries ``ContextEngine.build`` does not always skip for a process.
+
+    A built-in or unknown policy is not in ``policies`` and allows nothing. An
+    entry under ``available_when`` still admits: the gate is by time, not always.
+    """
+    definition = policies.get(str(process.context_policy))
+    if not isinstance(definition, Mapping):
+        return ()
+    redact = {str(item) for item in definition.get("redact") or ()}
+    return tuple(str(item) for item in definition.get("allow") or () if str(item) not in redact)
+
+
+def _path_equals_or_beneath(name: str, entries: tuple[str, ...]) -> bool:
+    """Whether ``name`` equals an entry or lies beneath it, by literal spelling."""
+    return any(name == entry or name.startswith(f"{entry}.") for entry in entries)
+
+
+def _reads_condition_entries(value: Any) -> tuple[str, ...]:
+    """The strings a process's ``reads_condition`` names, or none when malformed."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return ()
+    return tuple(value)
+
+
+def _parameter_admission_refusal(
+    name: str,
+    *,
+    declaration: _Declaration,
+    process: Any,
+    allows: tuple[str, ...],
+) -> str | None:
+    """Why a binding process does not admit a package-declared ``parameters`` name."""
+    if name in {"phase", "actor_ids", "context.data", "inputs"}:
+        return None
+    if name == "condition" or name.startswith("condition."):
+        entries = (declaration.reads or {}).get("condition", ()) + _reads_condition_entries(
+            process.executor.parameters.get("reads_condition")
+        )
+        if _path_equals_or_beneath(name, entries):
+            return None
+        return "its reads_condition does not cover it"
+    if name.startswith("context.data."):
+        path = name.removeprefix("context.data.")
+        if _path_equals_or_beneath(path, allows):
+            return None
+        return "its context policy does not allow it"
+    if name.startswith("inputs."):
+        taken = {str(item) for item in process.inputs}
+        return None if name.removeprefix("inputs.") in taken else "its inputs do not include it"
+    return "its inputs do not include it"
+
+
+def _read_admission_refusal(
+    key: str,
+    name: str,
+    *,
+    process: Any,
+    allows: tuple[str, ...],
+) -> str | None:
+    """Why a binding process does not admit a package-declared ``reads`` entry."""
+    if key == "condition":
+        # The entry is itself the naming T4 asks for; the package level checked it.
+        return None
+    if key == "states":
+        spellings = _state_spellings(name)
+        admitted = any(
+            allow == "state"
+            or any(allow == spelling or allow.startswith(f"{spelling}.") for spelling in spellings)
+            for allow in allows
+        )
+        return None if admitted else "its context policy does not allow it"
+    if key == "artifacts":
+        if name not in {str(item) for item in process.inputs}:
+            return "its inputs do not include it"
+        admitted = any(allow == "inputs" or allow.startswith("inputs.") for allow in allows)
+        return None if admitted else "its context policy does not allow inputs"
+    return "its context policy does not allow it"
+
+
+def _write_admission_refusal(key: str, name: str, *, process: Any) -> str | None:
+    """Why a binding process does not admit a package-declared ``writes`` entry."""
+    if key == "states":
+        spellings = set(_state_spellings(name))
+        fields = {
+            str(effect.get("field"))
+            for effect in process.state_effects
+            if isinstance(effect, Mapping) and effect.get("field") is not None
+        }
+        return None if fields & spellings else "its state_effects do not name it"
+    if key == "artifacts":
+        outputs = {str(output.artifact_type) for output in process.outputs}
+        return None if name in outputs else "its outputs do not include it"
+    return "its outputs do not include it"
+
+
+def _module_scope_bindings(tree: ast.Module) -> set[str]:
+    """Names bound at a module's top level, without executing or importing it.
+
+    Module scope is the module's top level and the bodies of module-level
+    ``if``, ``try`` and ``with`` statements, not function or class bodies. A
+    name is bound by ``def``, ``async def``, ``class``, a plain-name assignment,
+    a walrus, or an import alias; ``from x import *`` binds no name compile can
+    see.
+    """
+    names: set[str] = set()
+
+    def bind_target(target: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+
+    def bind_walrus(expression: ast.AST) -> None:
+        for node in ast.walk(expression):
+            if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+
+    def visit_block(statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            visit_statement(statement)
+
+    def visit_statement(statement: ast.stmt) -> None:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(statement.name)
+            return
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                bind_target(target)
+            bind_walrus(statement.value)
+            return
+        if isinstance(statement, ast.AnnAssign):
+            if statement.value is not None:
+                bind_target(statement.target)
+                bind_walrus(statement.value)
+            return
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(statement, ast.ImportFrom):
+            for alias in statement.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+            return
+        if isinstance(statement, ast.If):
+            bind_walrus(statement.test)
+            visit_block(statement.body)
+            visit_block(statement.orelse)
+            return
+        if isinstance(statement, (ast.Try, ast.TryStar)):
+            visit_block(statement.body)
+            visit_block(statement.orelse)
+            visit_block(statement.finalbody)
+            for handler in statement.handlers:
+                visit_block(handler.body)
+            return
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                bind_walrus(item.context_expr)
+                if item.optional_vars is not None:
+                    bind_target(item.optional_vars)
+            visit_block(statement.body)
+            return
+        for child in ast.iter_child_nodes(statement):
+            if isinstance(child, ast.expr):
+                bind_walrus(child)
+
+    visit_block(tree.body)
+    return names
+
+
+def _declaration_code_exists(
+    declaration: _Declaration,
+    contents: Mapping[str, bytes],
+    parsed: dict[str, set[str] | None],
+) -> str | None:
+    """Why the declaration names code the package does not bind, or ``None``."""
+    path = f"code/{declaration.module}.py"
+    if path not in contents:
+        return (
+            f"declaration '{declaration.declaration_id}' names "
+            f"'{declaration.module}.{declaration.function}', but the package carries "
+            f"no {path}"
+        )
+    if declaration.module not in parsed:
+        try:
+            tree = ast.parse(contents[path])
+        except (SyntaxError, ValueError):
+            parsed[declaration.module] = None
+        else:
+            parsed[declaration.module] = _module_scope_bindings(tree)
+    bindings = parsed[declaration.module]
+    if bindings is None:
+        return (
+            f"declaration '{declaration.declaration_id}' names "
+            f"'{declaration.module}.{declaration.function}', but {path} does not parse"
+        )
+    if declaration.function not in bindings:
+        return (
+            f"declaration '{declaration.declaration_id}' names "
+            f"'{declaration.module}.{declaration.function}', which {path} does not bind "
+            "at module scope"
+        )
+    return None
+
+
+def _validate_declarations(
+    loaded: Mapping[str, Any],
+    contents: Mapping[str, bytes],
+    package_provenance: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Check ``code/declarations.yaml`` as data, without loading package code.
+
+    Data is read from the bytes the closure pins. Shape faults are reported
+    first; the remaining checks follow T4's order: duplicate ids and code
+    bindings, code existence by ``ast``, the package-level names of
+    ``parameters``, ``reads`` and ``writes``, ``draws_random`` against the bound
+    process's mode, then the assumption, rationale and -- when the caller's
+    ``package_provenance`` record has ``origin`` exactly ``"elicitation"`` --
+    ``evidence_refs`` a bound declaration must state. Every fault is reported
+    rather than the first, so one declaration's faults hide no other's.
+    """
+    raw = contents.get(_DECLARATION_FILE)
+    if raw is None:
+        return []
+    path = _DECLARATION_FILE
+    try:
+        document = yaml.safe_load(_text_from_bytes(raw))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        return [_declaration_issue("DECLARATION_INVALID", path, f"{path} is not valid YAML: {exc}")]
+    if not isinstance(document, Mapping):
+        return [
+            _declaration_issue(
+                "DECLARATION_INVALID",
+                path,
+                f"{path} must be a mapping with schema_version, study_id and functions",
+            )
+        ]
+
+    errors: list[dict[str, Any]] = []
+
+    def invalid(json_path: str, message: str) -> None:
+        errors.append(_declaration_issue("DECLARATION_INVALID", json_path, message))
+
+    for key in document:
+        if key not in _DECLARATION_TOP_LEVEL_KEYS:
+            invalid(path, f"{path} has the unknown top-level key {key!r}")
+
+    schema_version = document.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != "1.0":
+        invalid(f"{path}/schema_version", 'schema_version must be the string "1.0"')
+
+    study_id = document.get("study_id")
+    package_study_id = str(getattr(loaded["study"], "study_id", ""))
+    if not isinstance(study_id, str):
+        invalid(f"{path}/study_id", "study_id must be the package's study_id string")
+    elif study_id != package_study_id:
+        invalid(
+            f"{path}/study_id",
+            f"study_id {study_id!r} differs from the package's study_id {package_study_id!r}",
+        )
+
+    functions = document.get("functions")
+    if not isinstance(functions, list):
+        invalid(f"{path}/functions", "functions must be a list of declarations")
+        return errors
+
+    declarations: list[_Declaration] = []
+    for index, entry in enumerate(functions):
+        entry_path = f"{path}/functions[{index}]"
+        if not isinstance(entry, Mapping):
+            invalid(entry_path, f"{entry_path} must be a mapping")
+            continue
+        for key in entry:
+            if key not in _DECLARATION_ENTRY_KEYS:
+                invalid(entry_path, f"declaration {index} has the unknown key {key!r}")
+        for required in ("id", "module", "function", "draws_random"):
+            if required not in entry:
+                invalid(entry_path, f"declaration {index} lacks {required}")
+        for field in ("id", "module", "function", "assumption", "rationale"):
+            if field in entry and not isinstance(entry[field], str):
+                invalid(entry_path, f"declaration {index} field {field} must be a string")
+        if "draws_random" in entry and not isinstance(entry["draws_random"], bool):
+            invalid(entry_path, f"declaration {index} field draws_random must be a boolean")
+        if "module" in entry and isinstance(entry["module"], str):
+            module = entry["module"]
+            if not module.isidentifier():
+                invalid(
+                    entry_path,
+                    f"declaration module {module!r} is not a single Python identifier",
+                )
+        declaration_id = entry.get("id")
+        if isinstance(declaration_id, str) and not re.fullmatch(STABLE_ID_PATTERN, declaration_id):
+            invalid(
+                entry_path,
+                f"declaration id {declaration_id!r} is not a stable identifier",
+            )
+        parameters: tuple[str, ...] | None = None
+        if "parameters" in entry:
+            issue = _declaration_parameters(entry["parameters"], path=f"{entry_path}/parameters")
+            if issue is not None:
+                errors.append(issue)
+            else:
+                parameters = tuple(str(item["name"]) for item in entry["parameters"])
+        reads: Mapping[str, tuple[str, ...]] | None = None
+        writes: Mapping[str, tuple[str, ...]] | None = None
+        for field, allowed in (
+            ("reads", _DECLARATION_READ_KEYS),
+            ("writes", _DECLARATION_WRITE_KEYS),
+        ):
+            if field in entry:
+                issue = _declaration_path_map(
+                    entry[field], field=field, allowed=allowed, path=f"{entry_path}/{field}"
+                )
+                if issue is not None:
+                    errors.append(issue)
+                    continue
+                paths = {
+                    str(key): tuple(str(item) for item in values)
+                    for key, values in entry[field].items()
+                }
+                if field == "reads":
+                    reads = paths
+                else:
+                    writes = paths
+        for field in ("imports", "evidence_refs"):
+            if field in entry:
+                issue = _declaration_string_list(
+                    entry[field], field=field, path=f"{entry_path}/{field}"
+                )
+                if issue is not None:
+                    errors.append(issue)
+        if (
+            isinstance(declaration_id, str)
+            and isinstance(entry.get("module"), str)
+            and isinstance(entry.get("function"), str)
+            and isinstance(entry.get("draws_random"), bool)
+        ):
+            declarations.append(
+                _Declaration(
+                    declaration_id=declaration_id,
+                    module=entry["module"],
+                    function=entry["function"],
+                    draws_random=entry["draws_random"],
+                    assumption=(
+                        entry["assumption"] if isinstance(entry.get("assumption"), str) else ""
+                    ),
+                    rationale=(
+                        entry["rationale"] if isinstance(entry.get("rationale"), str) else ""
+                    ),
+                    evidence_refs=entry.get("evidence_refs"),
+                    path=entry_path,
+                    parameters=parameters,
+                    reads=reads,
+                    writes=writes,
+                )
+            )
+
+    by_id: dict[str, list[_Declaration]] = {}
+    by_code: dict[tuple[str, str], list[_Declaration]] = {}
+    for declaration in declarations:
+        by_id.setdefault(declaration.declaration_id, []).append(declaration)
+        by_code.setdefault((declaration.module, declaration.function), []).append(declaration)
+    for declaration_id, group in by_id.items():
+        if len(group) > 1:
+            errors.append(
+                _declaration_issue(
+                    "DECLARATION_DUPLICATE",
+                    f"{path}/functions",
+                    f"declaration id {declaration_id!r} is declared {len(group)} times",
+                    (declaration_id,),
+                )
+            )
+    for (module, function), group in by_code.items():
+        if len(group) > 1:
+            ids = tuple(declaration.declaration_id for declaration in group)
+            errors.append(
+                _declaration_issue(
+                    "DECLARATION_DUPLICATE",
+                    f"{path}/functions",
+                    f"declarations {', '.join(ids)} all name '{module}.{function}'",
+                    ids,
+                )
+            )
+
+    bindings: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    processes_by_id = {str(process.id): process for process in loaded["openness"].processes}
+    for process in loaded["openness"].processes:
+        mode = str(process.executor.mode)
+        if mode not in {"computational", "stochastic"}:
+            continue
+        key = "function" if mode == "stochastic" else "entry_point"
+        reference = str(process.executor.parameters.get(key, "") or "")
+        parts = reference.split(":")
+        if len(parts) == 3 and parts[0] == "package" and parts[1] and parts[2]:
+            bindings.setdefault((parts[1], parts[2]), []).append((str(process.id), mode))
+
+    parsed: dict[str, set[str] | None] = {}
+    for declaration in declarations:
+        message = _declaration_code_exists(declaration, contents, parsed)
+        if message is not None:
+            errors.append(
+                _declaration_issue(
+                    "DECLARATION_NO_CODE",
+                    f"{path}/functions",
+                    message,
+                    (declaration.declaration_id,),
+                )
+            )
+    domain = loaded["domain"]
+    states = frozenset(str(state.id) for state in domain.states)
+    artifacts = frozenset(str(artifact.id) for artifact in domain.artifacts)
+    input_ids = artifacts | frozenset(str(process.id) for process in loaded["openness"].processes)
+    allowed_context = frozenset(
+        str(allowed)
+        for policy in _resolve_context_policies(domain)
+        for allowed in (policy.get("allow") or ())
+    )
+    resolved_policies = {
+        str(policy.get("id")): policy for policy in _resolve_context_policies(domain)
+    }
+    effective_allows = {
+        process_id: _effective_context_allows(process, resolved_policies)
+        for process_id, process in processes_by_id.items()
+    }
+    try:
+        condition_paths: set[str] | None = _resolvable_condition_paths(
+            loaded["protocol"].model_dump(mode="json")
+        )
+    except ValueError:
+        # The package itself is refused for the unreadable protocol; guessing
+        # which condition names it would resolve is not these checks' business.
+        condition_paths = None
+    # A name repeated in one field is one fault: judge each name once.
+    for declaration in declarations:
+        binding_processes = bindings.get((declaration.module, declaration.function), [])
+        for name in dict.fromkeys(declaration.parameters or ()):
+            if not _parameter_name_declared(
+                name,
+                condition_paths=condition_paths,
+                allowed_context=allowed_context,
+                input_ids=input_ids,
+            ):
+                errors.append(
+                    _undeclared_declaration_issue(
+                        "DECLARATION_PARAMETER_UNDECLARED",
+                        declaration,
+                        "parameters",
+                        name,
+                        "names parameter",
+                    )
+                )
+                continue
+            for process_id, _mode in binding_processes:
+                process = processes_by_id[process_id]
+                reason = _parameter_admission_refusal(
+                    name,
+                    declaration=declaration,
+                    process=process,
+                    allows=effective_allows[process_id],
+                )
+                if reason is not None:
+                    errors.append(
+                        _unadmitted_declaration_issue(
+                            "DECLARATION_PARAMETER_UNDECLARED",
+                            declaration,
+                            "parameters",
+                            name,
+                            process_id,
+                            reason,
+                        )
+                    )
+    for declaration in declarations:
+        binding_processes = bindings.get((declaration.module, declaration.function), [])
+        for key in ("condition", "states", "artifacts"):
+            for name in dict.fromkeys((declaration.reads or {}).get(key, ())):
+                if not _read_name_declared(
+                    key,
+                    name,
+                    condition_paths=condition_paths,
+                    states=states,
+                    artifacts=artifacts,
+                ):
+                    errors.append(
+                        _undeclared_declaration_issue(
+                            "DECLARATION_READ_UNDECLARED",
+                            declaration,
+                            f"reads/{key}",
+                            name,
+                            "reads",
+                        )
+                    )
+                    continue
+                for process_id, _mode in binding_processes:
+                    process = processes_by_id[process_id]
+                    reason = _read_admission_refusal(
+                        key,
+                        name,
+                        process=process,
+                        allows=effective_allows[process_id],
+                    )
+                    if reason is not None:
+                        errors.append(
+                            _unadmitted_declaration_issue(
+                                "DECLARATION_READ_UNDECLARED",
+                                declaration,
+                                f"reads/{key}",
+                                name,
+                                process_id,
+                                reason,
+                            )
+                        )
+    for declaration in declarations:
+        binding_processes = bindings.get((declaration.module, declaration.function), [])
+        for key in ("states", "artifacts"):
+            for name in dict.fromkeys((declaration.writes or {}).get(key, ())):
+                if not _write_name_declared(
+                    key,
+                    name,
+                    states=states,
+                    artifacts=artifacts,
+                ):
+                    errors.append(
+                        _undeclared_declaration_issue(
+                            "DECLARATION_WRITE_UNDECLARED",
+                            declaration,
+                            f"writes/{key}",
+                            name,
+                            "writes",
+                        )
+                    )
+                    continue
+                for process_id, _mode in binding_processes:
+                    process = processes_by_id[process_id]
+                    reason = _write_admission_refusal(key, name, process=process)
+                    if reason is not None:
+                        errors.append(
+                            _unadmitted_declaration_issue(
+                                "DECLARATION_WRITE_UNDECLARED",
+                                declaration,
+                                f"writes/{key}",
+                                name,
+                                process_id,
+                                reason,
+                            )
+                        )
+    for declaration in declarations:
+        for process_id, mode in bindings.get((declaration.module, declaration.function), []):
+            expected = mode == "stochastic"
+            if declaration.draws_random != expected:
+                errors.append(
+                    _declaration_issue(
+                        "DECLARATION_RANDOM_MODE",
+                        f"{path}/functions",
+                        f"process '{process_id}' is {mode}, so declaration "
+                        f"'{declaration.declaration_id}' must have draws_random "
+                        f"{str(expected).lower()}, not "
+                        f"{str(declaration.draws_random).lower()}",
+                        (declaration.declaration_id, process_id),
+                    )
+                )
+    requires_evidence = (
+        isinstance(package_provenance, Mapping)
+        and package_provenance.get("origin") == "elicitation"
+    )
+    for declaration in declarations:
+        if not bindings.get((declaration.module, declaration.function)):
+            continue
+        for field, value in (
+            ("assumption", declaration.assumption),
+            ("rationale", declaration.rationale),
+        ):
+            if not value.strip():
+                errors.append(
+                    _declaration_issue(
+                        "DECLARATION_UNSTATED",
+                        f"{path}/functions",
+                        f"declaration '{declaration.declaration_id}' is bound as an "
+                        f"executor but states no {field}",
+                        (declaration.declaration_id,),
+                    )
+                )
+        if requires_evidence and not _declaration_states_evidence(declaration.evidence_refs):
+            errors.append(
+                _declaration_issue(
+                    "DECLARATION_UNSTATED",
+                    f"{path}/functions",
+                    f"declaration '{declaration.declaration_id}' is bound as an "
+                    f"executor but states no evidence_refs",
+                    (declaration.declaration_id,),
+                )
+            )
+    return errors
+
+
+def _declared_package_bindings(contents: Mapping[str, bytes]) -> set[tuple[str, str]]:
+    """The ``(module, function)`` pairs ``code/declarations.yaml`` names.
+
+    Read as data from the closure's bytes, exactly as ``_validate_declarations``
+    reads it: whenever the file parses as a mapping whose ``functions`` is a
+    list, every entry that has a string ``module`` and ``function`` binds that
+    pair, whatever else in the file is refused. A file that is absent, does not
+    parse or has no such list binds nothing.
+    """
+    raw = contents.get(_DECLARATION_FILE)
+    if raw is None:
+        return set()
+    try:
+        document = yaml.safe_load(_text_from_bytes(raw))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return set()
+    if not isinstance(document, Mapping):
+        return set()
+    functions = document.get("functions")
+    if not isinstance(functions, list):
+        return set()
+    bindings: set[tuple[str, str]] = set()
+    for entry in functions:
+        if not isinstance(entry, Mapping):
+            continue
+        module = entry.get("module")
+        function = entry.get("function")
+        if isinstance(module, str) and isinstance(function, str):
+            bindings.add((module, function))
+    return bindings
+
+
+def _undeclared_package_code_issues(
+    loaded: Mapping[str, Any],
+    contents: Mapping[str, bytes],
+    package_provenance: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Refuse an undeclared ``package:`` reference unless the record says imported.
+
+    ``package_provenance`` is the caller's record, trusted as given. Only a
+    mapping whose ``origin`` is exactly ``"imported"`` admits undeclared package
+    code; nothing is read from the package directory. A reference is bound when
+    an entry of ``functions`` names its two parts, character for character --
+    even when ``_validate_declarations`` refuses that entry, which then reports
+    the fault with its own code and no issue here.
+    """
+    if isinstance(package_provenance, Mapping) and package_provenance.get("origin") == "imported":
+        return []
+    bindings = _declared_package_bindings(contents)
+    issues: list[dict[str, Any]] = []
+    for process in loaded["openness"].processes:
+        mode = str(process.executor.mode)
+        if mode not in {"computational", "stochastic"}:
+            continue
+        key = "function" if mode == "stochastic" else "entry_point"
+        reference = str(process.executor.parameters.get(key, "") or "")
+        parts = reference.split(":")
+        if len(parts) != 3 or parts[0] != "package":
+            continue
+        if (parts[1], parts[2]) in bindings:
+            continue
+        issues.append(
+            _declaration_issue(
+                "PACKAGE_CODE_UNDECLARED",
+                _DECLARATION_FILE,
+                f"process '{process.id}' runs the package reference '{reference}', which no "
+                f"declaration in {_DECLARATION_FILE} binds; undeclared package code compiles "
+                "only from a specification recorded as imported",
+                (str(process.id), reference),
+            )
+        )
+    return issues
+
+
 def _data_manifest(source: Path) -> dict[str, str]:
     """sha256 digests of every empirical data asset under ``data/`` (AW-06).
 
@@ -2365,6 +4483,32 @@ def _data_manifest(source: Path) -> dict[str, str]:
     }
 
 
+def read_declared_theory_inputs(loaded: Mapping[str, Any]) -> tuple[dict[str, list[str]], set[str]]:
+    """Read the openness edges and domain mechanism ids a package declares.
+
+    The result is exactly what ``StudyCompiler._compile_theory_execution``
+    treats as declared: a theory precedence on an edge here is refused, and a
+    ``mechanism_binding`` must name one of these ids. One reader keeps the
+    compile check and the theory requests in agreement.
+
+    ``dependencies`` is read as an ``after`` list when it is a mapping, or as
+    the value itself when it is a list; any other shape declares no edge, as
+    compile has always read it.
+    """
+    dependencies: dict[str, list[str]] = {}
+    openness = loaded.get("openness")
+    for process in getattr(openness, "processes", ()):
+        declared = process.dependencies
+        after = declared.get("after", []) if isinstance(declared, Mapping) else declared
+        if isinstance(after, list):
+            dependencies[str(process.id)] = [str(dependency) for dependency in after]
+    domain = loaded.get("domain")
+    mechanisms: set[str] = {
+        mechanism.id for mechanism in getattr(domain, "mechanisms", ()) if hasattr(mechanism, "id")
+    }
+    return dependencies, mechanisms
+
+
 class StudyCompiler:
     compiler_version = "1.0"
 
@@ -2374,8 +4518,13 @@ class StudyCompiler:
         *,
         theory_templates: Mapping[str, Mapping[str, Any]] | None = None,
         stored: bool = False,
+        package_provenance: Mapping[str, Any] | None = None,
     ):
         self.source = Path(source)
+        # The caller's record of how the package was obtained, trusted as given.
+        # Compile never reads it from the source directory; the import gate is
+        # its only reader, and nothing about it enters the build or its hashes.
+        self.package_provenance = package_provenance
         # A specification the service stored may carry the defaults it once wrote;
         # its metadata.json says the service stored it, whichever way it is named.
         self.stored = stored or (self.source / "metadata.json").is_file()
@@ -2729,6 +4878,24 @@ class StudyCompiler:
                             ),
                         }
                     )
+            elif process.executor.supplied_at_run_time:
+                # The marker says a run supplies the callable in place of the
+                # inert deterministic executor. On any other mode it is
+                # decoration, and could make an author believe an executor the
+                # grammar cannot resolve is supplied at run time.
+                errors.append(
+                    {
+                        "code": "EXECUTOR_MARKER_MODE",
+                        "path": f"openness.processes.{process.id}.executor.supplied_at_run_time",
+                        "message": (
+                            f"process '{process.id}' marks its executor "
+                            f"supplied_at_run_time: true, but its mode is "
+                            f"'{process.executor.mode}'; the marker is accepted only on "
+                            "mode 'deterministic', where it says the run supplies the "
+                            "callable through an executor override"
+                        ),
+                    }
+                )
             if process.executor.mode in {"stochastic", "computational"}:
                 required_key = (
                     "function" if process.executor.mode == "stochastic" else "entry_point"
@@ -3091,6 +5258,7 @@ class StudyCompiler:
                 )
         errors.extend(_validate_context_scope(domain))
         errors.extend(_validate_availability_rules(domain))
+        errors.extend(_validate_time_indexed_context(domain))
         errors.extend(_validate_context_exchanges(domain, openness))
         # A trigger reads state fields bare, beside "condition" and "protocol".
         # A path written "state.<field>" resolves to nothing there, so the
@@ -3112,10 +5280,14 @@ class StudyCompiler:
                             ),
                         }
                     )
+        errors.extend(_validate_operations_processes(loaded))
         errors.extend(_validate_condition_factors(loaded))
         errors.extend(_validate_factors_read(loaded))
+        errors.extend(_validate_conditions_indistinguishable(loaded))
         errors.extend(_validate_input_producers(domain, openness, warnings))
+        errors.extend(_validate_domain_updates(domain, openness))
         errors.extend(_validate_actor_sources(domain, openness, warnings))
+        errors.extend(_validate_state_effects(openness))
         errors.extend(_validate_triggers(openness))
         errors.extend(_validate_retention(openness))
         errors.extend(_validate_retry_policies(openness))
@@ -3127,7 +5299,7 @@ class StudyCompiler:
         warnings.extend(_advise_unsupported_model_providers(loaded["models"]))
         warnings.extend(_advise_reads_many_writes_one(openness, self.source))
         errors.extend(_validate_dependencies(openness))
-        warnings.extend(_advise_inert_deterministic_processes(openness))
+        errors.extend(_validate_inert_deterministic_processes(openness))
         warnings.extend(_advise_unwritten_states(domain, openness))
         warnings.extend(_advise_dead_context_policies(domain, openness))
         warnings.extend(_advise_unfed_feedback_slots(domain, loaded["theory"]))
@@ -3184,8 +5356,17 @@ class StudyCompiler:
         warnings.extend(measurement_warnings)
         warnings.extend(_advise_dropped_artifact_value(loaded["outcomes"]))
         state_types = {str(state.id): str(state.value_type) for state in domain.states}
+        schema_catalog = _schema_catalog(self.source)
         for process in openness.processes:
-            for problem in model_effect_problems(process.model_dump(mode="json"), state_types):
+            # An increment's ``from`` is judged against the schema of the output
+            # the effect reads, keyed by the output's artifact type.
+            output_schemas = {
+                str(output.artifact_type): schema_catalog.get(str(output.schema_ref))
+                for output in process.outputs
+            }
+            for problem in model_effect_problems(
+                process.model_dump(mode="json"), state_types, output_schemas
+            ):
                 errors.append(
                     {
                         "code": "STATE_EFFECT_INVALID",
@@ -3204,18 +5385,9 @@ class StudyCompiler:
         annotation-only declarations, plus coverage and validation issues.
         """
         openness = loaded["openness"]
-        domain = loaded["domain"]
         theory = loaded["theory"]
         process_ids = self._ids(openness.processes)
-        mechanism_ids = self._ids(domain.mechanisms) if hasattr(domain, "mechanisms") else set()
-        existing_dependencies: dict[str, list[str]] = {}
-        for process in openness.processes:
-            dependencies = process.dependencies
-            after = (
-                dependencies.get("after", []) if isinstance(dependencies, dict) else dependencies
-            )
-            if isinstance(after, list):
-                existing_dependencies[str(process.id)] = [str(dep) for dep in after]
+        existing_dependencies, mechanism_ids = read_declared_theory_inputs(loaded)
         theory_dict = theory.model_dump(mode="json")
         return compile_theory_execution(
             theory_dict,
@@ -3280,11 +5452,24 @@ class StudyCompiler:
         # built. A package the closure refuses is left for validation to
         # report, which names the field at fault.
         try:
-            digest_before: str | None = build_package_closure(self.source).digest
+            closure_before: Any = build_package_closure(self.source)
+            digest_before: str | None = closure_before.digest
         except ValueError:
+            closure_before = None
             digest_before = None
         loaded = self._load()
         errors = self._validate(loaded)
+        if closure_before is not None:
+            # Declarations are read as data from the bytes the closure pins, and
+            # the module is parsed with ast: no package code is imported or run.
+            errors.extend(
+                _validate_declarations(loaded, closure_before.contents, self.package_provenance)
+            )
+            errors.extend(
+                _undeclared_package_code_issues(
+                    loaded, closure_before.contents, self.package_provenance
+                )
+            )
         errors.extend(self._unread)
         theory_errors, theory_warnings = self._validate_theory(loaded)
         errors.extend(theory_errors)
@@ -3383,18 +5568,24 @@ class StudyCompiler:
             )
         # The build source hash covers every execution-relevant input: canonical
         # models (including extension namespaces), normalized prompts, parsed
-        # schemas, and empirical data digests.
+        # schemas, empirical data digests and carried study code. The code entry
+        # is left out when no code is carried, so a code-free package keeps the
+        # source hash and build hash it had before code was collected at all.
+        hash_inputs: dict[str, Any] = {
+            **canonical,
+            # Filtered as the build's templates and closure are: hashing a
+            # prompt file the build excludes made build identity depend on
+            # content the build does not carry.
+            "prompts": _prompts_from_contents(package_closure.contents),
+            "schemas": _schemas_from_contents(package_closure.contents),
+            "data_manifest": _data_manifest_from_contents(package_closure.contents),
+        }
+        code_manifest = _code_manifest_from_contents(package_closure.contents)
+        if code_manifest:
+            hash_inputs["code_manifest"] = code_manifest
         source_hash = hashlib.sha256(
             json.dumps(
-                {
-                    **canonical,
-                    # Filtered as the build's templates and closure are: hashing a
-                    # prompt file the build excludes made build identity depend on
-                    # content the build does not carry.
-                    "prompts": _prompts_from_contents(package_closure.contents),
-                    "schemas": _schemas_from_contents(package_closure.contents),
-                    "data_manifest": _data_manifest_from_contents(package_closure.contents),
-                },
+                hash_inputs,
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode()
@@ -3718,6 +5909,10 @@ class StudyCompiler:
                 "schemas.json",
                 "package_closure.json",
                 "theory_execution_plan.json",
+                # Written only by an import that restored carried outside code;
+                # compiled builds never carry it. Listing it here lets the
+                # restored record be authenticated like the rest of the build.
+                "outside_code.json",
             }
             expected_keys = set(expected) - {"manifest_hash"}
             if not expected_keys <= (required | optional):

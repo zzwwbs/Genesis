@@ -327,9 +327,9 @@ def test_the_guided_preview_is_quiet_for_a_drafted_supported_provider(
 # existed. A package whose models all name a supported provider keeps its hash.
 BASE_HASHES: dict[str, str] = {
     "clickbait_mini": "d07c8e1f07d11f96b1c96325bbb799333ac7c977d68247869a79f98dff81c2fe",
-    "clickbait-2x2-v6": "87794ac94c673a32aeb8db0d46472e7a3dabbe09876766284f2b6e87ee055da8",
-    "clickbait-2x2-v5-full": "24a4708fe144947ea8235370dbe624c096ebb04ecc1924feda0ad1daaba17450",
-    "clickbait-2x2-v5-smoke": "2bd4e4851e88e16ac6c2289a132423478f503e9e04ef139f375b97527de113ef",
+    "clickbait-2x2-v6": "3ab8d8a1b2e9e25f0fc24715525612c0f2f91977d957d6a8c8ce8954bebbd396",
+    "clickbait-2x2-v5-full": "96e0b230132df7f8ddd6d6750add7151867e9c1441b815f3e653cb0ccfa662ad",
+    "clickbait-2x2-v5-smoke": "0e4a6c7dcb8a25b32c605886df4fb018f6b4b7c01ecc45782336641ffb06c1a8",
 }
 PACKAGES: dict[str, Path] = {
     "clickbait_mini": MINI,

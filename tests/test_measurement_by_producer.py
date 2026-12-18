@@ -32,7 +32,7 @@ GATE = {"path": "condition.factors.governance", "op": "eq", "value": "strict"}
 def _process(pid: str, phase: int, **extra: Any) -> dict[str, Any]:
     return {
         "id": pid,
-        "executor": {"mode": "deterministic"},
+        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
         "context_policy": "p",
         "trigger": {"type": "phase", "phase": phase},
         **extra,  # an explicit trigger overrides the default

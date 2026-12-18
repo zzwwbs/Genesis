@@ -19,7 +19,7 @@ def _workspace_with_run(tmp_path: Path) -> GenesisService:
             "processes": [
                 {
                     "id": "tick",
-                    "executor": {},
+                    "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                     "context_policy": "public",
                     "state_effects": [{"field": "counter", "op": "set"}],
                 }

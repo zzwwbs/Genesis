@@ -1,6 +1,6 @@
 
 id: three-layer-study
-version: "1.0"
+version: "2.0"
 title: Interactive three-layer study design
 instructions: instructions.md
 session_persistence: disk
@@ -12,6 +12,11 @@ stages:
   - domain
   - experiment-design
 invalidation:
+  protocol.factors:
+    - openness
+    - theory
+    - domain
+    - protocol.conditions
   openness.processes:
     - theory.process_mappings
     - domain.mechanisms

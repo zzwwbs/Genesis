@@ -35,7 +35,9 @@ def _write_package(
         "study.yaml": ('schema_version: "1.0"\nstudy_id: grounded-study\ntitle: grounded\n'),
         "openness.yaml": (
             'schema_version: "1.0"\nstudy_id: grounded-study\nprocesses:\n'
-            "  - id: tick\n    executor: {}\n    context_policy: public\n"
+            "  - id: tick\n"
+            "    executor: {mode: deterministic, supplied_at_run_time: true}\n"
+            "    context_policy: public\n"
             "    state_effects: [{field: counter, op: set}]\n"
         ),
         "theory.yaml": (
@@ -134,7 +136,9 @@ def test_runtime_initializes_population_from_empirical_data(tmp_path: Path) -> N
 def test_export_includes_data_manifest(tmp_path: Path) -> None:
     service = _service_with_grounded_run(tmp_path)
     try:
-        service.execute_run("grounded-run")
+        # tick is marked supplied_at_run_time; returning nothing, as the
+        # build's inert executor did, keeps the run as it was (#293).
+        service.execute_run("grounded-run", executor_overrides={"tick": lambda _inv: {}})
         service.export_run("grounded-run", "exports/grounded")
         bundle = service.workspace / "exports/grounded"
         assert (bundle / "data_manifest.json").is_file()
@@ -156,7 +160,9 @@ def test_reproducibility_bundle_preserves_empirical_population(tmp_path: Path) -
 
     service = _service_with_grounded_run(tmp_path)
     try:
-        service.execute_run("grounded-run")
+        # tick is marked supplied_at_run_time; returning nothing, as the
+        # build's inert executor did, keeps the run as it was (#293).
+        service.execute_run("grounded-run", executor_overrides={"tick": lambda _inv: {}})
         _version, state = service.persistence.latest_json_state("grounded-run")
         assert len(state["population"]["rows"]) == 2
 

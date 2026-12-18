@@ -237,7 +237,7 @@ def test_schema_invalid_fake_response_fails_run_without_state_mutation(
                 "processes": [
                     {
                         "id": "measure",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "public",
                         "state_effects": [{"field": "counter", "op": "set"}],
                     }

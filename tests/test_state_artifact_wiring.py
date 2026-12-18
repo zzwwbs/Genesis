@@ -15,13 +15,13 @@ PACKAGE_OPENNESS = {
     "processes": [
         {
             "id": "tick",
-            "executor": {},
+            "executor": {"mode": "deterministic", "supplied_at_run_time": True},
             "context_policy": "observe-context",
             "state_effects": [{"field": "counter", "op": "set"}],
         },
         {
             "id": "observe",
-            "executor": {},
+            "executor": {"mode": "deterministic", "supplied_at_run_time": True},
             "context_policy": "observe-context",
             "dependencies": {"after": ["tick"]},
             "state_effects": [{"field": "counter", "op": "set"}],
@@ -50,6 +50,16 @@ PACKAGE = {
 }
 
 
+def _supplied(overrides: dict | None = None) -> dict:
+    """``overrides`` with every marked process supplied (issue #293).
+
+    ``tick`` and ``observe`` are marked ``supplied_at_run_time``. A process a
+    test does not supply gets an executor returning nothing, which is what the
+    build's inert executor returned, so each run is the one it was.
+    """
+    return {"tick": lambda _invocation: {}, "observe": lambda _invocation: {}, **(overrides or {})}
+
+
 def _setup(tmp_path: Path) -> GenesisService:
     service = GenesisService(tmp_path / "workspace")
     draft = service.create_specification(PACKAGE)
@@ -64,7 +74,7 @@ def test_service_applies_declared_state_effects_and_persists_state(tmp_path: Pat
     service = _setup(tmp_path)
     try:
         overrides = {"tick": lambda _invocation: {"counter": 5}}
-        result = service.execute_run("run-1", executor_overrides=overrides)
+        result = service.execute_run("run-1", executor_overrides=_supplied(overrides))
         assert result["status"] == "completed"
         version, state = service.persistence.latest_json_state("run-1")
         assert version >= 1
@@ -95,7 +105,7 @@ def test_declared_artifact_output_is_persisted(tmp_path: Path) -> None:
     service = _setup(tmp_path)
     try:
         overrides = {"tick": lambda _invocation: {"counter": 5, "note": "hello-artifact"}}
-        result = service.execute_run("run-1", executor_overrides=overrides)
+        result = service.execute_run("run-1", executor_overrides=_supplied(overrides))
         assert result["status"] == "completed"
         artifacts = service.persistence.list_artifacts("run-1")
         payloads = [json.loads(artifact["payload"]) for artifact in artifacts]
@@ -126,7 +136,8 @@ def test_invalid_state_effect_rejects_the_commit(tmp_path: Path) -> None:
     try:
         with pytest.raises((TypeError, ValueError)):
             service.execute_run(
-                "run-1", executor_overrides={"tick": lambda _invocation: {"counter": "bad"}}
+                "run-1",
+                executor_overrides=_supplied({"tick": lambda _invocation: {"counter": "bad"}}),
             )
         run = service.get_run("run-1")
         assert run["status"] == "failed"
@@ -141,7 +152,7 @@ def test_state_snapshot_is_persisted_even_when_no_executor_emits_effects(
 ) -> None:
     service = _setup(tmp_path)
     try:
-        result = service.execute_run("run-1")
+        result = service.execute_run("run-1", executor_overrides=_supplied())
         assert result["status"] == "completed"
         version, state = service.persistence.latest_json_state("run-1")
         assert state["counter"] == 0

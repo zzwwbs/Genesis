@@ -626,7 +626,7 @@ def test_a_refused_import_deletes_only_the_build_it_created(tmp_path: Path) -> N
             "processes": [
                 {
                     "id": "tick",
-                    "executor": {},
+                    "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                     "context_policy": "public",
                     "state_effects": [{"field": "counter", "op": "set"}],
                 }

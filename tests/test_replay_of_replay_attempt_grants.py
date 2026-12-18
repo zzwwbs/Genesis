@@ -301,35 +301,10 @@ def test_a_replay_of_a_replay_of_a_marker_free_source_has_the_same_ledger_as_bef
 # -- criterion 8: partial replay, and a replay of a root, as before (pins) -----
 
 
-def test_a_partial_replay_of_the_paused_and_resumed_root_still_diverges(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    script = _opener(monkeypatch)
-    service = _service(tmp_path / "ws")
-    try:
-        _paused_and_resumed(service, script)
-        preview = service.replay_preview(RUN, mode=ReplayMode.PARTIAL, boundary="phase:1")
-        before = _snapshot(service, RUN)
-        script.prompts.clear()
-
-        with pytest.raises(ValueError) as raised:
-            service.replay_run(
-                RUN,
-                mode=ReplayMode.PARTIAL,
-                boundary="phase:1",
-                preview_token=preview["preview_token"],
-            )
-
-        message = str(raised.value)
-        assert message.startswith("REPLAY_PREFIX_DIVERGED"), message
-        assert script.prompts == []
-        (child,) = _replay_children_of(service, RUN)
-        assert service.get_run(child)["status"] == "failed"
-        assert _attempts(service, child) == [(1, "process_failed"), (2, "process_failed")]
-        assert _marked_rows(service, child) == []
-        assert _snapshot(service, RUN) == before
-    finally:
-        service.close()
+# The partial-replay pin that stood here pinned the defect #199 repairs: a
+# partial replay across the resumed invocation now reaches attempt 3. See
+# tests/test_paused_run_replays.py::
+# test_a_partial_replay_of_a_paused_and_resumed_run_reaches_the_recorded_attempt.
 
 
 def test_a_full_replay_of_a_root_run_has_the_same_child_ledger_as_before(

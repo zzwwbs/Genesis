@@ -1,0 +1,6 @@
+type: object
+properties:
+  post_id: {type: string}
+  action: {type: string}
+required: [post_id, action]
+additionalProperties: true

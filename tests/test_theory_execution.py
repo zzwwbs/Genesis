@@ -380,7 +380,7 @@ def test_theory_precedence_edge_controls_runtime_schedule(
             "processes": [
                 {
                     "id": "producer",
-                    "executor": {"mode": "deterministic"},
+                    "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                     "context_policy": "public",
                     "outputs": [{"artifact_type": "result", "schema_ref": "result-schema"}],
                 },

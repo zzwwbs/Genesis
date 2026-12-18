@@ -18,6 +18,12 @@ outcomes: []
 #   fields:
 #   - {name: flagged, op: comparison, field: score, operator: gte, value: 7}
 #       # op: copy | literal | arithmetic | comparison | conditional
+#       # arithmetic operators: add | subtract | multiply | divide
+#       # comparison operators: eq | ne | gt | gte | lt | lte
+#       # condition operators: eq | ne | lt | lte | gt | gte | truthy | falsy
+#       # where operators: eq | ne | lt | lte | gt | gte | truthy | falsy
+#   - {name: flag-value, op: conditional, condition: {field: score, op: gte, value: 7}, value: 1, else_value: 0}
+#       # A dataset condition is not the shared predicate grammar: a dataset has no in operator.
 #   where:
 #   - {field: score, op: gte, value: 0}
 #   deduplicate_on: [artifact_id]

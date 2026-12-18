@@ -16,6 +16,15 @@ final preview and is refused at the final approval. The input's producer error
 belongs to the openness layer, so the domain-stage inspection reports it as soon
 as the artifact is declared and the domain approval is refused there; a second
 test pins that earlier refusal. The checked-in fixture is never changed.
+
+Issue #181 made the shipped ``three-layer-study`` 2.0, in which study foundation
+drafts the factor; this fixture is the 1.0 conversation. Each session here is
+therefore a 1.0 session, made as a session recorded before 2.0 existed: it is
+started by a service on a root holding only 1.0
+(``workflows/three-layer-study/versions``, whose one package is the kept 1.0), then
+continued by the test's service on the full ``workflows/`` root. Before the kept
+copy exists the shipped top-level package is 1.0, and the session is started on
+``workflows/`` itself.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import re
 from pathlib import Path
 from types import ModuleType
@@ -37,6 +47,8 @@ from genesis.service import GenesisService
 
 FIXTURE = Path(__file__).resolve().parent / "golden_conversations" / "heatwave.yaml"
 WORKFLOW_ID = "three-layer-study"
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+KEPT_1_0 = WORKFLOWS / WORKFLOW_ID / "versions" / "1.0"
 PROFILE = {
     "id": "assistant",
     "provider": "openai-compatible",
@@ -159,6 +171,33 @@ class HeatwaveProvider:
         )
 
 
+def _root_holding_only_1_0() -> Path:
+    """The kept 1.0 alone; before it is kept, the shipped root, whose package is 1.0."""
+    return KEPT_1_0.parent if KEPT_1_0.is_dir() else WORKFLOWS
+
+
+def _start_1_0_session(service: GenesisService, payload: dict[str, Any]) -> str:
+    """Start the session on a root holding only 1.0, as before 2.0 existed."""
+    previous = os.environ.get("GENESIS_WORKFLOWS")
+    os.environ["GENESIS_WORKFLOWS"] = str(_root_holding_only_1_0())
+    try:
+        starter = GenesisService(service.workspace)
+        try:
+            session = starter.start_elicitation(payload)
+        finally:
+            starter.close()
+    finally:
+        if previous is None:
+            os.environ.pop("GENESIS_WORKFLOWS", None)
+        else:
+            os.environ["GENESIS_WORKFLOWS"] = previous
+    assert session["workflow_version"] == "1.0", session["workflow_version"]
+    session_id = str(session["session_id"])
+    # The test's service, on the full root, serves it the version it recorded.
+    assert service.get_elicitation(session_id)["workflow_version"] == "1.0"
+    return session_id
+
+
 def _service(tmp_path: Path) -> GenesisService:
     service = GenesisService(tmp_path / "workspace")
     service.create_model_profile(dict(PROFILE))
@@ -180,15 +219,15 @@ def _drive(
             "description": fixture["description"],
         }
     )
-    session = service.start_elicitation(
+    session_id = _start_1_0_session(
+        service,
         {
             "specification_id": specification_id,
             "workflow_id": WORKFLOW_ID,
             "model_profile_id": PROFILE["id"],
             "researcher_id": "researcher",
-        }
+        },
     )
-    session_id = session["session_id"]
     attempts: list[dict[str, Any]] = []
     preview: dict[str, Any] | None = None
     for stage_id in fixture["stages"]:
@@ -208,6 +247,7 @@ def _drive(
             break
         service.approve_elicitation_stage(session_id, approved_by="researcher")
     session = service.get_elicitation(session_id)
+    assert session["workflow_version"] == "1.0", session["workflow_version"]
     return session, attempts, preview
 
 
@@ -449,6 +489,16 @@ def _mutate_variant(fixture: dict[str, Any], variant: str) -> dict[str, Any]:
                     # removes every site that names the factor.
                     policy["allow"] = [path for path in policy["allow"] if path != FACTOR_PATH]
         return data
+    if variant == "bare-conditions":
+        # Finding J of the 2026-12-02 guided recheck: the redraft answers
+        # FACTOR_UNREAD by dropping the factor for two bare conditions, and the
+        # domain still reads nothing of the condition.
+        data = _mutate_variant(data, "factor-unread")
+        for operation in data["stages"]["experiment-design"]["draft"]:
+            if operation["path"] == "/protocol/factors":
+                operation["path"] = "/protocol/conditions"
+                operation["value"] = [{"id": "early"}, {"id": "late"}]
+        return data
     _name_unproduced_input(data)
     _declare_unproduced_artifact(data)
     return data
@@ -482,6 +532,46 @@ def test_a_missing_wiring_is_refused_at_the_final_approval(tmp_path: Path) -> No
     finally:
         service.close()
     # The variants are in-memory copies; the checked-in fixture is untouched.
+    assert FIXTURE.read_text() == before
+
+
+def test_bare_conditions_nothing_reads_are_refused_at_the_final_approval(
+    tmp_path: Path,
+) -> None:
+    """Issue #173, criterion 8: finding J's redraft is refused at the preview and approval.
+
+    The experiment-design draft drops ``warning-timing`` and declares the bare
+    conditions ``early`` and ``late``, and the domain draft carries no read of
+    the factor. Nothing the study reads tells the two cells apart.
+    """
+    before = FIXTURE.read_text()
+    fixture = _mutate_variant(yaml.safe_load(before), "bare-conditions")
+    experiment = fixture["stages"]["experiment-design"]["draft"]
+    assert not [op for op in experiment if op["path"] == "/protocol/factors"]
+    assert not re.search(r"\bcondition\b", json.dumps(fixture["stages"]["domain"]["draft"]))
+    specification_id = fixture["specification_id"]
+    service = _service(tmp_path)
+    provider = HeatwaveProvider(fixture)
+    service._elicitation_provider = (  # type: ignore[method-assign]
+        lambda _profile_id, **_kwargs: provider
+    )
+    try:
+        session, _attempts, preview = _drive(service, fixture, stop_stage="experiment-design")
+        assert preview is not None
+        codes = [str(issue["code"]) for issue in preview["validation"]["compile_errors"]]
+        assert "CONDITIONS_INDISTINGUISHABLE" in codes, codes
+        with pytest.raises(ValueError) as refused:
+            service.approve_elicitation_stage(session["session_id"], approved_by="researcher")
+        assert str(refused.value).startswith("SPECIFICATION_INVALID"), str(refused.value)
+        after = service.get_elicitation(session["session_id"])
+        assert after["status"] != "completed"
+        assert after["stages"]["experiment-design"]["status"] != "approved"
+        with pytest.raises(ValueError, match="SPECIFICATION_NOT_APPROVED"):
+            service.compile_study(
+                None, f"builds/{specification_id}", specification_id=specification_id
+            )
+    finally:
+        service.close()
     assert FIXTURE.read_text() == before
 
 

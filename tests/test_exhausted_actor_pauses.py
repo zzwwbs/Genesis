@@ -131,6 +131,8 @@ def _service(
     executor: dict[str, Any] = {"mode": mode}
     if mode in {"generative", "semantic-evaluator"}:
         executor["model_profile"] = "exhausted-model"
+    if mode == "deterministic":
+        executor["supplied_at_run_time"] = True
     process: dict[str, Any] = {
         "id": "respond",
         "openness_rationale": "Use the model to produce a bounded response.",
@@ -506,19 +508,17 @@ def test_a_run_left_running_after_the_pausing_row_resumes_at_attempt_3(
     script = _opener(monkeypatch)
     workspace = tmp_path / "ws"
     service = _service(workspace)
-    original = service.persistence.transition_run
-    refused: list[str] = []
+    interrupted: list[str] = []
 
-    def no_pause(run_id: str, target: str, expected_version: int) -> dict[str, Any]:
-        if target == "paused" and not refused:
-            refused.append(target)
-            raise RuntimeError("simulated crash before the paused transition")
-        return original(run_id, target, expected_version)
+    def dies_at_the_pause_write(run_id: str, expected_version: int, paused_by: Any) -> Any:
+        interrupted.append("paused")
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(service.persistence, "transition_run", no_pause)
+    monkeypatch.setattr(service.persistence, "pause_run", dies_at_the_pause_write)
     try:
-        _execute(service)
-        assert refused == ["paused"]
+        with pytest.raises(KeyboardInterrupt):
+            _execute(service)
+        assert interrupted == ["paused"]
         assert service.get_run(RUN)["status"] == "running"
         assert _attempts(service) == [(1, "process_failed"), (2, "process_failed")]
         assert _marked(service) == [2]

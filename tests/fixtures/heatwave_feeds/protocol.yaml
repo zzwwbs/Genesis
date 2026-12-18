@@ -1,0 +1,8 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+time_model: {type: rounds, start: 0, end: 2, step: 1}
+termination: []
+conditions: []
+factors: []
+matching: {}
+random_streams: []

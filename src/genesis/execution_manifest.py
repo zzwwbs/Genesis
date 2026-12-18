@@ -1,8 +1,9 @@
-"""Immutable package closure and effective execution manifest (G4/G1 foundation).
+"""Immutable package closure (including study code) and effective execution manifest (G4/G1).
 
 The package closure snapshots the approved package's canonical specification
-files, prompts, schemas and empirical data assets as original bytes with
-content digests, so a later export or replay never reads the editable package.
+files, prompts, schemas, empirical data assets and study code as original bytes
+with content digests, so a later export or replay never reads the editable
+package.
 The effective execution manifest resolves one immutable configuration before
 run creation or provider calls, with a scientific configuration digest that is
 independent of the local run ID, import IDs and creation times.
@@ -76,7 +77,13 @@ _ALLOWED_SUFFIXES = {
     "prompts": frozenset({".txt"}),
     "schemas": frozenset({".yaml", ".yml", ".json"}),
     "data": frozenset({".csv", ".json", ".parquet"}),
+    # Study code is carried, never loaded here: .py files may sit at any depth
+    # under code/, so a later slice can allow helper modules in subdirectories.
+    "code": frozenset({".py"}),
 }
+# The one non-.py file code/ carries, and only at its root: the declaration
+# the loading slice will read. A nested declarations.yaml is not a declaration.
+_CODE_DECLARATIONS = Path("code/declarations.yaml")
 
 
 def _media_type(path: Path) -> str:
@@ -91,6 +98,8 @@ def _media_type(path: Path) -> str:
         return "text/plain"
     if suffix == ".parquet":
         return "application/vnd.apache.parquet"
+    if suffix == ".py":
+        return "text/x-python"
     return "application/octet-stream"
 
 
@@ -108,9 +117,12 @@ def _exclusion_reason(relative: Path) -> str | None:
             return "credential"
         if any(marker in part for marker in _CREDENTIAL_MARKERS):
             return "credential"
-    allowed = _ALLOWED_SUFFIXES.get(parts[0]) if len(parts) > 1 else None
-    if allowed is not None and relative.suffix.lower() not in allowed:
-        return "unsupported file type"
+    # code/declarations.yaml is the one non-.py file code/ admits, and only at
+    # the top of code/; a nested one is an unsupported file type like any other.
+    if relative != _CODE_DECLARATIONS:
+        allowed = _ALLOWED_SUFFIXES.get(parts[0]) if len(parts) > 1 else None
+        if allowed is not None and relative.suffix.lower() not in allowed:
+            return "unsupported file type"
     return None
 
 
@@ -209,10 +221,12 @@ def canonical_json(value: Any) -> str:
 def build_package_closure(source: str | Path) -> PackageClosure:
     """Resolve one approved package into an immutable content-addressed closure.
 
-    Collects canonical specification files, prompts, schemas and empirical data
-    assets as original bytes, recording each normalized path, digest, size and
-    media type. Rejects path traversal, absolute paths and symlink escapes, and
-    never includes credentials, API keys or unrelated workspace files.
+    Collects canonical specification files, prompts, schemas, empirical data
+    and study code assets as original bytes, recording each normalized path,
+    digest, size and media type. Under ``code/`` it carries ``.py`` files at any
+    depth and ``code/declarations.yaml``; nothing loads or runs them. Rejects
+    path traversal, absolute paths and symlink escapes, and never includes
+    credentials, API keys or unrelated workspace files.
     """
     root = Path(source)
     if not root.is_dir():
@@ -226,7 +240,7 @@ def build_package_closure(source: str | Path) -> PackageClosure:
         path = root / name
         if path.exists():
             candidates.append(path)
-    for subdir in ("prompts", "schemas", "data"):
+    for subdir in ("prompts", "schemas", "data", "code"):
         base = root / subdir
         # Checked before is_dir, so a link that is broken or points at a
         # directory is refused rather than skipped: either way the package does

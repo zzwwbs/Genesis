@@ -20,6 +20,10 @@ study_id: '{{study_id}}'
 #   initial: {}                # the records the researcher named; an empty initial
 #                              # is right only for state that a process fills
 #   persistence: run
+#   indexed_by: day            # phase or day: the state holds one value per phase or
+#                              # day. Each visibility allow of it must be gated on
+#                              # protocol.phase, scoped to the current phase, or
+#                              # recorded in whole_view below.
 #
 # For every state a declared process reads, the draft says how it is seeded: an
 # inline initial, an initialization source, or a process that writes it.
@@ -56,6 +60,8 @@ study_id: '{{study_id}}'
 #   - items                    # allowed before scope/cardinality/project/
 #   - reputation               # available_when may name it.
 #   - leaderboard
+#   - heatwave-timeline        # a time-indexed state: scope it to the current phase
+#   - posts                    # a per-account follow feed, scoped below
 #   - inputs                   # 'inputs' exposes the process's declared inputs
 #   - feedback.prior-outcome   # a theory feedback slot, named in full
 #   redact: []                 # paths removed even when allowed
@@ -65,11 +71,17 @@ study_id: '{{study_id}}'
 #   scope:                     # restrict a field to a selector
 #     reputation: {field: __key__, in: actor.ids}
 #     items: {field: creator, in: actor.ids}
+#     heatwave-timeline: {field: day, in: protocol.phase}
+#       # a time-indexed state held as records with a day field: each actor sees
+#       # only its own day's record. The allow entry for the timeline must name
+#       # the state whole, its value type must be array, object or json, the scope
+#       # must be keyed by that exact allow entry, `in` must be protocol.phase
+#       # alone, and `field` must be day or phase.
 #     posts: {field: author, in: [{actor_record: state.users, list: follows}]}
 #       # the last is a per-account follow feed: the posts whose author is in the
 #       # acting actor's own follows list (the actor_record follow-feed grammar)
 #       # field: '__key__' matches the record's key; otherwise a field name.
-#       # in: actor.ids | state.<field>, or a list of those.
+#       # in: actor.ids | state.<field> | protocol.phase, or a list of those.
 #       # A bare '*' and a list of literal values are refused: name the
 #       # state that holds the values instead.
 #   cardinality:               # how many records survive; keep: first | last
@@ -81,6 +93,12 @@ study_id: '{{study_id}}'
 #       - {path: protocol.phase, op: gte, value: 1}
 #   project:                   # hand over only part of each record
 #     leaderboard: {drop: [reason]}     # or {keep: [title, clicks]}
+#
+#   whole_view:                # keyed by an allowed path: the researcher's reason
+#     heatwave-timeline: "each account reads the whole forecast on purpose"
+#                              # for handing that whole view over. A time-indexed
+#                              # state's ungated allow is accepted by this record,
+#                              # and it answers the unbounded-view warning.
 #
 # availability:                # a path-level gate outside any one policy; the path
 #                              # must be one a policy allows (`leaderboard` and
@@ -94,7 +112,10 @@ study_id: '{{study_id}}'
 # updates:                     # which state each declared effect may change
 # - state: reputation
 #   op: put
-#   declared_by: settle
+#   declared_by: settle        # must declare a state effect on `state` with the update's op, and the op must fit the state's value_type
+#       # When drafting, declare every update the researcher's answers state, with the process
+#       # that performs it as declared_by; an update openness does not perform is still declared, and DOMAIN_UPDATE_UNPERFORMED names it so openness can be reopened to add the effect.
+#       # An update left out hides the gap: the state only warns as never written.
 #
 # persistence:
 # - object: reputation

@@ -8,26 +8,47 @@ from pathlib import Path
 from genesis.compiler import StudyCompiler
 from genesis.service import GenesisService
 
+# ``tick`` is marked ``supplied_at_run_time``, so a run of the default package
+# supplies it (issue #293); this executor returns what the build's inert
+# deterministic executor returns, so every result is the one the run gave.
+TICK_SUPPLIED = {"tick": lambda _invocation: {}}
 
-def _setup(tmp_path: Path, *, conditions: list[dict] | None = None) -> Path:
+
+def _setup(
+    tmp_path: Path, *, conditions: list[dict] | None = None, process_workers: bool = False
+) -> Path:
+    """The replication study, with run ``experiment-1`` created on its build.
+
+    Process-pool workers cannot carry ``executor_overrides``, so a test that runs
+    them asks for ``process_workers``: ``tick`` then declares no work and carries
+    no marker. That states what the marked ``tick`` already did in those workers,
+    where nothing supplied it and it ran the inert executor and wrote nothing.
+    """
     workspace = tmp_path / "workspace"
     service = GenesisService(workspace)
     protocol = {
         "time_model": {"type": "rounds", "end": 3},
         "conditions": conditions or [{"id": "base"}, {"id": "alt"}],
     }
+    tick: dict = {
+        "id": "tick",
+        # The tick reads its condition's id, so base and alt are two
+        # studies rather than one run twice.
+        "executor": {
+            "parameters": {"reads_condition": ["condition.id"]},
+            "supplied_at_run_time": True,
+        },
+        "context_policy": "public",
+        "state_effects": [{"field": "counter", "op": "set"}],
+    }
+    if process_workers:
+        del tick["executor"]["supplied_at_run_time"]
+        del tick["state_effects"]
     draft = service.create_specification(
         {
             "id": "rep-study",
             "title": "replication study",
-            "processes": [
-                {
-                    "id": "tick",
-                    "executor": {},
-                    "context_policy": "public",
-                    "state_effects": [{"field": "counter", "op": "set"}],
-                }
-            ],
+            "processes": [tick],
             "theory": {"theory_family": "exploratory"},
             "domain": {"states": [{"id": "counter", "value_type": "integer", "initial": 0}]},
             "protocol": protocol,
@@ -58,7 +79,7 @@ def test_execute_run_freezes_an_immutable_manifest(tmp_path: Path) -> None:
     workspace = _setup(tmp_path)
     service = GenesisService(workspace)
     try:
-        service.execute_run("experiment-1")
+        service.execute_run("experiment-1", executor_overrides=TICK_SUPPLIED)
         run = service.get_run("experiment-1")
         manifest = run["manifest"]
         assert manifest["run_id"] == "experiment-1"
@@ -66,7 +87,7 @@ def test_execute_run_freezes_an_immutable_manifest(tmp_path: Path) -> None:
         assert manifest["condition_id"] == "base"
         assert "conventional" in manifest["seeds"]
         frozen = manifest
-        service.execute_run("experiment-1")
+        service.execute_run("experiment-1", executor_overrides=TICK_SUPPLIED)
         assert service.get_run("experiment-1")["manifest"] == frozen
     finally:
         service.close()
@@ -76,7 +97,9 @@ def test_protocol_controller_expands_conditions_and_replications(tmp_path: Path)
     workspace = _setup(tmp_path)
     service = GenesisService(workspace)
     try:
-        result = service.execute_protocol("experiment-1", replications=2)
+        result = service.execute_protocol(
+            "experiment-1", replications=2, executor_overrides=TICK_SUPPLIED
+        )
         assert result["status"] == "completed"
         assert len(result["runs"]) == 4  # 2 conditions x 2 replications
         assert result["runs"] == [
@@ -123,7 +146,8 @@ def test_parallel_protocol_preserves_per_run_scheduling_semantics(tmp_path: Path
     """AW-13: parallel dispatch produces identical per-run results to sequential."""
     from tests.test_manifest_replication import _setup
 
-    workspace = _setup(tmp_path)
+    # The parallel pass runs the default worker kind, process workers.
+    workspace = _setup(tmp_path, process_workers=True)
     service = GenesisService(workspace)
     try:
         sequential = service.execute_protocol("experiment-1", replications=2)
@@ -173,7 +197,7 @@ def test_parallel_protocol_process_pool_preserves_semantics(tmp_path: Path) -> N
     """AW-13: managed process pool executes trials with per-process coordinators."""
     from tests.test_manifest_replication import _setup
 
-    workspace = _setup(tmp_path)
+    workspace = _setup(tmp_path, process_workers=True)
     service = GenesisService(workspace)
     try:
         service.create_run(

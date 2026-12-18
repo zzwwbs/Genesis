@@ -561,27 +561,26 @@ class ProviderExecutor:
                     metadata=metadata,
                 )
             return ProcessResult(outputs=self._outputs(value), metadata=metadata)
-        return ProcessResult(
-            outputs=self._outputs(
-                response.parsed if response.parsed is not None else response.text
-            ),
-            metadata={
-                "mode": self.mode,
-                "provider": response.provider,
-                "model": response.model,
-                "request_id": response.request_id,
-                "prompt_hash": prompt_hash,
-                "context_hash": request.context_hash,
-                "parameters": dict(request.parameters),
-                "usage": self._total_usage(provider_attempts),
-                "final_usage": dict(response.usage),
-                "provider_metadata": dict(response.metadata),
-                "latency_ms": latency_ms,
-                "raw_response": response.text,
-                "parsed_response": response.parsed,
-                "provider_attempts": provider_attempts,
-            },
-        )
+        no_schema_metadata: dict[str, Any] = {
+            "mode": self.mode,
+            "provider": response.provider,
+            "model": response.model,
+            "request_id": response.request_id,
+            "prompt_hash": prompt_hash,
+            "context_hash": request.context_hash,
+            "parameters": dict(request.parameters),
+            "usage": self._total_usage(provider_attempts),
+            "final_usage": dict(response.usage),
+            "provider_metadata": dict(response.metadata),
+            "latency_ms": latency_ms,
+            "raw_response": response.text,
+            "parsed_response": response.parsed,
+            "provider_attempts": provider_attempts,
+        }
+        estimated = self._estimated_cost(no_schema_metadata["usage"])
+        if estimated is not None:
+            no_schema_metadata["estimated_cost"] = estimated
+        return ProcessResult(outputs=self._outputs(value), metadata=no_schema_metadata)
 
 
 class DeterministicMockProvider:

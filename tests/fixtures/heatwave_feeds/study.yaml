@@ -1,0 +1,11 @@
+schema_version: "1.0"
+study_id: heatwave-feeds
+title: Heatwave feeds declared with operations
+description: A small offline heatwave study whose two feeds are declared with route, aggregate and rank.
+owners: [genesis-research-team]
+artifact_refs:
+  - followed-posts
+  - followed-items
+  - top-repost-items
+  - home-feed
+  - reaction

@@ -38,7 +38,7 @@ def _package(workspace: Path, effects: list[dict[str, Any]], timing: str) -> Pat
                         "information_timing": {"mode": timing, "order": "shuffled"},
                         "openness_rationale": "what each user is shown is the phenomenon",
                         "closure_rationale": "the feed is computed by study code",
-                        "executor": {"mode": "deterministic"},
+                        "executor": {"mode": "deterministic", "supplied_at_run_time": True},
                         "context_policy": "sees-feeds",
                         "trigger": {"type": "phase", "phase": 0, "repeat": True},
                         "state_effects": effects,

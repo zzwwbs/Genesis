@@ -309,15 +309,97 @@ def _acts_per_actor(process: Mapping[str, Any]) -> bool:
     return False
 
 
+# The state value types the runtime's ``StateStore.apply`` can perform each
+# model-call operation on. A keyed append writes under the acting actor, so it
+# needs a mapping like ``put``; an unkeyed append and the relation operations
+# build a list.
+MODEL_EFFECT_VALUE_TYPES: dict[str, frozenset[str]] = {
+    "increment": frozenset({"integer", "number"}),
+    "put": frozenset({"object", "json"}),
+    "append": frozenset({"array"}),
+    "add-relation": frozenset({"array"}),
+    "remove-relation": frozenset({"array"}),
+}
+KEYED_APPEND_VALUE_TYPES = frozenset({"object", "json"})
+NUMERIC_VALUE_TYPES = frozenset({"integer", "number"})
+
+
+def _declared_schema_type(schema: Any, path: str) -> Any:
+    """The ``type`` a ``from`` path reaches in an output schema, or ``None``.
+
+    The path's first segment names the output, so the caller passes the schema
+    and the remaining path. Only a walk this can follow is judged: a ``$ref``,
+    a combinator without a top-level ``type``, a boolean schema, or a missing
+    property all leave the type undecided.
+    """
+    node = schema
+    if path:
+        for segment in path.split("."):
+            if not isinstance(node, Mapping) or "$ref" in node:
+                return None
+            properties = node.get("properties")
+            if isinstance(properties, Mapping) and segment in properties:
+                node = properties[segment]
+                continue
+            if segment.isdigit():
+                items = node.get("items")
+                if isinstance(items, Mapping):
+                    node = items
+                    continue
+            return None
+    if not isinstance(node, Mapping):
+        return None
+    return node.get("type")
+
+
+def _non_numeric_source_type(schema: Any, path: str) -> str | None:
+    """The declared source type when it admits no number, or ``None``."""
+    declared = _declared_schema_type(schema, path)
+    if isinstance(declared, str):
+        types = [declared]
+    elif (
+        isinstance(declared, list) and declared and all(isinstance(item, str) for item in declared)
+    ):
+        types = list(declared)
+    else:
+        return None
+    if any(item in NUMERIC_VALUE_TYPES for item in types):
+        return None
+    return " or ".join(types)
+
+
+def _model_effect_type_problem(field: str, op: str, key: Any, value_type: str) -> str | None:
+    """Why a model-call operation cannot apply to a state's declared value type."""
+    allowed = (
+        KEYED_APPEND_VALUE_TYPES
+        if op == "append" and key is not None
+        else MODEL_EFFECT_VALUE_TYPES.get(op)
+    )
+    if allowed is None or value_type in allowed:
+        return None
+    if op == "increment":
+        expected = "an integer or number"
+    elif op == "put" or (op == "append" and key is not None):
+        expected = "an object"
+    else:
+        expected = "an array"
+    return f"effect on '{field}' uses {op}, so '{field}' must be {expected}, not {value_type}"
+
+
 def model_effect_problems(
-    process: Mapping[str, Any], states: Mapping[str, str] | None = None
+    process: Mapping[str, Any],
+    states: Mapping[str, str] | None = None,
+    output_schemas: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Why a process's declared state effects cannot be applied as declared.
 
     A model call's effects are applied by the runtime from its outputs, so each
     must name a supported operation, an output to read, and -- for keyed
-    operations -- the acting actor as its key. Other executors compute their own
-    writes, so ``from`` and ``key`` would be silently ignored there.
+    operations -- the acting actor as its key. The operation must also fit the
+    state's declared ``value_type``, and an ``increment``'s ``from`` must reach
+    a numeric node in its output schema; otherwise the build compiled and the
+    first invocation raised. Other executors compute their own writes, so
+    ``from`` and ``key`` would be silently ignored there.
     """
     problems: list[str] = []
     model_call = executor_mode(process) in MODEL_CALL_MODES
@@ -414,6 +496,18 @@ def model_effect_problems(
             problems.append(f"effect on '{field}' has key '{key}'; only 'actor' is supported")
         if key is not None and op not in {"put", "append"}:
             problems.append(f"effect on '{field}' declares a key, which only put and append use")
+        # The model call returns one value, stored under its first declared
+        # output, so only that output's schema can decide the source's type.
+        first_output = declared_outputs[0] if declared_outputs else None
+        if op == "increment" and output_schemas is not None and first_output is not None:
+            source_head, _, source_path = source.partition(".")
+            if source_head == first_output:
+                found = _non_numeric_source_type(output_schemas.get(source_head), source_path)
+                if found is not None:
+                    problems.append(
+                        f"effect on '{field}' uses increment, but from '{source}' resolves in "
+                        f"the output schema to {found}, which is not a number"
+                    )
         # A package whose domain declares no states yet is incomplete, not wrong:
         # the guided route approves the openness layer before the domain layer,
         # so judging a field against an empty domain made it impossible to
@@ -423,20 +517,10 @@ def model_effect_problems(
             value_type = states.get(field)
             if value_type is None:
                 problems.append(f"effect writes '{field}', which the domain does not declare")
-            elif key is not None and value_type not in {"object", "json"}:
-                problems.append(
-                    f"effect on '{field}' writes under a key, so '{field}' must be an object, "
-                    f"not {value_type}"
-                )
-            elif (
-                key is None
-                and op in {"append", "add-relation", "remove-relation"}
-                and (value_type != "array")
-            ):
-                problems.append(
-                    f"effect on '{field}' uses {op}, so '{field}' must be an array, "
-                    f"not {value_type}"
-                )
+            else:
+                type_problem = _model_effect_type_problem(field, op, key, value_type)
+                if type_problem is not None:
+                    problems.append(type_problem)
     return problems
 
 

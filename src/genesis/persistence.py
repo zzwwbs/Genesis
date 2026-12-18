@@ -9,7 +9,7 @@ import re
 import sqlite3
 import tempfile
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1903,6 +1903,95 @@ class PersistenceCoordinator:
         with self._lock:
             return self._transition_run(run_id, target, expected_version)
 
+    def complete_run_with_result(
+        self,
+        run_id: str,
+        expected_version: int,
+        compute_result: Callable[[], Mapping[str, Any]],
+        *,
+        mismatch_reason: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Move a run to ``completed`` and write a computed result in one transaction.
+
+        ``compute_result`` runs after the status write but before the commit,
+        on this same connection: its reads see the run ``completed`` -- the
+        state its readers must see, e.g. so a final round counts -- while no
+        other reader sees either the status or the result until both are
+        committed together. A process that dies before the commit leaves the
+        run ``running`` with no result, and a later resume computes it again
+        (Issue #333, criterion 14).
+
+        When ``mismatch_reason`` is given and the computed result's ``status``
+        is ``mismatched``, the same transaction settles the run ``failed``
+        instead: ``mismatch_reason`` builds the ``failed_by`` from the result,
+        it is written on the latest execution segment (or a new segment when
+        the run recorded none), and the status and the result stay invisible to
+        other readers until the one commit (Issue #339).
+        """
+        with self._lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.connection.execute(
+                    "SELECT status, version, payload_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(run_id)
+                status, version, payload_json = row
+                if version != expected_version:
+                    raise ValueError(
+                        f"EXPECTED_VERSION: expected {expected_version}, found {version}"
+                    )
+                if "completed" not in _RUN_TRANSITIONS[status]:
+                    raise ValueError(
+                        f"RUN_TRANSITION: cannot transition from {status} to completed"
+                    )
+                record: dict[str, Any] = json.loads(payload_json)
+                record["status"] = "completed"
+                record["version"] = version + 1
+                cursor = self.connection.execute(
+                    """UPDATE runs SET status = ?, version = ?, payload_json = ?
+                       WHERE run_id = ? AND version = ?""",
+                    ("completed", version + 1, self._encode_record(record), run_id, version),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("EXPECTED_VERSION: run was modified concurrently")
+                # Uncommitted: readers on this connection see the completed
+                # record, which is the view the comparison is defined over.
+                result = deepcopy(dict(compute_result()))
+                record["replay_result"] = result
+                if mismatch_reason is not None and result.get("status") == "mismatched":
+                    reason = deepcopy(dict(mismatch_reason(result)))
+                    executions = record.get("executions")
+                    if executions is None:
+                        executions = []
+                    elif not isinstance(executions, list):
+                        raise ValueError("RUN_EXECUTIONS: executions must be a list")
+                    if executions:
+                        executions[-1]["failed_by"] = reason
+                    else:
+                        executions.append(
+                            {
+                                "started_at": str(
+                                    reason.get("at") or datetime.now(UTC).isoformat()
+                                ),
+                                "failed_by": reason,
+                            }
+                        )
+                    record["executions"] = executions
+                    record["status"] = "failed"
+                cursor = self.connection.execute(
+                    """UPDATE runs SET status = ?, payload_json = ?
+                       WHERE run_id = ? AND version = ?""",
+                    (record["status"], self._encode_record(record), run_id, version + 1),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("EXPECTED_VERSION: run was modified concurrently")
+                self.connection.execute("COMMIT")
+                return deepcopy(record)
+            except BaseException:
+                self.connection.execute("ROLLBACK")
+                raise
+
     def attach_run_manifest(self, run_id: str, manifest: dict[str, Any]) -> dict[str, Any]:
         """Attach the frozen run manifest to a run record.
 
@@ -2000,6 +2089,69 @@ class PersistenceCoordinator:
                 )
                 self.connection.execute("COMMIT")
                 return deepcopy(item)
+            except Exception:
+                self._rollback()
+                raise
+
+    def pause_run(
+        self,
+        run_id: str,
+        expected_version: int,
+        paused_by: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Move a running run to ``paused`` and record why, in one transaction.
+
+        The reason belongs on the latest execution segment. When the run has no
+        segment -- a study with no model profiles records none before it pauses
+        -- one is appended holding the reason, so a paused run always says why.
+
+        The version check is the same one ``transition_run`` and ``fail_run``
+        make: a writer that changed the run since the caller read it wins, and
+        nothing here is written or retried.
+        """
+        with self._lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.connection.execute(
+                    "SELECT status, version, payload_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(run_id)
+                status, version, payload_json = row
+                if version != expected_version:
+                    raise ValueError(
+                        f"EXPECTED_VERSION: expected {expected_version}, found {version}"
+                    )
+                if "paused" not in _RUN_TRANSITIONS[status]:
+                    raise ValueError(f"RUN_TRANSITION: cannot transition from {status} to paused")
+                record: dict[str, Any] = json.loads(payload_json)
+                executions = record.get("executions")
+                if executions is None:
+                    executions = []
+                elif not isinstance(executions, list):
+                    raise ValueError("RUN_EXECUTIONS: executions must be a list")
+                reason = deepcopy(dict(paused_by))
+                if executions:
+                    executions[-1]["paused_by"] = reason
+                else:
+                    executions.append(
+                        {
+                            "started_at": str(reason.get("at") or datetime.now(UTC).isoformat()),
+                            "paused_by": reason,
+                        }
+                    )
+                record["executions"] = executions
+                record["status"] = "paused"
+                record["version"] = version + 1
+                cursor = self.connection.execute(
+                    """UPDATE runs SET status = ?, version = ?, payload_json = ?
+                       WHERE run_id = ? AND version = ?""",
+                    ("paused", version + 1, self._encode_record(record), run_id, version),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("EXPECTED_VERSION: run was modified concurrently")
+                self.connection.execute("COMMIT")
+                return deepcopy(record)
             except Exception:
                 self._rollback()
                 raise
