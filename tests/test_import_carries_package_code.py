@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 FIXTURE = Path(__file__).parent / "fixtures" / "specification"
 SPEC_ID = "platform-governance"  # the fixture's study id
@@ -410,7 +411,7 @@ def test_a_reimport_without_code_is_unchanged(service: GenesisService) -> None:
 
 def test_the_architecture_import_bullet_names_code() -> None:
     """Criterion 6: the Import bullet says import carries code/ and the closure decides."""
-    text = (Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md").read_text()
+    text = read_private(Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md")
     bullets = [line for line in text.splitlines() if line.startswith("- **Import:**")]
     assert len(bullets) == 1
     bullet = bullets[0]

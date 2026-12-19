@@ -38,6 +38,7 @@ import pytest
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
 from tests import used_extension_executors
+from tests.private_documents import read_private
 from tests.test_used_extensions_pinned import (
     ALPHA,
     BETA,
@@ -630,7 +631,7 @@ TODAYS_BEHAVIOUR_SHA256 = "33aeb696de298243269a05117c19f44dfe4819b1a00da6b57a8df
 
 
 def _t7_gap_bullets() -> list[str]:
-    t7 = _section(DESIGN_NOTE.read_text(), "T7")
+    t7 = _section(read_private(DESIGN_NOTE), "T7")
     marker = t7.find("Known gaps in this rule")
     assert marker != -1, "T7 has no 'Known gaps in this rule' list"
     bullets: list[str] = []
@@ -653,7 +654,7 @@ def test_design_note_t7_second_gap_is_closed() -> None:
 
 
 def test_design_note_known_gap_three_is_closed() -> None:
-    gaps = _numbered_items(_section(DESIGN_NOTE.read_text(), "Known gaps"))
+    gaps = _numbered_items(_section(read_private(DESIGN_NOTE), "Known gaps"))
 
     assert sorted(gaps)[:6] == [1, 2, 3, 4, 5, 6], sorted(gaps)
     assert "**Closed**" in gaps[3] and ISSUE in gaps[3], gaps[3]
@@ -663,7 +664,7 @@ def test_design_note_known_gap_three_is_closed() -> None:
 
 
 def test_design_note_todays_behaviour_is_unchanged() -> None:
-    section = _section(DESIGN_NOTE.read_text(), "Today's behaviour")
+    section = _section(read_private(DESIGN_NOTE), "Today's behaviour")
     assert hashlib.sha256(section.encode()).hexdigest() == TODAYS_BEHAVIOUR_SHA256
 
 
@@ -697,7 +698,7 @@ def test_readme_run_code_changed_paragraph_covers_used_extensions() -> None:
 
 def test_architecture_extension_row_states_the_refusal() -> None:
     rows = [
-        line for line in ARCHITECTURE.read_text().splitlines() if line.startswith("| Extension |")
+        line for line in read_private(ARCHITECTURE).splitlines() if line.startswith("| Extension |")
     ]
     assert len(rows) == 1, rows
     row = rows[0].lower()

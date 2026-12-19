@@ -49,6 +49,7 @@ from genesis.evidence import ExportMode
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
 from tests import replay_compare_executors as executors
+from tests.private_documents import read_private
 
 STUDY_ID = "replay-compare"
 SRC = "src"
@@ -1310,9 +1311,7 @@ def test_a_child_completed_before_this_change_is_read_exported_and_replayed_as_t
 
 def test_the_architecture_full_bullet_states_the_replay_result() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    section = page.read_text(encoding="utf-8").split("### 5.5", 1)[1].split("\n### ", 1)[0]
+    section = read_private(page).split("### 5.5", 1)[1].split("\n### ", 1)[0]
     full = next(line for line in section.splitlines() if line.startswith("- **FULL**"))
     for word in (
         "replay_result",

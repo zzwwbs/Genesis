@@ -34,6 +34,7 @@ import pytest
 from genesis import providers
 from genesis.providers import ProviderExecutor
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 FIELDS = {
     "total",
@@ -939,7 +940,7 @@ def test_the_readme_endpoints_table_names_the_summary_and_its_fields() -> None:
 
 def test_the_concurrency_specification_says_the_summary_reads_discarded_calls() -> None:
     spec = ROOT / "docs" / "plans" / "2026-09-11-concurrent-model-calls-specification.md"
-    text = spec.read_text(encoding="utf-8")
+    text = read_private(spec)
     start = text.index("- Discarded calls:")
     end = text.find("\n- ", start + 1)
     item = text[start : end if end != -1 else len(text)]

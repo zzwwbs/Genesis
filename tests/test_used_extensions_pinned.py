@@ -30,6 +30,7 @@ import pytest
 
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN_NOTE = ROOT / "docs" / "plans" / "2026-12-10-one-package-one-record-design.md"
@@ -311,7 +312,7 @@ def _numbered_items(section: str) -> dict[int, str]:
 
 def test_design_note_closes_gap_two_only() -> None:
     """Criterion 7: known gap 2 is closed by #355; gap 3 is closed by #357, not #355."""
-    text = DESIGN_NOTE.read_text()
+    text = read_private(DESIGN_NOTE)
     gaps = _numbered_items(_section(text, "Known gaps"))
 
     assert sorted(gaps)[:6] == [1, 2, 3, 4, 5, 6], sorted(gaps)
@@ -322,7 +323,7 @@ def test_design_note_closes_gap_two_only() -> None:
 
 def test_design_note_t7_first_gap_is_closed() -> None:
     """Criterion 7: T7's first known-gap bullet is stated as closed by #355."""
-    text = DESIGN_NOTE.read_text()
+    text = read_private(DESIGN_NOTE)
     t7 = _section(text, "T7")
     marker = t7.find("Known gaps in this rule")
     assert marker != -1, "T7 has no 'Known gaps in this rule' list"
@@ -335,7 +336,7 @@ def test_design_note_t7_first_gap_is_closed() -> None:
 
 def test_architecture_run_row_names_used_extensions() -> None:
     """Criterion 8: the Run provenance row records used extensions only."""
-    text = ARCHITECTURE.read_text()
+    text = read_private(ARCHITECTURE)
     rows = [line for line in text.splitlines() if line.lstrip().startswith("| Run")]
     assert rows, "no Run row in the architecture page"
     assert any("used extension versions + code integrity hashes" in row for row in rows), rows

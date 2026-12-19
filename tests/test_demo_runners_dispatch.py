@@ -39,7 +39,7 @@ REAL_WORKSPACE = REPO / "genesis-workspace"
 # runners are absent, as in tests/test_paid_demo_guard.py.
 pytestmark = pytest.mark.skipif(
     not (REPO / "demos" / "paid_guard.py").is_file(),
-    reason="demos/ is local-only and absent from this checkout",
+    reason="demos/paid_guard.py is local-only and absent from this checkout",
 )
 
 # runner module -> the demo package it mirrors and compiles

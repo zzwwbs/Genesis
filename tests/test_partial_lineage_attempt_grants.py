@@ -31,6 +31,7 @@ import pytest
 
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_exhausted_actor_pauses import (
     BAD,
     GOOD,
@@ -698,9 +699,7 @@ def test_replays_of_a_marker_free_partial_child_have_an_empty_grant_and_the_same
 
 def test_the_architecture_full_replay_line_names_partial_and_branch_links() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    section = page.read_text(encoding="utf-8").split("### 5.5", 1)[1].split("\n### ", 1)[0]
+    section = read_private(page).split("### 5.5", 1)[1].split("\n### ", 1)[0]
     full = next(line for line in section.splitlines() if line.startswith("- **FULL**"))
     assert "plus those of each FULL ancestor" not in full, full
     assert "lineage" in full, full

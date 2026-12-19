@@ -39,6 +39,7 @@ import pytest
 from genesis import service as service_module
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_exhausted_actor_pauses import (
     BAD,
     GOOD,
@@ -897,9 +898,7 @@ def test_a_resume_of_a_child_this_process_is_executing_is_refused(
 
 def test_the_architecture_replay_section_names_the_resume_refusal() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    section = page.read_text(encoding="utf-8").split("### 5.5", 1)[1].split("\n### ", 1)[0]
+    section = read_private(page).split("### 5.5", 1)[1].split("\n### ", 1)[0]
     assert CODE in section
 
 

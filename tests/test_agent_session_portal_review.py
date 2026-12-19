@@ -36,6 +36,7 @@ from typing import Any
 import pytest
 
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_code_proposals_previewed import RULES
 from tests.test_agent_edits_through_session import (
     AGENT,
@@ -940,7 +941,7 @@ def _section(text: str, heading: str, following: str) -> str:
 
 
 def test_architecture_describes_the_agent_session_in_the_portal() -> None:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     lifecycle = _section(text, "### 5.1", "### 5.2")
     agent = lifecycle[lifecycle.index("**Agent-mode sessions.**") :]
     agent = agent[: agent.index("\n\n")]
@@ -952,7 +953,7 @@ def test_architecture_describes_the_agent_session_in_the_portal() -> None:
 
 
 def test_architecture_web_ui_names_the_code_tab_and_agent_header() -> None:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     web_ui = _section(text, "### Web UI", "### CLI")
     assert "Code tab" in web_ui
     assert "agent" in web_ui.lower()

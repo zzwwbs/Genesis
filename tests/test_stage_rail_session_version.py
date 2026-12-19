@@ -36,6 +36,8 @@ from typing import Any
 
 import pytest
 
+from tests.private_documents import read_private
+
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "workflow_versions" / "versioned-study"
 UI = Path(__file__).resolve().parents[1] / "src" / "genesis" / "static" / "ui.html"
 README = Path(__file__).resolve().parents[1] / "README.md"
@@ -674,10 +676,8 @@ def test_the_readme_no_longer_says_the_rail_shows_only_the_latest() -> None:
 
 def test_the_architecture_route_line_names_the_optional_version() -> None:
     architecture = Path(__file__).resolve().parents[1] / "docs" / "GENESIS_Architecture.md"
-    if not architecture.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
     lines = [
-        line for line in architecture.read_text().splitlines() if "/elicitation/workflows" in line
+        line for line in read_private(architecture).splitlines() if "/elicitation/workflows" in line
     ]
     assert lines, "the architecture names no /elicitation/workflows route"
     assert any(re.search(r"\bversion\b", line) for line in lines), lines

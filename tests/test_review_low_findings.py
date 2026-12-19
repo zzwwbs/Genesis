@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "GENESIS_Architecture.md"
 
 
-@pytest.mark.skipif(not DOC.is_file(), reason="docs/ is local-only")
+@pytest.mark.skipif(not DOC.is_file(), reason="docs/GENESIS_Architecture.md is local-only")
 def test_the_architecture_module_table_matches_the_source_tree() -> None:
     """The doc claims the table never drifts; nothing checked that it hadn't.
 

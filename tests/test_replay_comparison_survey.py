@@ -63,7 +63,7 @@ MATCHED_SOURCES = frozenset(
 DEMOS_AVAILABLE = (DEMOS / "build_full_chain.py").is_file()
 DEMO_SKIP = pytest.mark.skipif(
     not DEMOS_AVAILABLE,
-    reason="demos/ is private and absent from this checkout",
+    reason="demos/build_full_chain.py is private and absent from this checkout",
 )
 
 

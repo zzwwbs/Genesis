@@ -38,6 +38,7 @@ from typing import Any
 import pytest
 
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_failure_recorded import (
     CREDIT,
     RUN,
@@ -768,9 +769,7 @@ def test_the_readme_says_how_a_pause_that_cannot_be_recorded_ends() -> None:
 
 def test_the_architecture_no_longer_lists_the_pause_exemption() -> None:
     doc = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not doc.is_file():
-        pytest.skip("docs/ is tracked on dev only")
-    text = doc.read_text(encoding="utf-8")
+    text = read_private(doc)
     assert "_PauseTransitionFailed" not in text
     assert "RUN_PAUSE_NOT_RECORDED" in text
     assert re.search(r"interrupted", text, re.IGNORECASE)

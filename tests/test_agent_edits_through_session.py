@@ -27,6 +27,7 @@ from genesis.elicitation import SpecificationPatch
 from genesis.intent_check import SYSTEM as INTENT_SYSTEM
 from genesis.providers import ProviderResponse
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_elicitation_approval import STAGE_PATCHES, StageScriptedProvider
 
 SPEC_ID = "agent-study"
@@ -1105,7 +1106,7 @@ def test_a_later_proposal_survives_the_first_ones_stale_preview(
 
 
 def test_architecture_page_describes_agent_mode_sessions() -> None:
-    page = (Path(__file__).resolve().parents[1] / "docs" / "GENESIS_Architecture.md").read_text()
+    page = read_private(Path(__file__).resolve().parents[1] / "docs" / "GENESIS_Architecture.md")
     start = page.index("### 5.1 Specification lifecycle (two paths, one record)")
     rest = page[start + 1 :]
     end = rest.find("\n### ")

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # guard test does.
 pytestmark = pytest.mark.skipif(
     not (ROOT / "demos" / "build_full_chain.py").is_file(),
-    reason="demos/ is private and absent from this checkout",
+    reason="demos/build_full_chain.py is private and absent from this checkout",
 )
 
 

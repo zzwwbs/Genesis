@@ -15,11 +15,12 @@ from typing import Any
 import pytest
 
 from genesis.runtime import _plain
+from tests.private_documents import read_private
 
 # studies/ and genesis-workspace/ are gitignored: the study code and its package
 # exist only in a local checkout that has them. On a clean clone -- CI -- this
 # module skips rather than failing to collect on files the repository never carried.
-pytest.importorskip("studies.clickbait_2x2", reason="studies/ is local-only")
+pytest.importorskip("studies.clickbait_2x2", reason="studies/clickbait_2x2.py is local-only")
 
 from studies.clickbait_2x2 import (  # noqa: E402
     DETECTION_THRESHOLD,
@@ -83,7 +84,7 @@ def _validate(schema_name: str, value: Any) -> None:
     """Hold the executors to the schemas the package actually declares."""
     import jsonschema
 
-    schema = json.loads((SCHEMAS / f"{schema_name}.json").read_text())
+    schema = json.loads(read_private(SCHEMAS / f"{schema_name}.json"))
     jsonschema.validate(value, schema)
 
 

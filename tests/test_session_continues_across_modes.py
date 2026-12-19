@@ -43,6 +43,7 @@ from fastapi.testclient import TestClient
 
 from genesis.app import _service_error, create_app
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_code_proposals_previewed import RULES, _code
 from tests.test_agent_declared_code_session_completed import (
     BIND,
@@ -1089,7 +1090,7 @@ def test_architecture_section_describes_the_change_of_mode() -> None:
     # A guided session never writes code.
     assert re.search(r"guided (path|session)[^.]*(never|no|not|refuses)[^.]*code", lowered)
 
-    text = ARCHITECTURE.read_text()
+    text = read_private(ARCHITECTURE)
     start = text.index("### HTTP")
     end = text.index("### Web UI", start)
     routes = text[start:end]

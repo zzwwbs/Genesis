@@ -51,6 +51,7 @@ from genesis.replay import ReplayMode
 from genesis.service import GenesisService
 from tests import bundle_code_executors as sentinel
 from tests import conformance_executors as log
+from tests.private_documents import read_private
 from tests.test_bundle_carries_study_code import (
     PREFIX,
     SOURCE,
@@ -699,10 +700,8 @@ def test_a_replay_leaves_the_record_and_the_copy_as_imported(
 
 
 def _import_bullet() -> str:
-    pages = ROOT / "docs"
-    if not pages.is_dir():
-        pytest.skip("docs/ is not in this checkout")
-    text = (pages / "GENESIS_Architecture.md").read_text()
+    page = ROOT / "docs" / "GENESIS_Architecture.md"
+    text = read_private(page)
     matches = re.findall(r"^- \*\*Import:\*\*.*$", text, flags=re.MULTILINE)
     assert len(matches) == 1, f"expected one **Import:** bullet, found {len(matches)}"
     return str(matches[0])

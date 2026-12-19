@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_documents import read_private
+
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src" / "genesis" / "static" / "ui.html"
 
@@ -233,11 +235,7 @@ def test_the_readme_step_labels_created_runs_by_role_and_sends_a_cell_to_its_pro
 
 def test_the_architecture_run_summary_names_created_run_roles() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
     line = next(
-        line
-        for line in page.read_text(encoding="utf-8").splitlines()
-        if line.startswith("Models (profile")
+        line for line in read_private(page).splitlines() if line.startswith("Models (profile")
     )
     assert "labels a created run by its protocol role" in line

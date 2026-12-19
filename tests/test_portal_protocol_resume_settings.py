@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_documents import read_private
+
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src" / "genesis" / "static" / "ui.html"
 
@@ -340,12 +342,8 @@ def test_the_readme_documents_the_protocol_and_resume_settings() -> None:
 
 def test_the_architecture_ui_line_names_parallel_workers_and_resume_override() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
     line = next(
-        line
-        for line in page.read_text(encoding="utf-8").splitlines()
-        if line.startswith("Models (profile")
+        line for line in read_private(page).splitlines() if line.startswith("Models (profile")
     )
     assert "protocol plan/execute with parallel cells" in line
     assert "workers" in line

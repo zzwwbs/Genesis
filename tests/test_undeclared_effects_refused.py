@@ -1237,7 +1237,7 @@ def _paragraph(text: str, heading: str) -> str:
     return text[start : end if end != -1 else len(text)]
 
 
-@pytest.mark.skipif(not ARCHITECTURE.is_file(), reason="the architecture page is private")
+@pytest.mark.skipif(not ARCHITECTURE.is_file(), reason="docs/GENESIS_Architecture.md is private")
 def test_the_architecture_page_describes_the_effect_check_and_its_label() -> None:
     text = ARCHITECTURE.read_text()
 

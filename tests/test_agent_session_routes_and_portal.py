@@ -35,6 +35,7 @@ from fastapi.testclient import TestClient
 
 from genesis.app import _service_error, create_app
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_code_proposals_previewed import (
     RULES,
     _code,
@@ -714,7 +715,7 @@ def _section(text: str, heading: str, following: str) -> str:
 
 
 def test_architecture_names_the_routes_and_view_keys_for_agent_sessions() -> None:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     lifecycle = _section(text, "### 5.1", "### 5.2")
     agent = lifecycle[lifecycle.index("**Agent-mode sessions.**") :]
     agent = agent[: agent.index("\n\n")]
@@ -723,7 +724,7 @@ def test_architecture_names_the_routes_and_view_keys_for_agent_sessions() -> Non
 
 
 def test_architecture_lists_the_new_routes_under_the_origin_check() -> None:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     interfaces = _section(text, "## 7. Interfaces", "## 8.")
     line = next(
         line for line in interfaces.splitlines() if line.startswith("- `/elicitation/sessions")

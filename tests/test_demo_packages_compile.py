@@ -29,7 +29,7 @@ DEMOS = ROOT / "demos"
 # reproduction and paid-demo guard tests do.
 pytestmark = pytest.mark.skipif(
     not (DEMOS / "build_full_chain.py").is_file(),
-    reason="demos/ is private and absent from this checkout",
+    reason="demos/build_full_chain.py is private and absent from this checkout",
 )
 
 REQUIRED_PACKAGES = ("full-chain-package", "large-chain-package", "mode-b-package")

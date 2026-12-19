@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
+from tests.private_documents import read_private
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTE = Path("docs") / "plans" / "2026-12-10-one-package-one-record-design.md"
@@ -29,15 +29,8 @@ SERVICE = ROOT / "src" / "genesis" / "service.py"
 NUMBER_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
 
 
-def _docs() -> Path:
-    pages = ROOT / "docs"
-    if not pages.is_dir():
-        pytest.skip("docs/ is not in this checkout")
-    return pages
-
-
 def _note() -> str:
-    return (_docs() / NOTE.relative_to("docs")).read_text(encoding="utf-8")
+    return read_private(ROOT / NOTE)
 
 
 def _section(text: str, start: str, end: str) -> str:

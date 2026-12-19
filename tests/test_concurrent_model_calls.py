@@ -792,7 +792,7 @@ def test_undeclared_timing_leaves_package_serialization_unchanged() -> None:
         ProcessSpec.model_validate({**base, "information_timing": {"mode": "whenever"}})
 
 
-@pytest.mark.skipif(not DEMO_PACKAGE.is_dir(), reason="demo package is local-only")
+@pytest.mark.skipif(not DEMO_PACKAGE.is_dir(), reason="demos/full-chain-package is local-only")
 def test_demo_clickbait_package_needs_no_further_timing_declaration() -> None:
     import yaml
 

@@ -41,6 +41,7 @@ import yaml
 
 from genesis.compiler import StudyCompiler
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 GATE = "PACKAGE_CODE_UNDECLARED"
 KEY = "package_provenance"
@@ -872,7 +873,7 @@ def test_an_imported_build_of_undeclared_code_is_stamped_with_its_record(
 def test_the_architecture_page_states_the_gate() -> None:
     """Criterion 9: the "Study-code references" paragraph names the code, the
     record `compile_study` passes, and that undeclared code compiles only by import."""
-    text = (Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md").read_text()
+    text = read_private(Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md")
     paragraphs = [p for p in text.split("\n\n") if p.startswith("**Study-code references.**")]
     assert len(paragraphs) == 1
     paragraph = paragraphs[0]

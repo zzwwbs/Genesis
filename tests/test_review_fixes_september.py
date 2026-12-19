@@ -2791,7 +2791,10 @@ def test_empirically_seeded_follow_graph_survives_the_first_round(tmp_path) -> N
 
     # demos/ is local experiment scaffolding and is absent from a clean
     # checkout, so this regression runs only where the demo executors exist.
-    demo_executors = pytest.importorskip("demos.demo_executors")
+    demo_executors = pytest.importorskip(
+        "demos.demo_executors",
+        reason="demos/demo_executors.py is not present in this checkout",
+    )
     from genesis.persistence import PersistenceCoordinator
     from genesis.runtime import (
         CallableExecutor,

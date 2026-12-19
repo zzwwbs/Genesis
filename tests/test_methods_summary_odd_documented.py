@@ -29,7 +29,6 @@ from genesis.compiler import StudyCompiler
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "GENESIS_Architecture.md"
-DEMOS = ROOT / "demos"
 
 # The build hashes at ae64589, the dev head before #376 added the summary.
 BUILD_HASHES = {
@@ -85,7 +84,10 @@ def _between(text: str, start: str, end: str) -> str:
     return text.split(start, 1)[1].split(end, 1)[0]
 
 
-@pytest.mark.skipif(not DOC.is_file(), reason="docs/ is private and absent from this checkout")
+@pytest.mark.skipif(
+    not DOC.is_file(),
+    reason="docs/GENESIS_Architecture.md is private and absent from this checkout",
+)
 def test_section_3_documents_the_methods_summary_module() -> None:
     """The module table alone is not documentation: section 3 says what it does."""
     section = _between(DOC.read_text(encoding="utf-8"), "## 3.", "## 4.")
@@ -97,7 +99,10 @@ def test_section_3_documents_the_methods_summary_module() -> None:
     assert not missing, f"section 3 outside the module table is missing: {', '.join(missing)}"
 
 
-@pytest.mark.skipif(not DOC.is_file(), reason="docs/ is private and absent from this checkout")
+@pytest.mark.skipif(
+    not DOC.is_file(),
+    reason="docs/GENESIS_Architecture.md is private and absent from this checkout",
+)
 def test_section_5_6_documents_the_methods_summary_and_its_keys() -> None:
     """The export must be readable from the document, term by term."""
     section = _between(DOC.read_text(encoding="utf-8"), "### 5.6", "### 5.7")
@@ -111,8 +116,8 @@ def test_a_package_keeps_the_build_hash_it_had_before_the_methods_summary(
 ) -> None:
     """A summary change that moved a build hash would fail here, named for the rule."""
     source = ROOT / relative
-    if relative.startswith("demos/") and not DEMOS.is_dir():
-        pytest.skip("demos/ is private and absent from this checkout")
+    if relative.startswith("demos/") and not source.is_dir():
+        pytest.skip(f"{relative} is private and absent from this checkout")
     assert source.is_dir(), f"{source} is not present in this checkout"
     copy_of = tmp_path / source.name
     shutil.copytree(source, copy_of)

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # skips rather than failing on files the repository never carried.
 pytestmark = pytest.mark.skipif(
     not (ROOT / "demos" / "paid_guard.py").is_file(),
-    reason="demos/ is local-only and absent from this checkout",
+    reason="demos/paid_guard.py is local-only and absent from this checkout",
 )
 PAID = ["run_mode_b.py", "run_mode_b_full.py", "run_mode_b_large.py"]
 

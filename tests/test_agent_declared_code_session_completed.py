@@ -37,6 +37,7 @@ import pytest
 import yaml
 
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_code_proposals_previewed import (
     RULES,
     _code,
@@ -860,7 +861,7 @@ def test_completed_agent_session_has_one_record_and_a_matching_snapshot(
 
 
 def _section_5_1() -> str:
-    text = ARCHITECTURE.read_text()
+    text = read_private(ARCHITECTURE)
     start = text.index("### 5.1 ")
     end = text.index("### 5.2 ", start)
     return text[start:end]

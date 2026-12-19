@@ -263,7 +263,7 @@ def test_a_bad_per_profile_limit_is_refused_before_any_cell_is_created(tmp_path:
     root = Path(__file__).resolve().parents[1]
     source = root / "genesis-workspace" / "builds" / "clickbait-2x2-v6"
     if not source.is_dir():
-        pytest.skip("genesis-workspace/ is local-only")
+        pytest.skip("genesis-workspace/builds/clickbait-2x2-v6 is local-only")
     from fastapi.testclient import TestClient
 
     from genesis.app import create_app

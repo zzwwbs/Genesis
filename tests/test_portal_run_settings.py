@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_documents import read_private
+
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src" / "genesis" / "static" / "ui.html"
 
@@ -276,12 +278,8 @@ def test_the_readme_documents_the_operational_fields_and_the_load() -> None:
 
 def test_the_architecture_ui_line_names_profile_load_and_the_operational_fields() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
     line = next(
-        line
-        for line in page.read_text(encoding="utf-8").splitlines()
-        if line.startswith("Models (profile")
+        line for line in read_private(page).splitlines() if line.startswith("Models (profile")
     )
     assert "load" in line
     assert "max_concurrency" in line
@@ -290,9 +288,7 @@ def test_the_architecture_ui_line_names_profile_load_and_the_operational_fields(
 
 def test_the_pilot_page_marks_finding_10_settled_by_88() -> None:
     page = ROOT / "docs" / "findings" / "2026-11-28-gemini-pilot.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    finding = page.read_text(encoding="utf-8").split("### 10.", 1)[1].split("\n## ", 1)[0]
+    finding = read_private(page).split("### 10.", 1)[1].split("\n## ", 1)[0]
     assert "settled by #88" in finding
     assert "environment variable" in finding
     assert "local" in finding and "profile store" in finding

@@ -46,6 +46,8 @@ from typing import Any
 import pytest
 import yaml  # type: ignore[import-untyped]
 
+from tests.private_documents import read_private
+
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
 WORKFLOWS = REPO / "workflows"
@@ -564,9 +566,7 @@ def test_the_documentation_names_the_scope_as_the_third_way(relative: str, prefi
 def test_finding_n_note_names_187_and_189() -> None:
     """Criterion 13: the finding's fixed note names both Issues."""
     path = REPO / "docs" / "findings" / "2026-12-02-guided-recheck.md"
-    if not path.exists():
-        pytest.skip("the finding is not in this checkout")
-    text = path.read_text()
+    text = read_private(path)
     section = text.split("### N.", 1)[1].split("\n### ", 1)[0]
     assert "#187" in section, section
     assert "#189" in section, section

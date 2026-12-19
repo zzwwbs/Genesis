@@ -21,7 +21,7 @@ AUTHOR = ROOT / "tests" / "test_demo_runners_dispatch.py"
 
 pytestmark = pytest.mark.skipif(
     not (ROOT / "demos" / "paid_guard.py").is_file(),
-    reason="demos/ is local-only and absent from this checkout",
+    reason="demos/paid_guard.py is local-only and absent from this checkout",
 )
 
 

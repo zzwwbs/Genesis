@@ -135,7 +135,7 @@ def test_the_route_is_a_read_only_system_route() -> None:
     assert operation["get"]["tags"] == ["system"]
 
 
-@pytest.mark.skipif(not DOC.is_file(), reason="docs/ is local-only")
+@pytest.mark.skipif(not DOC.is_file(), reason="docs/GENESIS_Architecture.md is local-only")
 def test_the_architecture_states_the_counts_the_app_serves() -> None:
     """§7's numbers drifted to 58 and 47 while the app served 69 and 57."""
     from fastapi.routing import APIRoute

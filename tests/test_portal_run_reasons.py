@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_documents import read_private
+
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src" / "genesis" / "static" / "ui.html"
 
@@ -140,12 +142,8 @@ def test_the_readme_step_says_failed_runs_show_why_they_failed() -> None:
 
 def test_the_architecture_ui_line_names_failed_run_reasons_and_pause_details() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
     line = next(
-        line
-        for line in page.read_text(encoding="utf-8").splitlines()
-        if line.startswith("Models (profile")
+        line for line in read_private(page).splitlines() if line.startswith("Models (profile")
     )
     assert "run control lists failed runs with their recorded reason" in line
     assert "output-invalid pause's process, actors and phase" in line

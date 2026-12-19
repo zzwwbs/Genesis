@@ -31,6 +31,7 @@ from genesis.compiler import (
 )
 from genesis.elicitation import GUIDED_NEEDS_STUDY_CODE
 from genesis.service import _package_module_name
+from tests.private_documents import read_private
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
@@ -81,9 +82,7 @@ def _section(heading: str) -> str:
 
 
 def _note() -> str:
-    if not (ROOT / NOTE).is_file():
-        pytest.skip("docs/ is not in this checkout")
-    return (ROOT / NOTE).read_text(encoding="utf-8")
+    return read_private(ROOT / NOTE)
 
 
 def _note_section(start: str, end: str) -> str:

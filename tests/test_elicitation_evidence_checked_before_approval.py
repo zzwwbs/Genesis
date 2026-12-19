@@ -39,6 +39,7 @@ import yaml
 
 from genesis.compiler import StudyCompiler
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_code_proposals_previewed import RULES, _code, _declaration
 from tests.test_agent_edits_through_session import (
     AGENT,
@@ -634,7 +635,7 @@ def test_the_compiler_version_is_unchanged() -> None:
 
 
 def _study_code_paragraph() -> str:
-    text = ARCHITECTURE.read_text()
+    text = read_private(ARCHITECTURE)
     start = text.index("Study-code references")
     end = text.find("\n\n", start)
     return re.sub(r"\s+", " ", text[start : end if end != -1 else None])

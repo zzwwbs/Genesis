@@ -379,7 +379,7 @@ DEMO_HASHES = {
 
 @pytest.mark.skipif(
     not (DEMOS / "build_full_chain.py").is_file(),
-    reason="demos/ is private and absent from this checkout",
+    reason="demos/build_full_chain.py is private and absent from this checkout",
 )
 @pytest.mark.parametrize("name", list(DEMO_HASHES))
 def test_a_demo_package_keeps_its_build_hash(tmp_path: Path, name: str) -> None:

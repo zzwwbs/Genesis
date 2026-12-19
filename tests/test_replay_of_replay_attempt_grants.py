@@ -25,6 +25,7 @@ import pytest
 
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_exhausted_actor_pauses import (
     BAD,
     GOOD,
@@ -416,9 +417,7 @@ def test_a_cyclic_replay_lineage_is_refused_before_any_child_is_created(
 
 def test_the_architecture_full_replay_line_says_the_allowance_follows_the_lineage() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    section = page.read_text(encoding="utf-8").split("### 5.5", 1)[1].split("\n### ", 1)[0]
+    section = read_private(page).split("### 5.5", 1)[1].split("\n### ", 1)[0]
     full = next(line for line in section.splitlines() if line.startswith("- **FULL**"))
     assert "fresh generative draws" not in full, full
     assert "_RecordedExecutor" in full, full
@@ -428,9 +427,7 @@ def test_the_architecture_full_replay_line_says_the_allowance_follows_the_lineag
 
 def test_the_pilot_page_says_finding_3_replay_of_a_replay_is_settled_by_97() -> None:
     page = ROOT / "docs" / "findings" / "2026-11-28-gemini-pilot.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    text = page.read_text(encoding="utf-8")
+    text = read_private(page)
     finding = text.split("### 3.", 1)[1].split("\n### ", 1)[0]
     assert "replay-of-replay-attempt-grants" in finding, finding
     assert "#97" in finding, finding

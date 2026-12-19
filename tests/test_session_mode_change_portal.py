@@ -41,6 +41,7 @@ from fastapi.testclient import TestClient
 
 from genesis.app import create_app
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_agent_edits_through_session import (
     AGENT,
     RESEARCHER,
@@ -1391,7 +1392,7 @@ def _normalized(text: str) -> str:
 
 
 def _changing_the_mode() -> str:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     start = text.index("### 5.1 ")
     end = text.index("### 5.2 ", start)
     section = text[start:end]
@@ -1415,7 +1416,7 @@ def test_architecture_says_how_the_portal_offers_the_change_of_mode() -> None:
 
 
 def test_architecture_web_ui_names_the_change_of_mode() -> None:
-    text = ARCHITECTURE.read_text(encoding="utf-8")
+    text = read_private(ARCHITECTURE)
     start = text.index("### Web UI")
     end = text.index("### CLI", start)
     web_ui = _normalized(text[start:end]).lower()

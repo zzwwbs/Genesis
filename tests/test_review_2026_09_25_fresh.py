@@ -1436,7 +1436,7 @@ def test_a_patch_form_event_is_reconstructed_for_readers() -> None:
 
     workspace = Path(__file__).resolve().parents[1] / "genesis-workspace"
     if not (workspace / ".genesis" / "genesis.db").is_file():
-        pytest.skip("genesis-workspace/ is local-only")
+        pytest.skip("genesis-workspace/.genesis/genesis.db is local-only")
     store = PersistenceCoordinator(
         workspace / ".genesis" / "genesis.db",
         workspace / ".genesis" / "objects",

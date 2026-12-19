@@ -32,6 +32,7 @@ from genesis import providers
 from genesis.cli import build_parser, main
 from genesis.service import GenesisService
 from tests import conformance_executors as log
+from tests.private_documents import read_private
 from tests.test_declared_functions_conform import SOURCE, _build, _repeatable_package, _source
 from tests.test_undeclared_effects_refused import STUDY_ID
 
@@ -406,9 +407,7 @@ def test_the_readme_endpoints_name_the_command_and_its_exit_rule() -> None:
 
 def _architecture() -> str:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.is_file():
-        pytest.skip("docs/ is not in this checkout")
-    return page.read_text(encoding="utf-8")
+    return read_private(page)
 
 
 def test_the_architecture_replay_section_describes_the_conformance_check() -> None:

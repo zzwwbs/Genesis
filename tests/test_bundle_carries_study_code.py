@@ -60,6 +60,7 @@ from genesis.evidence import ExportMode, verify_bundle_manifest
 from genesis.service import GenesisService
 from tests import bundle_code_executors as sentinel
 from tests import conformance_executors as log
+from tests.private_documents import read_private
 from tests.test_declared_functions_conform import (
     _build,
     _declared,
@@ -1232,10 +1233,8 @@ def _bullet(text: str, label: str) -> str:
 
 
 def _architecture() -> str:
-    pages = ROOT / "docs"
-    if not pages.is_dir():
-        pytest.skip("docs/ is not in this checkout")
-    return (pages / "GENESIS_Architecture.md").read_text()
+    page = ROOT / "docs" / "GENESIS_Architecture.md"
+    return read_private(page)
 
 
 def test_the_architecture_export_bullet_states_the_code_record() -> None:

@@ -29,6 +29,7 @@ import pytest
 from genesis import providers
 from genesis.replay import ReplayMode
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 KEY_ENV = "GENESIS_EXHAUSTED_TEST_API_KEY"
 MARKER = "REPLY-MARKER-7f3a9c"
@@ -799,17 +800,13 @@ def test_the_readme_says_exhausted_invalid_output_pauses() -> None:
 
 def test_the_architecture_reliability_section_names_output_invalid() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    section = page.read_text(encoding="utf-8").split("## 8.", 1)[1].split("\n## ", 1)[0]
+    section = read_private(page).split("## 8.", 1)[1].split("\n## ", 1)[0]
     provider = next(line for line in section.splitlines() if line.startswith("- **Provider:**"))
     assert "output_invalid" in provider
 
 
 def test_the_pilot_page_records_how_finding_3_was_settled() -> None:
     page = ROOT / "docs" / "findings" / "2026-11-28-gemini-pilot.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    text = page.read_text(encoding="utf-8")
+    text = read_private(page)
     assert "output_invalid" in text
     assert "paused-run-replays" in text

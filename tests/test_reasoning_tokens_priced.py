@@ -26,6 +26,7 @@ import pytest
 from genesis import providers
 from genesis.providers import ProviderExecutor, ProviderRequest, ProviderResponse
 from genesis.runtime import ProcessInvocation
+from tests.private_documents import read_private
 
 ROOT = Path(__file__).resolve().parents[1]
 PRICES = {"price_per_1k_input": 1.0, "price_per_1k_output": 2.0}
@@ -211,9 +212,7 @@ def test_estimated_cost_is_absent_without_both_prices(parameters: dict[str, Any]
 
 def test_the_architecture_provider_line_states_the_output_pricing_rule() -> None:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    lines = page.read_text(encoding="utf-8").splitlines()
+    lines = read_private(page).splitlines()
     provider = next(line for line in lines if line.startswith("- **Provider:**") and "cost" in line)
     for term in ("completion_tokens", "total_tokens", "prompt_tokens", "reasoning"):
         assert term in provider, (term, provider)

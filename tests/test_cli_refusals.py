@@ -21,6 +21,7 @@ import pytest
 
 from genesis.cli import main
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 from tests.test_cli_commands import workspace  # noqa: F401 - the shared fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,9 +226,7 @@ def test_the_readme_says_how_a_refused_command_is_reported() -> None:
 
 def test_the_pilot_page_says_finding_9_first_bullet_is_settled() -> None:
     page = ROOT / "docs" / "findings" / "2026-11-28-gemini-pilot.md"
-    if not page.is_file():
-        pytest.skip("docs/ is not in this checkout")
-    text = page.read_text(encoding="utf-8")
+    text = read_private(page)
     start = text.index("### 9.")
     end = text.index("\n### ", start + 1)
     assert "cli-refusals-without-traceback" in text[start:end]

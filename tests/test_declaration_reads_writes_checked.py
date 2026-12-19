@@ -30,6 +30,7 @@ import pytest
 import yaml
 
 from genesis.compiler import StudyCompiler
+from tests.private_documents import read_private
 
 STUDY_ID = "declaration-study"
 
@@ -596,7 +597,7 @@ def test_the_architecture_page_states_the_package_level_checks() -> None:
     Issue #327 (criterion 11) builds admission by each binding process, so the
     paragraph no longer says admission is not yet checked: it names what a
     binding process admits by and says those faults name the process."""
-    text = (Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md").read_text()
+    text = read_private(Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md")
     paragraphs = [p for p in text.split("\n\n") if p.startswith("**Study-code references.**")]
     assert len(paragraphs) == 1
     paragraph = paragraphs[0]

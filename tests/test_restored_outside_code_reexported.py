@@ -49,6 +49,7 @@ from genesis.evidence import ExportMode, evaluate_capabilities, verify_bundle_ma
 from genesis.service import GenesisService
 from tests import bundle_code_executors as sentinel
 from tests import conformance_executors as log
+from tests.private_documents import read_private
 from tests.test_bundle_carries_study_code import (
     EXISTING_OMISSIONS,
     PREFIX,
@@ -618,15 +619,9 @@ def test_evaluate_capabilities_still_withholds_reexecute_for_the_bare_token() ->
 # -- criterion 12: the pages -----------------------------------------------------------
 
 
-def _docs() -> Path:
-    pages = ROOT / "docs"
-    if not pages.is_dir():
-        pytest.skip("docs/ is not in this checkout")
-    return pages
-
-
 def _export_bullet() -> str:
-    text = (_docs() / "GENESIS_Architecture.md").read_text()
+    page = ROOT / "docs" / "GENESIS_Architecture.md"
+    text = read_private(page)
     matches = re.findall(r"^- \*\*Export:\*\*.*$", text, flags=re.MULTILINE)
     assert len(matches) == 1, f"expected one **Export:** bullet, found {len(matches)}"
     return str(matches[0])
@@ -696,7 +691,7 @@ def test_the_readme_provenance_bullet_says_carried_code_travels_on() -> None:
 
 
 def _note() -> str:
-    return (_docs() / DESIGN_NOTE.relative_to("docs")).read_text()
+    return read_private(ROOT / DESIGN_NOTE)
 
 
 def _section(text: str, start: str, end: str) -> str:

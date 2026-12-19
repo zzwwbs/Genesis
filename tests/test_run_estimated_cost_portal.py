@@ -28,6 +28,8 @@ from typing import Any
 
 import pytest
 
+from tests.private_documents import read_private
+
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src" / "genesis" / "static" / "ui.html"
 
@@ -512,9 +514,7 @@ def test_the_readme_run_control_step_describes_the_estimated_cost() -> None:
 
 def _architecture_lines() -> list[str]:
     page = ROOT / "docs" / "GENESIS_Architecture.md"
-    if not page.exists():
-        pytest.skip("docs/ is private and absent from this checkout")
-    return page.read_text(encoding="utf-8").splitlines()
+    return read_private(page).splitlines()
 
 
 def test_the_architecture_runs_item_names_the_summary_and_its_fields() -> None:

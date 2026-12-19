@@ -36,6 +36,7 @@ import yaml
 
 from genesis.compiler import StudyCompiler
 from genesis.service import GenesisService
+from tests.private_documents import read_private
 
 UNSTATED = "DECLARATION_UNSTATED"
 INVALID = "DECLARATION_INVALID"
@@ -604,7 +605,7 @@ def test_the_architecture_page_states_the_evidence_rule() -> None:
     is required of a bound declaration under an elicitation record, that the
     refs are not resolved against turns, and that a path, CLI, guided, imported
     or unknown compile does not require them."""
-    text = (Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md").read_text()
+    text = read_private(Path(__file__).parents[1] / "docs" / "GENESIS_Architecture.md")
     paragraphs = [p for p in text.split("\n\n") if p.startswith("**Study-code references.**")]
     assert len(paragraphs) == 1
     paragraph = paragraphs[0]
