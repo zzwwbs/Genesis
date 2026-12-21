@@ -892,9 +892,9 @@ def test_an_unadmitted_condition_factor_matches_no_record() -> None:
     [
         ("state.records", ["state.counter"]),
         ("inputs.records", ["state.records"]),
-        ("records", ["state.records"]),
+        ("missing.records", ["state.records"]),
     ],
-    ids=["state-not-admitted", "inputs-not-admitted", "bare-state-not-admitted"],
+    ids=["state-not-admitted", "inputs-not-admitted", "missing-state-not-admitted"],
 )
 def test_an_unadmitted_source_gives_no_records(source: str, allow: list[str]) -> None:
     executor = _build(

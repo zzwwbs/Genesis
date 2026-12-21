@@ -60,6 +60,7 @@ from genesis.elicitation import (
     is_code_path,
     render_declared_theory_inputs,
     require_completion_rules,
+    stage_declaration_issues,
     stage_scoped_issues,
     validate_protected_paths,
     validate_reply_contract,
@@ -12589,6 +12590,11 @@ class GenesisService:
                 workflow=workflow,
                 stage=stage,
                 agent_session=session.mode == "agent",
+            ),
+            *stage_declaration_issues(
+                directory,
+                stage=stage,
+                package_provenance=self._elicitation_package_provenance(directory),
             ),
         ]
 

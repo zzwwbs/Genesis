@@ -960,17 +960,19 @@ def test_the_2_0_openness_text_states_the_reads_condition_line_once() -> None:
     for phrase in (
         "computational",
         "stochastic",
-        "supplied_at_run_time",
         "condition.factors.",
         "/protocol/factors",
     ):
         assert phrase in text, phrase
-    # One statement: the sentence holding the rule names each code-bound mode.
+    # One statement: the sentence holding the rule names each code-bound mode a
+    # session can draft. Since #449 that is computational and stochastic only:
+    # the sentence no longer offers supplied_at_run_time as a way to draft code.
     sentence = next(
         part for part in re.split(r"(?<=\.)\s", text) if "parameters.reads_condition" in part
     )
-    for phrase in ("computational", "stochastic", "supplied_at_run_time", "condition.factors."):
+    for phrase in ("computational", "stochastic", "condition.factors."):
         assert phrase in sentence, (phrase, sentence)
+    assert "supplied_at_run_time" not in sentence, sentence
 
 
 def _sha256(path: Path) -> str:

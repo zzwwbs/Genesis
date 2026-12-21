@@ -1,0 +1,15 @@
+{
+ "build_hashes": {
+  "demos/full-chain-package": "afe534719794f209e200fd64be7f5639feeab67716671e4eec34fecfa1631257",
+  "demos/large-chain-package": "cea8dcae0e5b1f0d47e1134ff5d498987b866321d81a4f56a2e0fd708aed1a2a",
+  "demos/mode-b-package": "4c816e51ce9595fd02eb11a835a90242aaa4e2433b528b853c748fb5eea8379a",
+  "tests/fixtures/clickbait_v6_operations": "0bcbaec3a6794bb10091e96d5db4929063381d6ee977bef0287ed1810ed2e9e5",
+  "tests/fixtures/heatwave_feeds": "573ace27854e86ead5252fa0f5797782675cd41fa825f318074ee5cf22ab07f8",
+  "tests/fixtures/specification": "f892ed677216e9212c103a97ce511a26183d7c62f59000603d077b0f2c828323",
+  "tests/golden_studies/clickbait_mini": "d07c8e1f07d11f96b1c96325bbb799333ac7c977d68247869a79f98dff81c2fe",
+  "tests/golden_studies/community_formation": "da57752b487a4af7641119fb3b1cde3f03e4403de1c2a6f101999cd6447d12af",
+  "tests/golden_studies/platform_governance": "9983617e10a3a5e77a52b91a33073d27f9bd7eca5e65a0c65898fbf71762612c"
+ },
+ "compiler_version": "1.0",
+ "recorded_at": "a6102a5"
+}

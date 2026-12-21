@@ -1095,7 +1095,7 @@ def test_raw_inputs_are_not_read_at_the_inputs_path() -> None:
     assert _selected(admitted) == [{"id": "a"}, {"id": "c"}]
 
 
-def test_a_state_admitted_bare_is_read_at_its_bare_path() -> None:
+def test_a_state_admitted_bare_is_read_under_either_spelling() -> None:
     executor = _build(
         [
             _route(
@@ -1107,18 +1107,17 @@ def test_a_state_admitted_bare_is_read_at_its_bare_path() -> None:
         ]
     )
     state = {"items": ITEMS, "links": LINKS_BY_ITEM}
-    assert _selected(_run(executor, state, allow=["items", "links"])) == [{"id": "a"}, {"id": "c"}]
-    assert _selected(_run(executor, state, allow=["state.items", "state.links"])) == []
+    expected = [{"id": "a"}, {"id": "c"}]
+    assert _selected(_run(executor, state, allow=["items", "links"])) == expected
+    assert _selected(_run(executor, state, allow=["state.items", "state.links"])) == expected
 
 
-def test_a_state_admitted_under_state_is_read_there() -> None:
+def test_a_state_admitted_under_state_is_read_under_either_spelling() -> None:
     executor = _build([_route(select=["id"], writes=[{"output": "selected"}])])
     state = {"items": ITEMS, "links": LINKS_BY_ITEM}
-    assert _selected(_run(executor, state, allow=["state.items", "state.links"])) == [
-        {"id": "a"},
-        {"id": "c"},
-    ]
-    assert _selected(_run(executor, state, allow=["items", "links"])) == []
+    expected = [{"id": "a"}, {"id": "c"}]
+    assert _selected(_run(executor, state, allow=["state.items", "state.links"])) == expected
+    assert _selected(_run(executor, state, allow=["items", "links"])) == expected
 
 
 def test_an_input_artifact_is_read_at_artifacts_type() -> None:

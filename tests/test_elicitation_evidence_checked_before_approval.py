@@ -64,6 +64,7 @@ REFUSAL = "SPECIFICATION_INVALID: the package does not compile:"
 FINAL = STAGE_ORDER[-1]
 OPENNESS_INDEX = STAGE_ORDER.index("openness")
 _OMIT = object()
+_KEEP = object()
 
 BIND = {
     "op": "replace",
@@ -171,18 +172,25 @@ def _session(
     evidence_refs: Any,
     *,
     approve_final: bool = True,
+    stored_at_final: Any = _KEEP,
 ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
     """One offline agent session over a new specification, as ``_completed_with_code``.
 
     Each stage records a turn, proposes its edit and is previewed; every stage
-    but the last is approved, and the last only when ``approve_final``. Returns
-    the session and each stage's preview ``compile_errors``.
+    but the last is approved, and the last only when ``approve_final``. Unless
+    ``stored_at_final`` is ``_KEEP``, the stored declaration's refs are replaced
+    by it (``_OMIT`` removes them) before the last stage is proposed: since
+    Issue #447 openness refuses a declaration without refs, so this is how a
+    session reaches the final stage with the fault. Returns the session and each
+    stage's preview ``compile_errors``.
     """
     AgentScriptedProvider.forbid = True
     AgentScriptedProvider.calls.clear()
     session_id = _start_agent(service, STUDY)
     errors: dict[str, list[dict[str, Any]]] = {}
     for stage in STAGE_ORDER:
+        if stage == FINAL and stored_at_final is not _KEEP:
+            _write_stored_declarations(service, stored_at_final)
         _propose_stage(service, session_id, stage, evidence_refs)
         errors[stage] = _compile_errors(service.preview_elicitation_stage(session_id))
         if stage != FINAL or approve_final:
@@ -254,8 +262,11 @@ def _passed_records(seen: list[Any]) -> list[Any]:
 def test_an_elicited_declaration_without_refs_is_refused_at_final_approval(
     service: GenesisService,  # noqa: F811
 ) -> None:
-    """Criterion 1: the session that completed at 94d4c83 is refused before approval."""
-    session_id, errors = _session(service, _OMIT, approve_final=False)
+    """Criterion 1: the session that completed at 94d4c83 is refused before approval.
+
+    Issue #447: openness now refuses the declaration, so the fault is written to
+    the stored package after a valid openness and before the final stage."""
+    session_id, errors = _session(service, VALID, approve_final=False, stored_at_final=_OMIT)
     assert service.get_specification(STUDY)["provenance"]["origin"] == "elicitation"
     assert _unstated(errors[FINAL]), errors[FINAL]
 
@@ -275,15 +286,44 @@ def test_an_elicited_declaration_without_refs_is_refused_at_final_approval(
 def test_every_preview_from_the_declaration_on_reports_it(
     service: GenesisService,  # noqa: F811
 ) -> None:
-    """Criterion 2: from the openness stage on, each preview lists the entry, and
-    the openness stage, which is not final, is still approved."""
-    session_id, errors = _session(service, _OMIT, approve_final=False)
-    for stage in STAGE_ORDER[OPENNESS_INDEX:]:
-        assert len(_unstated(errors[stage])) == 1, (stage, errors[stage])
-    view = service.get_elicitation(session_id)
-    for stage in STAGE_ORDER[:-1]:
-        assert view["stages"][stage]["status"] == "approved", stage
-    assert view["current_stage"] == FINAL
+    """Criterion 2, as Issue #447 restates it: the openness preview lists the entry
+    in ``compile_errors`` and in ``validation.errors``, and the openness approval is
+    refused (#390 pinned that it was approved). Every later preview of a package
+    that carries the fault lists it in ``compile_errors``."""
+    AgentScriptedProvider.forbid = True
+    AgentScriptedProvider.calls.clear()
+    session_id = _start_agent(service, STUDY)
+    for stage in STAGE_ORDER[:OPENNESS_INDEX]:
+        _propose_stage(service, session_id, stage, VALID)
+        service.preview_elicitation_stage(session_id)
+        service.approve_elicitation_stage(session_id, approved_by=RESEARCHER)
+
+    _propose_stage(service, session_id, "openness", _OMIT)
+    view = service.preview_elicitation_stage(session_id)
+    assert len(_unstated(_compile_errors(view))) == 1, _compile_errors(view)
+    preview = view.get("pending_preview") or view
+    assert len(_unstated(preview["validation"].get("errors") or [])) == 1, preview["validation"]
+    with pytest.raises(ValueError) as refused:
+        service.approve_elicitation_stage(session_id, approved_by=RESEARCHER)
+    assert "evidence_refs" in str(refused.value), str(refused.value)
+    assert service.get_elicitation(session_id)["stages"]["openness"]["status"] != "approved"
+
+    _propose_stage(service, session_id, "openness", VALID)
+    service.preview_elicitation_stage(session_id)
+    service.approve_elicitation_stage(session_id, approved_by=RESEARCHER)
+    for stage in STAGE_ORDER[OPENNESS_INDEX + 1 :]:
+        _write_stored_declarations(service, _OMIT)
+        _propose_stage(service, session_id, stage, VALID)
+        errors = _compile_errors(service.preview_elicitation_stage(session_id))
+        assert len(_unstated(errors)) == 1, (stage, errors)
+        if stage == FINAL:
+            break
+        # Restore the refs before approving: how a theory or domain preview shows
+        # a fault openness let through is outside Issue #447.
+        _write_stored_declarations(service, VALID)
+        service.preview_elicitation_stage(session_id)
+        service.approve_elicitation_stage(session_id, approved_by=RESEARCHER)
+    assert service.get_elicitation(session_id)["current_stage"] == FINAL
     assert AgentScriptedProvider.calls == []
 
 
@@ -572,7 +612,7 @@ def test_editing_the_stored_origin_between_previews_changes_the_outcome(
     service: GenesisService,  # noqa: F811
 ) -> None:
     """Criterion 8: the stored record decides, from refused to not refused."""
-    session_id, errors = _session(service, _OMIT, approve_final=False)
+    session_id, errors = _session(service, VALID, approve_final=False, stored_at_final=_OMIT)
     assert _unstated(errors[FINAL]), errors[FINAL]
     _write_record(service, {**_metadata(service)["provenance"], "origin": "imported"})
     after = _compile_errors(service.preview_elicitation_stage(session_id))
@@ -583,7 +623,7 @@ def test_editing_the_stored_origin_to_elicitation_refuses_the_declaration(
     service: GenesisService,  # noqa: F811
 ) -> None:
     """Criterion 8, the other way: an imported record edited to elicitation now refuses."""
-    session_id, _errors = _session(service, _OMIT, approve_final=False)
+    session_id, _errors = _session(service, VALID, approve_final=False, stored_at_final=_OMIT)
     record = _metadata(service)["provenance"]
     _write_record(service, {**record, "origin": "imported"})
     assert _unstated(_compile_errors(service.preview_elicitation_stage(session_id))) == []

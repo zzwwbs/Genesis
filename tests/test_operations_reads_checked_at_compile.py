@@ -281,18 +281,9 @@ def test_a_known_result_source_gets_no_source_or_read_code(tmp_path: Path) -> No
 
 # (operations, the refused arguments, the arguments with the missing entry, the path)
 UNADMITTED_SOURCES: dict[str, tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]] = {
-    "namespaced-under-bare-policy": (
-        [_summary(from_="state.records")],
-        {"allow": ["records"]},
-        {"allow": ["records", "state.records"]},
-        f"{OPS}.0.from",
-    ),
-    "bare-under-namespaced-policy": (
-        [_summary(from_="records")],
-        {"allow": ["state.records"]},
-        {"allow": ["state.records", "records"]},
-        f"{OPS}.0.from",
-    ),
+    # The cases namespaced-under-bare-policy and bare-under-namespaced-policy moved to
+    # tests/test_operation_read_admission_either_spelling.py as admissions (Issue #445):
+    # compile admits a state read under either spelling of a declared state.
     "relation-not-admitted": (
         [_route(writes=[{"output": "summary"}])],
         {"allow": ["state.records"]},
@@ -706,7 +697,8 @@ def test_every_new_problem_is_reported_in_one_compile(tmp_path: Path) -> None:
     """A per-selector process: a route there has no single actor, and it fans out."""
     operations = [
         _summary(id="unknown", from_="state.missing"),
-        _summary(id="unadmitted", from_="records"),
+        # Admitted under neither spelling: ALLOW names no entry for `picked` (Issue #445).
+        _summary(id="unadmitted", from_="picked"),
         _route(
             id="routed",
             relation={"from": "state.edges", "keyed_by": "item", "id_field": "uid"},

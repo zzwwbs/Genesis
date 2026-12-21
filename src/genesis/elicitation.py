@@ -457,6 +457,43 @@ def _stage_owns_openness(stage: WorkflowStage) -> bool:
     return False
 
 
+def _stage_owns_prompts(stage: WorkflowStage) -> bool:
+    """Whether the stage owns ``/prompts``, directly or through a broader path."""
+    for owned in stage.owned_paths:
+        normalized = _normalized_owned_path(owned)
+        if normalized == "/prompts":
+            return True
+        if normalized == "/" or "/prompts".startswith(normalized + "/"):
+            return True
+    return False
+
+
+_MISSING_PROMPT_MESSAGE = re.compile(r"^prompt '([^']+)' is not present in prompts/")
+
+
+def _explained_prompt_refusal(message: str) -> str:
+    """Keep the compiler's missing-prompt refusal and say what to do about it."""
+    match = _MISSING_PROMPT_MESSAGE.match(message)
+    if match is None:
+        return message
+    prompt_id = match.group(1)
+    return (
+        f"{message} A proposal starts from the stored specification, not from the "
+        f"pending guided draft, so propose the prompt at /prompts/{prompt_id}."
+    )
+
+
+def _explain_missing_prompt_refusals(validation: dict[str, Any]) -> None:
+    """Extend each missing-prompt REF_PROMPT entry in an agent preview."""
+    for name in ("errors", "warnings", "compile_errors", "compile_warnings"):
+        entries = validation.get(name)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("code") == "REF_PROMPT":
+                entry["message"] = _explained_prompt_refusal(str(entry.get("message") or ""))
+
+
 def code_digest(code_dir: Path) -> str:
     """The sha256 over ``code/``: each sorted POSIX path, NUL, then its bytes."""
     digest = hashlib.sha256()
@@ -639,6 +676,7 @@ class PatchPreviewService:
                 stage=stage,
                 workflow=workflow,
                 agent_session=code_operations,
+                package_provenance=package_provenance,
             )
             if prompt_errors:
                 validation = dict(validation)
@@ -659,22 +697,54 @@ class PatchPreviewService:
                 validation["compile_errors"] = []
             except ValidationIssue as exc:
                 validation = dict(validation)
-                validation["compile_errors"] = [
+                raw_errors = [
                     {
                         "code": getattr(issue, "code", "COMPILE"),
                         "path": getattr(issue, "json_pointer", ""),
                         "source_file": getattr(issue, "source_file", ""),
                         "message": getattr(issue, "message", str(issue)),
+                        **({"dependency_section": dependency} if dependency else {}),
                     }
-                    for issue in exc.issues
+                    for issue, dependency in zip(exc.issues, exc.dependency_sections, strict=True)
                 ]
+                validation["compile_errors"] = _mark_compile_errors(raw_errors, workflow, stage)
             # A defect introduced in one layer otherwise stays silent until the
             # final stage gates on compilation -- three approvals later, where
             # fixing it means reopening and invalidating everything downstream.
-            # Errors that belong to a layer already elicited are shown now.
-            validation["compile_warnings"] = _settled_compile_errors(
-                validation.get("compile_errors") or [], workflow, stage
+            # Errors that belong to a layer already elicited are shown now,
+            # except those the mark defers to a later stage.
+            compile_errors = validation.get("compile_errors") or []
+            settled = _settled_compile_errors(
+                [
+                    {key: error.get(key) for key in ("code", "path", "source_file", "message")}
+                    for error in compile_errors
+                ],
+                workflow,
+                stage,
             )
+            deferred = {
+                (
+                    error.get("code"),
+                    error.get("path"),
+                    error.get("source_file"),
+                    error.get("message"),
+                )
+                for error in compile_errors
+                if error.get("blocking") is False
+            }
+            validation["compile_warnings"] = [
+                warning
+                for warning in settled
+                if (
+                    warning.get("code"),
+                    warning.get("path"),
+                    warning.get("source_file"),
+                    warning.get("message"),
+                )
+                not in deferred
+            ]
+            if code_operations and _stage_owns_prompts(stage):
+                _explain_missing_prompt_refusals(validation)
             loaded = _Compiler(
                 tmp_path,
                 theory_templates=self.service._workflow_registry.theory_templates(),
@@ -785,6 +855,7 @@ class PatchPreviewService:
         stage: WorkflowStage,
         workflow: WorkflowDefinition,
         agent_session: bool = False,
+        package_provenance: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         from genesis.assistant import StudyAssistant
         from genesis.checklists import evaluate_rules
@@ -805,6 +876,11 @@ class PatchPreviewService:
                 workflow=workflow,
                 stage=stage,
                 agent_session=agent_session,
+            ),
+            *stage_declaration_issues(
+                package_dir,
+                stage=stage,
+                package_provenance=package_provenance,
             ),
         ]
         checklist = {}
@@ -829,7 +905,10 @@ _GUIDED_NEEDS_STUDY_CODE_PHRASE = "the guided path cannot build it without study
 _AGENT_NEEDS_STUDY_CODE_REMEDY = (
     "In an agent session, a computational or stochastic process is built from a "
     "package:<module>:<function> reference that an entry of code/declarations.yaml "
-    "binds; propose the code and its declaration at this stage."
+    "binds; propose the code and its declaration at this stage. Each bound declaration "
+    "states its assumption, its rationale and its evidence_refs citing the recorded "
+    "turns that asked for it; the openness preview refuses one without them with "
+    "DECLARATION_UNSTATED."
 )
 
 # Appended after the remedy sentence when a refused process reads a stated
@@ -1154,6 +1233,114 @@ def guided_needs_study_code_issues(
     return issues
 
 
+_DECLARATION_PARAMETER_NAME = re.compile(r"names parameter '([^']+)'")
+_DECLARATION_PARAMETER_ROOTS = ("phase", "actor_ids", "context.data", "inputs", "condition")
+
+
+def stage_declaration_issues(
+    package_dir: Path,
+    *,
+    stage: WorkflowStage,
+    package_provenance: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """The compiler's declaration faults whose fix belongs to this stage.
+
+    The compiler still reports every declaration fault in ``compile_errors``
+    and at the final stage; this selects those whose owning stage can clear
+    them: a malformed declaration (``DECLARATION_INVALID``) and a bound
+    declaration with no ``evidence_refs``, ``assumption`` or ``rationale``
+    (``DECLARATION_UNSTATED``) at openness; a declared parameter that none of
+    the package's context items, inputs or roots declares, or that the binding
+    process's context policy does not allow
+    (``DECLARATION_PARAMETER_UNDECLARED``), and a declared read the binding
+    process's context policy does not admit (``DECLARATION_READ_UNDECLARED``)
+    at domain. The checks themselves stay in ``_validate_declarations``; when
+    the rest of the package cannot load, the declaration's shape is still read
+    from the closure's bytes and checked, since openness is the stage that
+    writes it. The provenance is the stored specification's record, never the
+    candidate's copy.
+    """
+    owns_openness = _stage_owns_section(stage, "/openness")
+    owns_domain = _stage_owns_section(stage, "/domain")
+    if not owns_openness and not owns_domain:
+        return []
+    if not (Path(package_dir) / "code" / "declarations.yaml").is_file():
+        return []
+    from genesis.compiler import (
+        StudyCompiler,
+        _parse_declaration_entries,
+        _validate_declarations,
+    )
+    from genesis.execution_manifest import build_package_closure
+
+    try:
+        closure = build_package_closure(Path(package_dir))
+    except (OSError, ValueError):
+        return []
+    try:
+        loaded = StudyCompiler(package_dir, stored=True)._load()
+    except (OSError, ValueError):
+        if not owns_openness:
+            return []
+        issues, _declarations, _complete = _parse_declaration_entries(
+            closure.contents, package_study_id=None
+        )
+    else:
+        issues = _validate_declarations(loaded, closure.contents, package_provenance)
+    return [
+        {
+            "code": issue.get("code"),
+            "path": issue.get("path", ""),
+            "source_file": "package",
+            "message": issue.get("message", ""),
+        }
+        for issue in issues
+        if _stage_owns_declaration_issue(issue, stage)
+    ]
+
+
+def _stage_owns_section(stage: WorkflowStage, section: str) -> bool:
+    """Whether the stage owns ``section``, directly or through a broader path."""
+    for owned in stage.owned_paths:
+        normalized = _normalized_owned_path(owned)
+        if normalized == section:
+            return True
+        if normalized == "/" or section.startswith(normalized + "/"):
+            return True
+    return False
+
+
+def _stage_owns_declaration_issue(issue: Mapping[str, Any], stage: WorkflowStage) -> bool:
+    """Whether the fault ``issue`` reports is one this stage's sections decide."""
+    code = str(issue.get("code") or "")
+    if code in {"DECLARATION_UNSTATED", "DECLARATION_INVALID"}:
+        return _stage_owns_section(stage, "/openness")
+    message = str(issue.get("message") or "")
+    if code == "DECLARATION_READ_UNDECLARED":
+        return (
+            _stage_owns_section(stage, "/domain")
+            and "which process" in message
+            and "its context policy does not allow" in message
+        )
+    if code == "DECLARATION_PARAMETER_UNDECLARED":
+        if not _stage_owns_section(stage, "/domain"):
+            return False
+        if "which the package does not declare" in message:
+            match = _DECLARATION_PARAMETER_NAME.search(message)
+            if match is None:
+                return False
+            name = match.group(1)
+            if name == "condition" or name.startswith("condition."):
+                return False
+            if name.startswith(("context.data.", "inputs.")):
+                return True
+            return not any(
+                name == root or name.startswith(f"{root}.") for root in _DECLARATION_PARAMETER_ROOTS
+            )
+        return "which process" in message and "its context policy does not allow it" in message
+    return False
+
+
 def stage_scoped_issues(
     issues: Iterable[Mapping[str, Any]],
     *,
@@ -1242,6 +1429,78 @@ def write_candidate_prompts(prompt_dir: Path, prompts: Mapping[str, Any]) -> lis
             }
         )
     return errors
+
+
+def _mark_compile_errors(
+    errors: list[dict[str, Any]],
+    workflow: WorkflowDefinition,
+    stage: WorkflowStage,
+) -> list[dict[str, Any]]:
+    """Mark each compile error with whether it blocks ``stage`` or a later stage clears it.
+
+    The clearing stage is the first of these rules that names a stage: the
+    declaration and feedback-policy faults the domain stage clears (criteria 3
+    to 6), else the compiler's ``dependency_section``, else the stage owning the
+    fault's section, as ``_settled_compile_errors`` reads it. A stage the
+    previewed one has already reached does not clear the fault: the error is
+    blocking. The mark is derived only from the errors, the workflow and the
+    stage, and approval reads none of it.
+    """
+    order = {item.id: index for index, item in enumerate(workflow.stages)}
+    owner_of: dict[str, str] = {}
+    for candidate in workflow.stages:
+        for owned in candidate.owned_paths:
+            section = owned.strip("/")
+            if section:
+                owner_of.setdefault(section, candidate.id)
+    current = order.get(stage.id, len(order))
+    marked: list[dict[str, Any]] = []
+    for error in errors:
+        code = str(error.get("code") or "")
+        path = str(error.get("path") or "")
+        message = str(error.get("message") or "")
+        clearing: str | None = None
+        if (
+            code in {"DECLARATION_READ_UNDECLARED", "DECLARATION_WRITE_UNDECLARED"}
+            and path.endswith(
+                (
+                    "/reads/states",
+                    "/reads/artifacts",
+                    "/writes/states",
+                    "/writes/artifacts",
+                )
+            )
+            and "which the package does not declare" in message
+        ):
+            clearing = "domain"
+        elif (
+            code == "DECLARATION_READ_UNDECLARED"
+            and "which process" in message
+            and "its context policy does not allow" in message
+        ):
+            clearing = "domain"
+        elif code == "THEORY_FEEDBACK_POLICY_MISSING":
+            clearing = "domain"
+        elif (
+            code == "DECLARATION_PARAMETER_UNDECLARED"
+            and "which the package does not declare" in message
+            and ("parameter 'context.data." in message or "parameter 'inputs." in message)
+        ):
+            clearing = "domain"
+        else:
+            dependency = str(error.get("dependency_section") or "")
+            if dependency:
+                clearing = owner_of.get(dependency)
+            if clearing is None:
+                clearing = owner_of.get(_section_of(error))
+        entry = {key: value for key, value in error.items() if key != "dependency_section"}
+        if clearing is not None and order.get(clearing, -1) > current:
+            entry["blocking"] = False
+            entry["clears_at"] = clearing
+        else:
+            entry["blocking"] = True
+        marked.append(entry)
+    return marked
 
 
 def _settled_compile_errors(

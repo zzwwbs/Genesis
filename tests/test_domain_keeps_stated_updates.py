@@ -322,12 +322,19 @@ def test_the_2_0_domain_stage_asks_the_intent_check_to_compare_updates() -> None
 
 
 def test_no_other_stage_file_sets_intent_check() -> None:
+    """Only the 2.0 domain and experiment-design stages set ``intent_check``.
+
+    Issue #451 added the 2.0 experiment-design text (crossed factors); every other
+    2.0 stage file and every 1.0 stage file still has none.
+    """
+    allowed = {STAGE_FILE, PACKAGE / "stages" / "40-experiment-design.yaml"}
+    setting = set()
     for path in sorted((PACKAGE / "stages").glob("*.yaml")) + sorted(
         (KEPT / "stages").glob("*.yaml")
     ):
-        if path == STAGE_FILE:
-            continue
-        assert "intent_check" not in (yaml.safe_load(path.read_text()) or {}), path
+        if "intent_check" in (yaml.safe_load(path.read_text()) or {}):
+            setting.add(path)
+    assert setting == allowed, sorted(str(path.relative_to(PACKAGE)) for path in setting)
 
 
 # --- criteria 8 and 10: the 2.0 domain intent request ---------------------------------

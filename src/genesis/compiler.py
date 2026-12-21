@@ -220,8 +220,17 @@ class ValidationRecord:
 
 
 class ValidationIssue(ValueError):
-    def __init__(self, issues: list[ValidationRecord]):
+    def __init__(
+        self,
+        issues: list[ValidationRecord],
+        dependency_sections: tuple[str | None, ...] | None = None,
+    ):
         self.issues = issues
+        # Kept beside the records so a wholesale ``record.__dict__`` serialiser
+        # (the /compile error body) still sees the record's base fields only.
+        self.dependency_sections = (
+            dependency_sections if dependency_sections is not None else tuple(None for _ in issues)
+        )
         # A message that already names its code (the actor-source check needs
         # that so an approval refusal carries it) should not print it twice.
         super().__init__(
@@ -1561,6 +1570,67 @@ def _advise_rounds_without_repeat(openness: OpennessSpec) -> list[dict[str, Any]
     return warnings
 
 
+def _advise_engine_fields_left_to_model(openness: OpennessSpec) -> list[dict[str, Any]]:
+    """Warn when a model process leaves the actor id or round for the model to write.
+
+    A generative or semantic-evaluator process with actors declares outputs whose
+    schemas live with experiment design, after openness. At openness the section
+    alone says whether an output's ``actor_fields`` (and, on a repeating trigger,
+    ``phase_fields``) are declared. When one is missing, the model rather than
+    the engine would fill the acting actor's id or the round that study code joins
+    on. The warning reads only the openness section: it never needs the schema,
+    the domain or the models.
+    """
+    model_modes = {"generative", "semantic-evaluator"}
+    warnings: list[dict[str, Any]] = []
+    for process in openness.processes:
+        if process.executor.mode not in model_modes or process.actors is None:
+            continue
+        trigger = process.trigger if isinstance(process.trigger, dict) else {}
+        repeating = bool(trigger.get("repeat"))
+        paired = isinstance(process.actors, ActorSelector) and process.actors.per is not None
+        roles = _process_actor_roles(process)
+        for output in process.outputs:
+            base = f"openness.processes.{process.id}.outputs.{output.artifact_type}"
+            if not output.actor_fields:
+                if paired:
+                    names = " and ".join(roles)
+                    form = (
+                        "actor_fields: {<field>: <role>} naming each role "
+                        f"the process declares ({names})"
+                    )
+                else:
+                    form = "actor_fields: [<field>]"
+                warnings.append(
+                    {
+                        "code": "OUTPUT_ENGINE_FIELD_UNDECLARED",
+                        "severity": "warning",
+                        "path": f"{base}.actor_fields",
+                        "message": (
+                            f"process '{process.id}' output '{output.artifact_type}' "
+                            "declares no actor_fields, so the model, not the engine, "
+                            "would fill the acting actor's id; declare "
+                            f"{form} so the engine writes it"
+                        ),
+                    }
+                )
+            if repeating and not output.phase_fields:
+                warnings.append(
+                    {
+                        "code": "OUTPUT_ENGINE_FIELD_UNDECLARED",
+                        "severity": "warning",
+                        "path": f"{base}.phase_fields",
+                        "message": (
+                            f"process '{process.id}' output '{output.artifact_type}' "
+                            "declares no phase_fields on a repeating trigger, so the "
+                            "model, not the engine, would fill the round; declare "
+                            "phase_fields: [<field>] so the engine writes it"
+                        ),
+                    }
+                )
+    return warnings
+
+
 def _process_actor_roles(process: Any) -> tuple[str, ...]:
     """The role name of each position in a process's actor groups."""
     actors = getattr(process, "actors", None)
@@ -2129,7 +2199,14 @@ def _validate_operations_processes(loaded: dict[str, Any]) -> list[dict[str, str
     T3's stricter route, key and ``item_key`` rules) at compile, reporting every
     problem with its code and path so an author sees them together.
     """
-    from .runtime import _AGGREGATE_OPS, CORE_OPERATIONS, OperationsExecutor, _validate_condition
+    from .runtime import (
+        _AGGREGATE_OPS,
+        _OPERATION_NAMESPACE_ROOTS,
+        CONTEXT_ROOTS,
+        CORE_OPERATIONS,
+        OperationsExecutor,
+        _validate_condition,
+    )
 
     errors: list[dict[str, str]] = []
     domain = loaded["domain"]
@@ -2210,7 +2287,34 @@ def _validate_operations_processes(loaded: dict[str, Any]) -> list[dict[str, str
                 return True
         if source == "artifacts" or source.startswith("artifacts."):
             return any(entry == "inputs" or entry.startswith("inputs.") for entry in allows)
-        return _path_equals_or_beneath(source, allows)
+        if _path_equals_or_beneath(source, allows):
+            return True
+        # Compile admits a state read under the other spelling only when the run
+        # would fall back to it: the path names a declared state, no allow entry
+        # in the written spelling lies strictly beneath it (a narrower entry
+        # there wins at run and delivers less than the other spelling), and the
+        # runtime offers the fallback for it (not under a namespace's own root).
+        namespaced = source.startswith("state.")
+        parts = source.split(".")
+        if namespaced:
+            if len(parts) < 2:
+                return False
+            state_name = parts[1]
+            # ContextEngine reads an allow entry rooted at CONTEXT_ROOTS as that
+            # namespace, not as a state with the same name, so it is not the
+            # state's other spelling.
+            if state_name in CONTEXT_ROOTS:
+                return False
+        else:
+            state_name = parts[0]
+            if state_name in _OPERATION_NAMESPACE_ROOTS:
+                return False
+        if state_name not in domain_states:
+            return False
+        if any(entry.startswith(f"{source}.") for entry in allows):
+            return False
+        other = source[6:] if namespaced else f"state.{source}"
+        return _path_equals_or_beneath(other, allows)
 
     def list_state_name(source: str) -> str | None:
         if source in domain_states:
@@ -3574,6 +3678,14 @@ _DECLARATION_ENTRY_KEYS = frozenset(
 )
 _DECLARATION_READ_KEYS = frozenset({"condition", "states", "artifacts"})
 _DECLARATION_WRITE_KEYS = frozenset({"states", "artifacts"})
+_DECLARATION_EVIDENCE_FORM = (
+    "evidence_refs must be a list of non-empty strings citing the recorded turns that asked for it"
+)
+_DECLARATION_PARAMETER_FORM = (
+    ". A parameter names a condition path (condition.*), a context item the context"
+    " policy allows (context.data.*), a process input (inputs.*), phase or actor_ids,"
+    " and never a setting in executor.parameters"
+)
 
 
 @dataclass(frozen=True)
@@ -3593,6 +3705,7 @@ class _Declaration:
     rationale: str
     evidence_refs: Any
     path: str
+    has_evidence_refs: bool = False
     parameters: tuple[str, ...] | None = None
     reads: Mapping[str, tuple[str, ...]] | None = None
     writes: Mapping[str, tuple[str, ...]] | None = None
@@ -3612,12 +3725,14 @@ def _declaration_issue(
     }
 
 
-def _declaration_string_list(value: Any, *, field: str, path: str) -> dict[str, Any] | None:
+def _declaration_string_list(
+    value: Any, *, field: str, path: str, message: str | None = None
+) -> dict[str, Any] | None:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         return _declaration_issue(
             "DECLARATION_INVALID",
             path,
-            f"{field} must be a list of strings",
+            message or f"{field} must be a list of strings",
         )
     return None
 
@@ -3660,7 +3775,10 @@ def _declaration_path_map(
 ) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         return _declaration_issue(
-            "DECLARATION_INVALID", path, f"{field} must be a mapping of string lists"
+            "DECLARATION_INVALID",
+            path,
+            f"{field} must be a mapping of string lists; it admits the keys "
+            f"{', '.join(sorted(allowed))}",
         )
     for key, entries in value.items():
         if key not in allowed:
@@ -3673,7 +3791,8 @@ def _declaration_path_map(
             return _declaration_issue(
                 "DECLARATION_INVALID",
                 f"{path}.{key}",
-                f"{field}.{key} must be a list of strings",
+                f"{field}.{key} must be a list of strings; {field} admits the keys "
+                f"{', '.join(sorted(allowed))}",
             )
     return None
 
@@ -3765,11 +3884,16 @@ def _undeclared_declaration_issue(
     verb: str,
 ) -> dict[str, Any]:
     """One issue naming the declaration and the package-undeclared name."""
+    message = (
+        f"declaration '{declaration.declaration_id}' {verb} '{name}', "
+        "which the package does not declare"
+    )
+    if field == "parameters":
+        message += _DECLARATION_PARAMETER_FORM
     return _declaration_issue(
         code,
         f"{declaration.path}/{field}",
-        f"declaration '{declaration.declaration_id}' {verb} '{name}', "
-        "which the package does not declare",
+        message,
         (declaration.declaration_id, name),
     )
 
@@ -4001,38 +4125,45 @@ def _declaration_code_exists(
     return None
 
 
-def _validate_declarations(
-    loaded: Mapping[str, Any],
+def _parse_declaration_entries(
     contents: Mapping[str, bytes],
-    package_provenance: Mapping[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Check ``code/declarations.yaml`` as data, without loading package code.
+    *,
+    package_study_id: str | None,
+) -> tuple[list[dict[str, Any]], list[_Declaration], bool]:
+    """Read and shape-check ``code/declarations.yaml``, returning its entries.
 
-    Data is read from the bytes the closure pins. Shape faults are reported
-    first; the remaining checks follow T4's order: duplicate ids and code
-    bindings, code existence by ``ast``, the package-level names of
-    ``parameters``, ``reads`` and ``writes``, ``draws_random`` against the bound
-    process's mode, then the assumption, rationale and -- when the caller's
-    ``package_provenance`` record has ``origin`` exactly ``"elicitation"`` --
-    ``evidence_refs`` a bound declaration must state. Every fault is reported
-    rather than the first, so one declaration's faults hide no other's.
+    Shape faults are reported with ``DECLARATION_INVALID`` in the same order and
+    wording ``_validate_declarations`` has always used. The third item says
+    whether the document's shape allowed its entries to be validated further;
+    it is false when the file is absent, does not parse, is not a mapping or
+    has no ``functions`` list. ``package_study_id`` compares ``study_id`` when
+    known; ``None`` checks only that ``study_id`` is a string, so a declaration
+    can still be shape-checked when the rest of the package cannot load.
     """
     raw = contents.get(_DECLARATION_FILE)
     if raw is None:
-        return []
+        return [], [], False
     path = _DECLARATION_FILE
     try:
         document = yaml.safe_load(_text_from_bytes(raw))
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        return [_declaration_issue("DECLARATION_INVALID", path, f"{path} is not valid YAML: {exc}")]
+        return (
+            [_declaration_issue("DECLARATION_INVALID", path, f"{path} is not valid YAML: {exc}")],
+            [],
+            False,
+        )
     if not isinstance(document, Mapping):
-        return [
-            _declaration_issue(
-                "DECLARATION_INVALID",
-                path,
-                f"{path} must be a mapping with schema_version, study_id and functions",
-            )
-        ]
+        return (
+            [
+                _declaration_issue(
+                    "DECLARATION_INVALID",
+                    path,
+                    f"{path} must be a mapping with schema_version, study_id and functions",
+                )
+            ],
+            [],
+            False,
+        )
 
     errors: list[dict[str, Any]] = []
 
@@ -4048,10 +4179,9 @@ def _validate_declarations(
         invalid(f"{path}/schema_version", 'schema_version must be the string "1.0"')
 
     study_id = document.get("study_id")
-    package_study_id = str(getattr(loaded["study"], "study_id", ""))
     if not isinstance(study_id, str):
         invalid(f"{path}/study_id", "study_id must be the package's study_id string")
-    elif study_id != package_study_id:
+    elif package_study_id is not None and study_id != package_study_id:
         invalid(
             f"{path}/study_id",
             f"study_id {study_id!r} differs from the package's study_id {package_study_id!r}",
@@ -4060,7 +4190,7 @@ def _validate_declarations(
     functions = document.get("functions")
     if not isinstance(functions, list):
         invalid(f"{path}/functions", "functions must be a list of declarations")
-        return errors
+        return errors, [], False
 
     declarations: list[_Declaration] = []
     for index, entry in enumerate(functions):
@@ -4123,7 +4253,10 @@ def _validate_declarations(
         for field in ("imports", "evidence_refs"):
             if field in entry:
                 issue = _declaration_string_list(
-                    entry[field], field=field, path=f"{entry_path}/{field}"
+                    entry[field],
+                    field=field,
+                    path=f"{entry_path}/{field}",
+                    message=_DECLARATION_EVIDENCE_FORM if field == "evidence_refs" else None,
                 )
                 if issue is not None:
                     errors.append(issue)
@@ -4147,11 +4280,40 @@ def _validate_declarations(
                     ),
                     evidence_refs=entry.get("evidence_refs"),
                     path=entry_path,
+                    has_evidence_refs="evidence_refs" in entry,
                     parameters=parameters,
                     reads=reads,
                     writes=writes,
                 )
             )
+    return errors, declarations, True
+
+
+def _validate_declarations(
+    loaded: Mapping[str, Any],
+    contents: Mapping[str, bytes],
+    package_provenance: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Check ``code/declarations.yaml`` as data, without loading package code.
+
+    Data is read from the bytes the closure pins. Shape faults are reported
+    first; the remaining checks follow T4's order: duplicate ids and code
+    bindings, code existence by ``ast``, the package-level names of
+    ``parameters``, ``reads`` and ``writes``, ``draws_random`` against the bound
+    process's mode, then the assumption, rationale and -- when the caller's
+    ``package_provenance`` record has ``origin`` exactly ``"elicitation"`` --
+    ``evidence_refs`` a bound declaration must state. Every fault is reported
+    rather than the first, so one declaration's faults hide no other's.
+    """
+    if contents.get(_DECLARATION_FILE) is None:
+        return []
+    path = _DECLARATION_FILE
+    package_study_id = str(getattr(loaded["study"], "study_id", ""))
+    errors, declarations, complete = _parse_declaration_entries(
+        contents, package_study_id=package_study_id
+    )
+    if not complete:
+        return errors
 
     by_id: dict[str, list[_Declaration]] = {}
     by_code: dict[tuple[str, str], list[_Declaration]] = {}
@@ -4378,12 +4540,22 @@ def _validate_declarations(
                     )
                 )
         if requires_evidence and not _declaration_states_evidence(declaration.evidence_refs):
+            if declaration.has_evidence_refs:
+                message = (
+                    f"declaration '{declaration.declaration_id}' is bound as an executor "
+                    f"but its evidence_refs states no recorded turn; "
+                    f"{_DECLARATION_EVIDENCE_FORM}"
+                )
+            else:
+                message = (
+                    f"declaration '{declaration.declaration_id}' is bound as an "
+                    f"executor but states no evidence_refs"
+                )
             errors.append(
                 _declaration_issue(
                     "DECLARATION_UNSTATED",
                     f"{path}/functions",
-                    f"declaration '{declaration.declaration_id}' is bound as an "
-                    f"executor but states no evidence_refs",
+                    message,
                     (declaration.declaration_id,),
                 )
             )
@@ -5296,6 +5468,7 @@ class StudyCompiler:
         errors.extend(_validate_run_length(loaded["protocol"], warnings))
         errors.extend(_validate_engine_fields(openness, self.source))
         warnings.extend(_advise_rounds_without_repeat(openness))
+        warnings.extend(_advise_engine_fields_left_to_model(openness))
         warnings.extend(_advise_unsupported_model_providers(loaded["models"]))
         warnings.extend(_advise_reads_many_writes_one(openness, self.source))
         errors.extend(_validate_dependencies(openness))
@@ -5554,7 +5727,11 @@ class StudyCompiler:
                         "Update the referenced canonical artifact or declaration.",
                     )
                     for e in errors
-                ]
+                ],
+                tuple(
+                    str(e["dependency_section"]) if e.get("dependency_section") else None
+                    for e in errors
+                ),
             )
         canonical = {name: model.model_dump(mode="json") for name, model in loaded.items()}
         # One read of the package. The build hash used to read prompts, schemas

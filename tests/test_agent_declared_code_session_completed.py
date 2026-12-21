@@ -99,13 +99,29 @@ def _today(process_id: str, reason: str) -> str:
     )
 
 
-def _agent(process_id: str, reason: str) -> str:
-    """Criterion 4's agent-session message, byte for byte."""
-    return (
-        f"process '{process_id}' is not bound to declared package code: {reason}. "
+def _agent_remedy() -> str:
+    """The agent remedy, whose wording #449 left to its Developer.
+
+    It keeps this file's subject, what binds a code process in an agent
+    session, and since #449 also states what a bound declaration states
+    (``tests/test_openness_text_states_operation_shape.py`` pins that).
+    """
+    from genesis.elicitation import _AGENT_NEEDS_STUDY_CODE_REMEDY
+
+    remedy = str(_AGENT_NEEDS_STUDY_CODE_REMEDY)
+    assert remedy.startswith(
         "In an agent session, a computational or stochastic process is built from a "
         "package:<module>:<function> reference that an entry of code/declarations.yaml "
-        "binds; propose the code and its declaration at this stage."
+        "binds"
+    ), remedy
+    assert "evidence_refs" in remedy, remedy
+    return remedy
+
+
+def _agent(process_id: str, reason: str) -> str:
+    """Criterion 4's agent-session message, byte for byte: its frame and the remedy."""
+    return (
+        f"process '{process_id}' is not bound to declared package code: {reason}. {_agent_remedy()}"
     )
 
 

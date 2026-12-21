@@ -235,7 +235,14 @@ def test_a_golden_study_compiles_as_on_the_base(tmp_path: Path, study: str) -> N
     report = json.loads((build_dir / "validation_report.json").read_text())
     assert build.build_hash == recorded[study]["build_hash"]
     assert _report_pairs(report.get("errors") or []) == recorded[study]["errors"]
-    assert _report_pairs(report.get("warnings") or []) == recorded[study]["warnings"]
+    # Issue #465 adds OUTPUT_ENGINE_FIELD_UNDECLARED to clickbait_mini's warnings;
+    # every other warning is as recorded on the base.
+    warnings = [
+        pair
+        for pair in _report_pairs(report.get("warnings") or [])
+        if pair[0] != "OUTPUT_ENGINE_FIELD_UNDECLARED"
+    ]
+    assert warnings == recorded[study]["warnings"]
 
 
 # --- Criteria 6 and 7: the guided path -------------------------------------------------

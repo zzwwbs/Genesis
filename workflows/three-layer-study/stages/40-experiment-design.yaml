@@ -96,4 +96,11 @@ templates:
   protocol: templates/protocol.yaml
   outcomes: templates/outcomes.yaml
   models: templates/models.yaml
+intent_check: 'When protocol.factors is non-empty and protocol.conditions is empty,
+  declared factors with an empty conditions list are fully crossed and every crossed
+  level combination is a cell that the runtime runs. Do not report an empty conditions
+  list beside declared factors as contradicted or unsupported. Still compare the cells
+  the researcher stated with the crossed levels: a cell the researcher stated that the
+  crossed levels do not give is still contradicted, and a crossed cell the researcher
+  excluded is still contradicted.'
 approval_required: true

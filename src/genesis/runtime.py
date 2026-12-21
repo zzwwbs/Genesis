@@ -422,13 +422,19 @@ def expand_actor_instances(
     return [(actor_id,) for actor_id in ids] if fan_out else [tuple(ids)]
 
 
-def _evaluate_predicate(predicate: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+def _evaluate_predicate(
+    predicate: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    resolve: Callable[[Mapping[str, Any], str], Any] | None = None,
+) -> bool:
     if not isinstance(predicate, Mapping):
         raise ValueError("condition predicate must be a mapping")
     # A shared snapshot holds tuples where the plain state holds lists, so the
     # two values are thawed at the comparison rather than comparing a tuple to
     # the plain list the declaration carries.
-    actual = _plain(_resolve_path(state, str(predicate.get("path", ""))))
+    read = _resolve_path if resolve is None else resolve
+    actual = _plain(read(state, str(predicate.get("path", ""))))
     operator = predicate.get("op", "eq")
     expected = _plain(predicate.get("value"))
     if operator not in CONDITION_OPERATORS:
@@ -482,13 +488,20 @@ def _validate_condition(condition: Any) -> None:
     _validate_predicate(condition)
 
 
-def _evaluate_condition(condition: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+def _evaluate_condition(
+    condition: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    resolve: Callable[[Mapping[str, Any], str], Any] | None = None,
+) -> bool:
     if "all" in condition:
         children = condition["all"]
         if not isinstance(children, list | tuple) or not children:
             raise ValueError("condition all requires a non-empty list")
         return all(
-            _evaluate_condition(child, state) if isinstance(child, Mapping) else False
+            _evaluate_condition(child, state, resolve=resolve)
+            if isinstance(child, Mapping)
+            else False
             for child in children
         )
     if "any" in condition:
@@ -496,16 +509,18 @@ def _evaluate_condition(condition: Mapping[str, Any], state: Mapping[str, Any]) 
         if not isinstance(children, list | tuple) or not children:
             raise ValueError("condition any requires a non-empty list")
         return any(
-            _evaluate_condition(child, state) if isinstance(child, Mapping) else False
+            _evaluate_condition(child, state, resolve=resolve)
+            if isinstance(child, Mapping)
+            else False
             for child in children
         )
     if "not" in condition:
         child = condition["not"]
         if not isinstance(child, Mapping):
             raise ValueError("condition not requires a mapping")
-        return not _evaluate_condition(child, state)
+        return not _evaluate_condition(child, state, resolve=resolve)
     _validate_predicate(condition)
-    return _evaluate_predicate(condition, state)
+    return _evaluate_predicate(condition, state, resolve=resolve)
 
 
 def edge_delays(dependencies: Any, after: Sequence[str]) -> dict[str, int | float]:
@@ -1924,6 +1939,49 @@ def _state_name_spellings(path: str) -> tuple[str, str]:
     return (path, path[6:] if path.startswith("state.") else f"state.{path}")
 
 
+# The namespace's own roots. A bare read whose first segment is one of these is
+# already a namespace read; an operations read never falls back to ``state.<it>``.
+_OPERATION_NAMESPACE_ROOTS = frozenset(
+    {
+        "inputs",
+        "artifacts",
+        "context",
+        "condition",
+        "events",
+        "actor",
+        "phase",
+        "protocol",
+        "time",
+        "record",
+    }
+)
+
+
+def _read_operation_path(namespace: Mapping[str, Any], path: str) -> Any:
+    """Read an operations path, trying the state's other spelling on a missing key.
+
+    A context policy delivers a state either bare (``X``) or namespaced
+    (``state.X``). The operations executor reads a ``from``, ``relation.from`` or
+    ``where`` path under whichever spelling the policy delivered: the literal
+    spelling wins whenever it is present, including a present null, and only on
+    a missing key is the other spelling tried, inside the same authorised
+    namespace. Reads under the namespace's own roots get no ``state.`` fallback.
+    """
+    if not isinstance(path, str) or not path or ".." in path or path.startswith("/"):
+        raise ValueError("condition path must be a safe dotted path")
+    found, value = _resolve_optional(namespace, path)
+    if found:
+        return _plain(value)
+    if path.startswith("state."):
+        other = path[6:]
+    elif path.split(".", 1)[0] in _OPERATION_NAMESPACE_ROOTS:
+        return None
+    else:
+        other = f"state.{path}"
+    found, value = _resolve_optional(namespace, other)
+    return _plain(value) if found else None
+
+
 def _declares_composable_write(declarations: Any) -> bool:
     """Whether any declared effect is more than a whole-field ``set``.
 
@@ -2227,7 +2285,11 @@ class OperationsExecutor:
 
     The executor is built with the process declaration: it refuses, before any
     invocation, an operation write absent from the process's declared outputs or
-    state effects, and it returns only the writes it was built with.
+    state effects, and it returns only the writes it was built with. Its
+    ``from``, ``relation.from`` and ``where`` reads resolve a state under either
+    spelling, bare or ``state.``, inside the authorised namespace: the literal
+    spelling wins when present (even as null), and the other spelling is tried
+    only on a missing key, never for the namespace's own roots or ``result:``.
     """
 
     def __init__(self, parameters: Mapping[str, Any], process: Mapping[str, Any]):
@@ -2421,7 +2483,7 @@ class OperationsExecutor:
     def _read_value(source: str, namespace: Mapping[str, Any], results: Mapping[str, Any]) -> Any:
         if source.startswith("result:"):
             return results.get(source.split(":", 1)[1])
-        return _plain(_resolve_path(namespace, source))
+        return _read_operation_path(namespace, source)
 
     @staticmethod
     def _source_items(value: Any) -> list[Any]:
@@ -2555,7 +2617,9 @@ class OperationsExecutor:
                 )
             if where is not None:
                 predicate_namespace["record"] = item
-                if not _evaluate_condition(where, predicate_namespace):
+                if not _evaluate_condition(
+                    where, predicate_namespace, resolve=_read_operation_path
+                ):
                     continue
             try:
                 bucket = groups.get(group_value)
@@ -2660,7 +2724,9 @@ class OperationsExecutor:
                 continue
             if where is not None:
                 predicate_namespace["record"] = item
-                if not _evaluate_condition(where, predicate_namespace):
+                if not _evaluate_condition(
+                    where, predicate_namespace, resolve=_read_operation_path
+                ):
                     continue
             records.append(item)
         ranked = self._rank_records(records, list(operation.get("order_by") or []))

@@ -1,0 +1,1367 @@
+{
+  "base_commit": "242dcc9",
+  "clickbait_build_hash": "0bcbaec3a6794bb10091e96d5db4929063381d6ee977bef0287ed1810ed2e9e5",
+  "scenarios": {
+    "openness-state-read-write": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' reads 'ticks', which the package does not declare"
+        },
+        {
+          "code": "DECLARATION_WRITE_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/writes/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' writes 'ticks', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "openness-artifact-read": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "/openness/processes/proc-score/inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article' (deferred until the domain stage)"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "/openness/processes/proc-compose/outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema' (deferred until the schemas stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "openness.processes.proc-score.inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article'"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.proc-compose.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema'"
+        },
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/artifacts",
+          "source_file": "package",
+          "message": "declaration 'score-rule' reads 'article', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "openness.processes.proc-score.inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.proc-compose.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "openness-artifact-write": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_WRITE_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/writes/artifacts",
+          "source_file": "package",
+          "message": "declaration 'score-rule' writes 'article', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-state-read-write": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' reads 'ticks', which the package does not declare"
+        },
+        {
+          "code": "DECLARATION_WRITE_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/writes/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' writes 'ticks', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-artifact-read": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "/openness/processes/proc-score/inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article' (deferred until the domain stage)"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "/openness/processes/proc-compose/outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema' (deferred until the schemas stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "openness.processes.proc-score.inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article'"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.proc-compose.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema'"
+        },
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/artifacts",
+          "source_file": "package",
+          "message": "declaration 'score-rule' reads 'article', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "REF_INPUT",
+          "path": "openness.processes.proc-score.inputs",
+          "source_file": "openness.yaml",
+          "message": "unknown input 'article'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.proc-compose.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'article-schema'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-artifact-write": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_WRITE_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/writes/artifacts",
+          "source_file": "package",
+          "message": "declaration 'score-rule' writes 'article', which the package does not declare"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "openness-policy-read": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/ticks",
+          "source_file": "domain.yaml",
+          "message": "state 'ticks' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/counter",
+          "source_file": "domain.yaml",
+          "message": "state 'counter' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+        }
+      ],
+      "compile_warnings": [],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-policy-read": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/ticks",
+          "source_file": "domain.yaml",
+          "message": "state 'ticks' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/counter",
+          "source_file": "domain.yaml",
+          "message": "state 'counter' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+        }
+      ],
+      "compile_warnings": [],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-feedback-no-policy": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "/theory/feedback/ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes) (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)"
+        },
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)",
+          "owned_by": "theory"
+        },
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process",
+          "owned_by": "theory"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-feedback-policy-without-slot": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/ticks",
+          "source_file": "domain.yaml",
+          "message": "state 'ticks' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/counter",
+          "source_file": "domain.yaml",
+          "message": "state 'counter' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process",
+          "owned_by": "theory"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "openness-parameter-context": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'context.data.ticks', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "openness-parameter-inputs": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'inputs.article', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-parameter-context": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'context.data.ticks', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-parameter-inputs": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'inputs.article', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "domain-faults-still-present": {
+      "stage": "domain",
+      "errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "/theory/feedback/ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'context.data.ticks', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_PARAMETER_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names parameter 'context.data.ticks', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+        },
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' reads 'ticks', which the package does not declare"
+        },
+        {
+          "code": "DECLARATION_WRITE_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/writes/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' writes 'ticks', which the package does not declare"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)"
+        },
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)",
+          "owned_by": "theory"
+        },
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process",
+          "owned_by": "theory"
+        }
+      ],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: unknown context policy 'score-view' [in openness, owned by the 'openness' stage] \u2014 reopen that stage to change it; feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes) [in theory, owned by the 'theory' stage] \u2014 reopen that stage to change it; declaration 'score-rule' names parameter 'context.data.ticks', which the package does not declare. A parameter names a condition path (condition.*), a context item the context policy allows (context.data.*), a process input (inputs.*), phase or actor_ids, and never a setting in executor.parameters"
+      }
+    },
+    "domain-policy-read": {
+      "stage": "domain",
+      "errors": [
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/ticks",
+          "source_file": "domain.yaml",
+          "message": "state 'ticks' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/counter",
+          "source_file": "domain.yaml",
+          "message": "state 'counter' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+        }
+      ],
+      "compile_warnings": [],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+      }
+    },
+    "final-faults-still-present": {
+      "stage": "experiment-design",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/ticks",
+          "source_file": "domain.yaml",
+          "message": "state 'ticks' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        },
+        {
+          "code": "STATE_NEVER_WRITTEN",
+          "path": "/domain/states/counter",
+          "source_file": "domain.yaml",
+          "message": "state 'counter' is declared with an initial value and no process effect writes it; it keeps its declared initial value for the whole run, which is right for fixed data and wrong if a process was meant to write it"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "DECLARATION_READ_UNDECLARED",
+          "path": "code/declarations.yaml/functions[0]/reads/states",
+          "source_file": "package",
+          "message": "declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+        },
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "THEORY_FEEDBACK_POLICY_MISSING",
+          "path": "/theory/feedback/tick-feedback",
+          "source_file": "theory.yaml",
+          "message": "feedback binding 'tick-feedback' injects slot 'prior-ticks' into consumer 'proc-score' but its context policy 'score-view' does not declare 'feedback.prior-ticks' in allow; add it so the injected prior-round state is actually visible to the process",
+          "owned_by": "theory"
+        }
+      ],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: the package does not compile: declaration 'score-rule' names 'ticks', which process 'proc-score' does not admit: its context policy does not allow it"
+      }
+    },
+    "openness-declaration-invalid": {
+      "stage": "openness",
+      "errors": [
+        {
+          "code": "DECLARATION_INVALID",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "parameters must be a list of {name, type} pairs"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_INVALID",
+          "path": "code/declarations.yaml/functions[0]/parameters",
+          "source_file": "package",
+          "message": "parameters must be a list of {name, type} pairs"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: parameters must be a list of {name, type} pairs"
+      }
+    },
+    "openness-declaration-unstated": {
+      "stage": "openness",
+      "errors": [
+        {
+          "code": "DECLARATION_UNSTATED",
+          "path": "code/declarations.yaml/functions",
+          "source_file": "package",
+          "message": "declaration 'score-rule' is bound as an executor but states no evidence_refs"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "/openness/processes/proc-score/context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view' (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'"
+        },
+        {
+          "code": "DECLARATION_UNSTATED",
+          "path": "code/declarations.yaml/functions",
+          "source_file": "package",
+          "message": "declaration 'score-rule' is bound as an executor but states no evidence_refs"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_CONTEXT_POLICY",
+          "path": "openness.processes.proc-score.context_policy",
+          "source_file": "openness.yaml",
+          "message": "unknown context policy 'score-view'",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: declaration 'score-rule' is bound as an executor but states no evidence_refs"
+      }
+    },
+    "openness-operations": {
+      "stage": "openness",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "/openness/processes/read-from/outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema' (deferred until the schemas stage)"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "/openness/processes/read-from/executor/parameters/operations/0/from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.read-from.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema'"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "openness.processes.read-from.executor.parameters.operations.0.from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.read-from.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "openness.processes.read-from.executor.parameters.operations.0.from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "clarifying",
+          "domain": "not_started",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "theory-operations": {
+      "stage": "theory",
+      "errors": [],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "REF_SCHEMA",
+          "path": "/openness/processes/read-from/outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema' (deferred until the schemas stage)"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "/openness/processes/read-from/executor/parameters/operations/0/from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.read-from.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema'"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "openness.processes.read-from.executor.parameters.operations.0.from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_SCHEMA",
+          "path": "openness.processes.read-from.outputs",
+          "source_file": "openness.yaml",
+          "message": "unknown output schema 'ranked-schema'",
+          "owned_by": "openness"
+        },
+        {
+          "code": "OPERATION_READ_NOT_ALLOWED",
+          "path": "openness.processes.read-from.executor.parameters.operations.0.from",
+          "source_file": "openness.yaml",
+          "message": "reads 'events', which the process context policy does not admit",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": true,
+        "message": null,
+        "stages": {
+          "study-foundation": "approved",
+          "openness": "approved",
+          "theory": "approved",
+          "domain": "clarifying",
+          "experiment-design": "not_started"
+        }
+      }
+    },
+    "domain-later-section": {
+      "stage": "domain",
+      "errors": [
+        {
+          "code": "OUTCOME_SOURCE_UNKNOWN",
+          "path": "/outcomes/outcomes/ghost-outcome/source",
+          "source_file": "outcomes.yaml",
+          "message": "source 'ghost-source' is neither a built-in source (artifacts, events, lineage, state), a declared artifact nor a dataset declared in outcomes.datasets, so it has no rows"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "OUTCOME_SOURCE_UNKNOWN",
+          "path": "outcomes.outcomes.ghost-outcome.source",
+          "source_file": "outcomes.yaml",
+          "message": "source 'ghost-source' is neither a built-in source (artifacts, events, lineage, state), a declared artifact nor a dataset declared in outcomes.datasets, so it has no rows"
+        }
+      ],
+      "compile_warnings": [],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: source 'ghost-source' is neither a built-in source (artifacts, events, lineage, state), a declared artifact nor a dataset declared in outcomes.datasets, so it has no rows [in outcomes, owned by the 'experiment-design' stage] \u2014 reopen that stage to change it"
+      }
+    },
+    "openness-dependency-reached": {
+      "stage": "openness",
+      "errors": [
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "/theory/feedback/ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback target 'ghost-process' is not a declared process"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "/theory/feedback/ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes) (deferred until the domain stage)"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback target 'ghost-process' is not a declared process"
+        },
+        {
+          "code": "FEEDBACK_CONTEXT_MISSING",
+          "path": "theory.feedback.ticks",
+          "source_file": "theory.yaml",
+          "message": "feedback source 'ticks' is not declared in the domain (states, artifacts, or attributes)"
+        }
+      ],
+      "compile_warnings": [],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: feedback target 'ghost-process' is not a declared process [in theory, owned by the 'theory' stage] \u2014 reopen that stage to change it"
+      }
+    },
+    "theory-earlier-section": {
+      "stage": "theory",
+      "errors": [
+        {
+          "code": "REF_PROMPT",
+          "path": "/openness/processes/compose-message/prompt_ref",
+          "source_file": "openness.yaml",
+          "message": "prompt 'ghost' is not present in prompts/"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "TIME_MODEL_END_DEFAULT",
+          "path": "/protocol/time_model/end",
+          "source_file": "protocol.yaml",
+          "message": "no time_model.end is declared, so a run stops after 100 rounds"
+        }
+      ],
+      "compile_errors": [
+        {
+          "code": "REF_PROMPT",
+          "path": "openness.processes.compose-message.prompt_ref",
+          "source_file": "openness.yaml",
+          "message": "prompt 'ghost' is not present in prompts/"
+        }
+      ],
+      "compile_warnings": [
+        {
+          "code": "REF_PROMPT",
+          "path": "openness.processes.compose-message.prompt_ref",
+          "source_file": "openness.yaml",
+          "message": "prompt 'ghost' is not present in prompts/",
+          "owned_by": "openness"
+        }
+      ],
+      "approval": {
+        "approved": false,
+        "message": "SPECIFICATION_INVALID: prompt 'ghost' is not present in prompts/ [in openness, owned by the 'openness' stage] \u2014 reopen that stage to change it"
+      }
+    }
+  }
+}

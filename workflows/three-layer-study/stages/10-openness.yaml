@@ -44,11 +44,12 @@ instructions: 'Determine whether each proposed process is scientifically consequ
   is required for every op except count. A rank operation requires from and may have
   where; its order_by is a non-empty ordered list of {field, direction}, with direction
   either asc or desc; k is optional and, when given, a positive integer. Every read
-  an operation makes goes through the context_policy of its process. The writes entry
-  of an operation names exactly one destination: either {output: <artifact_type>},
+  an operation makes goes through the context_policy of its process. The writes of
+  an operation is a list: each entry names a destination, either {output: <artifact_type>},
   where that artifact type is declared in the outputs of the process, or {state, op, key}.
-  In the second form op is set, put or append; key, when present, is actor;
-  put and append need it and set takes none. A state write is matched by a process
+  For example, writes: [{output: <artifact_type>}, {state: leaders, op: set}] writes
+  both an output and a state. In the second form op is set, put or append;
+  key, when present, is actor; put and append need it and set takes none. A state write is matched by a process
   state_effects entry {field, op, key} with field equal to the state of the write
   and the same op and key. A where predicate uses the operators of the rule grammar
   and all | any | not; record.<field> names a field of the current record; there is
@@ -56,10 +57,16 @@ instructions: 'Determine whether each proposed process is scientifically consequ
   sampling per pair, arithmetic or a derived field, or the union of two selected lists
   still needs code: state it as needing code rather than drafting it as an executor.
   Aggregating or ranking a set, or routing along a relation, uses route, aggregate
-  or rank where they express it. A process
-  drafted with an executor that needs code - computational, stochastic, or deterministic
-  marked supplied_at_run_time - names in parameters.reads_condition each
-  condition.factors.<id> its rule reads, using the ids under /protocol/factors. When
+  or rank where they express it. When a rule mixes what route, aggregate or rank
+  express with what needs code, the part an operation carries may be drafted as its
+  own mode: operations process, writing an output or state the remaining process reads;
+  only the remainder is stated as needing code. A process
+  drafted with an executor that needs code - computational or stochastic - names in
+  parameters.reads_condition each
+  condition.factors.<id> its rule reads, using the ids under /protocol/factors.
+  A process that needs code takes computational or stochastic and is not marked
+  supplied_at_run_time: the marker is refused on those modes, and a session supplies
+  no executor at run time. When
   the researcher leaves a rule out of the package, record an assumption that names
   the rule and says it is not built: no process performs it, and the study runs
   without it. Never record a left-out rule as supplied, performed or assumed
